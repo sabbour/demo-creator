@@ -43,7 +43,7 @@ export function resolveCaptureSurface(snapshot: PackWorkspaceSnapshotV1, id: str
     `Surfaces: ${list(surfaces)}. ` +
     `Components with a surface: ${list(components.filter((item) => firstSurface(item.targets)).map((item) => item.componentId))}. ` +
     `Page patterns: ${list([...patterns.map((item) => item.patternId), ...plannedPatterns])}. ` +
-    "Pass a surface ID, or link the component to a surface through its targets.",
+    "For an unlinked or planned component, pass one listed surface ID now and then link that surface through the component targets.",
   );
 }
 

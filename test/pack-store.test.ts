@@ -741,17 +741,17 @@ test("round-trips Component Pack design values and reusable inventory", async ()
     },
     {
       path: "design/values.json",
-      role: "tokens",
+      role: "design",
       content: JSON.stringify({ colors: { accent: "#0078d4" } }),
     },
     {
       path: "design/components.json",
-      role: "tokens",
+      role: "design",
       content: JSON.stringify({ components: [{ componentId: "overview" }] }),
     },
     {
       path: "design/patterns.json",
-      role: "layout",
+      role: "design",
       content: JSON.stringify({
         schemaVersion: 1,
         patterns: [{

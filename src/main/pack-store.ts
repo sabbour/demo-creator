@@ -159,10 +159,10 @@ async function renameWithWindowsRetry(
   }
 }
 
-function candidateMime(role: PackFileV1["role"]): PackFileV1["mime"] {
+function candidateMime(path: string, role: PackFileV1["role"]): PackFileV1["mime"] {
   if (role === "source") return "text/typescript";
   if (role === "style") return "text/css";
-  if (role === "design") return "text/plain";
+  if (role === "design" && path.endsWith(".md")) return "text/plain";
   return "application/json";
 }
 
@@ -922,7 +922,7 @@ export class PackStore {
     for (const source of candidate.output.files) {
       const bytes = listed.get(source.path);
       const file = inventory.get(source.path);
-      if (!bytes || !file || file.role !== source.role || file.mime !== candidateMime(source.role) ||
+      if (!bytes || !file || file.role !== source.role || file.mime !== candidateMime(source.path, source.role) ||
           Buffer.from(bytes).toString("utf8") !== source.content) {
         throw new Error(`The Pack source file "${source.path}" does not match the editable candidate.`);
       }

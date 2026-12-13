@@ -20,7 +20,10 @@ the host's default build contract without asking the author to restate it.
    `browser_snapshot`; otherwise the tool saves the full-surface image and
    reports that the structure is missing. Request a separate narrow snapshot
    only when the paired structure reports a concrete gap. Do not count
-   image-only evidence as a complete same-state measurement.
+   image-only evidence as a complete same-state measurement. Do not invent a
+   CSS selector from page text. A planned or unlinked component is not a
+   surface: pass an actual `surfaceId` listed in the brief, then link that
+   surface through the component's `targets`.
 4. Batch related files with `pack_workspace_write_many`, the expected revision,
    and `pack_component_write`. Build small reusable components, not one page
    component per pattern, with named props and synthetic example data. Use
@@ -28,6 +31,10 @@ the host's default build contract without asking the author to restate it.
    fixed content indexes or positional labels.
 5. Build on Pack References and pinned dependencies plus measured site tokens.
    Treat the exact selected or referenced Icon Pack as the requested icon source.
+   When the request selects exact Packs to use, add, include, build with, or pin
+   as dependencies, call `pack_propose_dependency_pin` for all requested Pack IDs
+   on the first turn. This creates the approval card; do not treat selected Packs
+   as information-only references or wait for the author to restate the request.
    Prefer referenced Component Packs. Search only pinned versions. Use stable icon names
    from the pinned Icon Pack and record `{packId, iconId}` where available.
    Do not import or name a component

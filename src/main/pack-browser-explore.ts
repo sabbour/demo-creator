@@ -249,6 +249,16 @@ function stop(
   };
 }
 
+function isRecoverableBrowserReadError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /(?:stale|covered|page changed|not attached to this browser|no longer open)/iu.test(error.message);
+}
+
+function isRecoverableBrowserActionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /(?:stale or covered|not attached to this browser|no longer open)/iu.test(error.message);
+}
+
 export async function explorePackBrowser(
   options: PackBrowserExploreOptions,
 ): Promise<PackBrowserExploreResult> {
@@ -259,12 +269,19 @@ export async function explorePackBrowser(
   const observations: BrowserElementSnapshot[] = [];
   const decisions: DecisionResponse[] = [];
   let acted = false;
+  let recoveredStateErrors = 0;
 
   try {
     for (let step = 0; step < packBrowserExploreLimits.steps; step++) {
       if (options.signal?.aborted) return stop(observations, decisions, step, acted, "cancelled", "The browser request was stopped.");
       if (remaining(deadline, now) <= 0) return stop(observations, decisions, step, acted, "timeout", "Browser exploration reached its 15-second deadline.");
-      const snapshot = await options.control.captureBrowserElementSnapshot();
+      let snapshot: BrowserElementSnapshot;
+      try {
+        snapshot = await options.control.captureBrowserElementSnapshot();
+      } catch (error) {
+        if (!isRecoverableBrowserReadError(error) || recoveredStateErrors++ > 0) throw error;
+        continue;
+      }
       observations.push(snapshot);
       if (remaining(deadline, now) <= 0 || signals.aborted) {
         return stop(observations, decisions, step, acted, options.signal?.aborted ? "cancelled" : "timeout", "Browser exploration ended before a Decision request.");
@@ -347,12 +364,17 @@ export async function explorePackBrowser(
       if (signals.aborted || remaining(deadline, now) <= 0) {
         return stop(observations, decisions, step + 1, acted, "timeout", "Browser exploration expired before acting.");
       }
-      await options.control.executeBrowserElementAction(snapshot,
-        operation.value === "TYPE_TEXT"
-          ? { operation: "TYPE_TEXT", targetId: target.value, text: text! }
-          : operation.value === "SELECT"
-            ? { operation: "SELECT", targetId: target.value }
-            : { operation: "CLICK", targetId: target.value });
+      try {
+        await options.control.executeBrowserElementAction(snapshot,
+          operation.value === "TYPE_TEXT"
+            ? { operation: "TYPE_TEXT", targetId: target.value, text: text! }
+            : operation.value === "SELECT"
+              ? { operation: "SELECT", targetId: target.value }
+              : { operation: "CLICK", targetId: target.value });
+      } catch (error) {
+        if (!isRecoverableBrowserActionError(error) || recoveredStateErrors++ > 0) throw error;
+        continue;
+      }
       acted = true;
     }
     return stop(observations, decisions, packBrowserExploreLimits.steps, acted, "step-limit", "Browser exploration reached its eight-step limit.");

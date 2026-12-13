@@ -1712,6 +1712,114 @@ test("one request merges multiple distinct exact icon Pack pins", async () => {
   assert.match(changeSets[0]!.summary, /First Icons version 1\.0\.0.*Second Icons version 1\.0\.0/u);
 });
 
+test("selected exact Pack references propose dependency pins on the first build turn", async () => {
+  let seed = true;
+  let workspace!: PackWorkspaceSnapshotV1;
+  const references = [
+    {
+      packId: "selected-alpha",
+      version: "1.0.0",
+      contentHash: "a".repeat(64),
+      name: "Selected Alpha",
+      kind: "icon-collection" as const,
+      label: "Selected Alpha 1.0.0",
+    },
+    {
+      packId: "selected-beta",
+      version: "2.0.0",
+      contentHash: "b".repeat(64),
+      name: "Selected Beta",
+      kind: "icon-collection" as const,
+      label: "Selected Beta 2.0.0",
+    },
+  ];
+  const message = `Create a Component Pack from the selected exact Pack references ` +
+    `@${references[0]!.label} and @${references[1]!.label}`;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      if (seed) {
+        const candidate = makeCandidate(workspace);
+        candidate.selectedEvidenceIds = [];
+        candidate.components[0]!.evidenceIds = [];
+        return {
+          message: "Seeded the candidate.",
+          changeSet: { summary: "Seed the candidate.", candidate },
+        };
+      }
+      const pin = harness.service.workspaceTools(harness.window)
+        .find((tool) => tool.name === "pack_propose_dependency_pin")!;
+      const result = await pin.handler!({
+        action: "add",
+        packIds: references.map((reference) => reference.packId),
+      }, { signal: new AbortController().signal } as never);
+      assert.equal((result as { resultType?: string }).resultType, undefined);
+      return { message: "The selected dependencies are ready for approval.", changeSet: null, a2uiMessages: [] };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    fakeComponentWorkspaceAgent(),
+    undefined,
+    undefined,
+    { builder: { async build() { throw new Error("No build in this test."); } } as never },
+  );
+  harness.dependencyChoices.push(...references.map((reference) => ({
+    packId: reference.packId,
+    version: reference.version,
+    contentHash: reference.contentHash,
+    name: reference.name,
+    iconCount: 1,
+  })));
+  workspace = harness.service.create(harness.window, makeBrief());
+  const seedReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace),
+    message: "Seed the candidate.",
+    modelId: "model-live",
+  });
+  const seedResult = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace),
+    reviewId: seedReview.reviewId,
+  });
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(workspace),
+    changeSetId: seedResult.changeSets[0]!.changeSetId,
+    contentHash: seedResult.changeSets[0]!.contentHash,
+  });
+  seed = false;
+
+  const positioned = references.map((reference) => {
+    const start = message.indexOf(`@${reference.label}`);
+    return { ...reference, start, end: start + reference.label.length + 1 };
+  });
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    message,
+    modelId: "model-live",
+    packReferences: positioned,
+  });
+  const result = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    reviewId: review.reviewId,
+  });
+  const proposal = result.changeSets.find((changeSet) =>
+    changeSet.requestId === review.reviewId);
+  assert.ok(proposal && "candidate" in proposal);
+  assert.equal(proposal.status, "proposed");
+  assert.deepEqual(proposal.candidate.dependencies.map((pin) => pin.packId),
+    ["selected-alpha", "selected-beta"]);
+  assert.deepEqual(
+    harness.service.currentSnapshot(harness.window)!.candidate!.output.dependencies,
+    [],
+    "interactive approval is still required before the pins are saved",
+  );
+});
+
 test("automatic continuation carries unpinned icon Pack references until the pin is accepted", async () => {
   const hash = "6".repeat(64);
   let workspace!: PackWorkspaceSnapshotV1;
@@ -7579,7 +7687,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   const unknownSurface = await tool.handler!({ ...captureInput, surfaceId: "top-bar" },
     { ...captureCall, toolCallId: "capture-unknown-surface" });
   assert.match(JSON.stringify(unknownSurface),
-    /\\"top-bar\\" is not a surface, component, or page pattern of this Pack\. Surfaces: overview\. Components with a surface: [^.]+\. Page patterns: [^.]+\. Pass a surface ID/u,
+    /\\"top-bar\\" is not a surface, component, or page pattern of this Pack\. Surfaces: overview\. Components with a surface: [^.]+\. Page patterns: [^.]+\. For an unlinked or planned component, pass one listed surface ID now and then link that surface through the component targets\./u,
     "the error names the surfaces, components, and page patterns that a capture can use");
   viewEvents.length = 0;
   await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover", selector: "#overview" },
@@ -9302,6 +9410,13 @@ test("coverage progress credits reviewed building blocks, not unrelated file edi
   });
   const resolvedAbsence = componentPackProgress(snapshot);
   assert.ok(resolvedAbsence.coverage.some((value, index) => value > improved.coverage[index]!));
+  snapshot.candidate!.output.dependencies.push({
+    packId: "dependency-change",
+    version: "1.0.0",
+    contentHash: "1".repeat(64),
+  });
+  assert.notEqual(componentPackProgress(snapshot).fingerprint, resolvedAbsence.fingerprint,
+    "an accepted dependency pin counts as a workspace change");
 });
 
 test("a component scope opens an empty saved draft, so the agent writes files and components with tools from its first request", async (t) => {
@@ -9527,6 +9642,103 @@ test("a progressing request pauses before auto-continue while an interactive dep
   assert.equal(proposed.changeSets.some((item) =>
     item.changeSetId === proposal?.changeSetId && item.status === "superseded"), false);
   harness.destroy();
+});
+
+test("an accepted Autopilot dependency pin resumes in Autopilot mode", async () => {
+  const hash = "8".repeat(64);
+  let seed = true;
+  let workspace!: PackWorkspaceSnapshotV1;
+  const continuations: string[] = [];
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async (prompt) => {
+      continuations.push(prompt);
+      if (seed) {
+        const candidate = makeCandidate(workspace);
+        candidate.selectedEvidenceIds = [];
+        candidate.components[0]!.evidenceIds = [];
+        return {
+          message: "Seeded the candidate.",
+          changeSet: { summary: "Seed the candidate.", candidate },
+        };
+      }
+      if (prompt === "Approved operation completed.") {
+        return { message: "The pin is active; continuing work.", changeSet: null, a2uiMessages: [] };
+      }
+      if (prompt.startsWith("Add @Resume Icons")) {
+        const pin = harness.service.workspaceTools(harness.window)
+          .find((tool) => tool.name === "pack_propose_dependency_pin")!;
+        const result = await pin.handler!({
+          action: "add",
+          packId: "resume-icons",
+        }, { signal: new AbortController().signal } as never);
+        assert.equal((result as { resultType?: string }).resultType, undefined);
+        return { message: "Pinned the exact dependency.", changeSet: null, a2uiMessages: [] };
+      }
+      await writeTurnNote(harness, continuations.length);
+      return { message: "Recorded the next design step.", changeSet: null, a2uiMessages: [] };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    fakeComponentWorkspaceAgent(),
+    undefined,
+    undefined,
+    { builder: { async build() { throw new Error("No build in this test."); } } as never },
+  );
+  harness.dependencyChoices.push({
+    packId: "resume-icons",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Resume Icons",
+    iconCount: 1,
+  });
+  workspace = harness.service.create(harness.window, makeBrief());
+  const initial = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace),
+    message: "Seed the candidate.",
+    modelId: "model-live",
+  });
+  const seeded = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace),
+    reviewId: initial.reviewId,
+  });
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(workspace),
+    changeSetId: seeded.changeSets[0]!.changeSetId,
+    contentHash: seeded.changeSets[0]!.contentHash,
+  });
+  seed = false;
+  const label = "Resume Icons 1.0.0";
+  const pinReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    message: `Add @${label}`,
+    modelId: "model-live",
+    mode: "autopilot",
+    packReferences: [{
+      packId: "resume-icons",
+      version: "1.0.0",
+      contentHash: hash,
+      name: "Resume Icons",
+      kind: "icon-collection",
+      label,
+      start: 4,
+      end: label.length + 5,
+    }],
+  });
+  const pinResult = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    reviewId: pinReview.reviewId,
+  });
+  const proposal = pinResult.changeSets.find((changeSet) => changeSet.requestId === pinReview.reviewId)!;
+  assert.equal(proposal.status, "accepted",
+    "Autopilot accepts the dependency in the same request");
+  assert.ok(continuations.some((prompt) => prompt.startsWith("Continuing (1 of 25)")));
 });
 
 test("Continue does not start a new batch while a proposed change set is pending", async (t) => {
@@ -10171,6 +10383,8 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   let capturedActionSelector: string | undefined;
   let pairedCaptureOperations = 0;
   let pairedTargets: Array<{ selector?: string; elementId?: string }> = [];
+  let selectorMissing = false;
+  let pageChangedAfterCapture = false;
   const browserId = randomUUID();
   const directory = await makeTestDirectory();
   t.after(async () => { await directory.cleanup(); });
@@ -10254,12 +10468,24 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
     () => browserId,
     {
       applyCaptureProfile: async () => async () => { restoredAfterManual = true; },
-      captureElementBox: async () => ({ x: 0, y: 0, width: 200, height: 100 }),
+      captureElementBox: async () => {
+        if (selectorMissing) {
+          throw new Error(
+            "The component selector must match exactly one visible region " +
+            "(matched 0 elements; check if the element is inside a frame or still loading).",
+          );
+        }
+        return { x: 0, y: 0, width: 200, height: 100 };
+      },
       capturePairedComponentStructure: async (_window, target, operation) => {
         pairedCaptureOperations++;
         pairedTargets.push(target);
+        const capture = await operation();
+        if (pageChangedAfterCapture) {
+          throw new Error("The page changed while the component was captured.");
+        }
         return {
-          capture: await operation(),
+          capture,
           structure: {
             status: observedSignal ? "paired" : "gap",
             observation: {
@@ -10348,6 +10574,37 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
     undefined,
   );
 
+  selectorMissing = true;
+  const missing = await captureTool.handler!({
+    referenceId: "synthetic-reference",
+    surfaceId: "overview",
+    selector: "#no-longer-current",
+  }, { sessionId: "s", toolCallId: "cap-missing", toolName: "pack_capture_evidence", arguments: {} }) as {
+    resultType: string;
+    textResultForLlm: string;
+  };
+  assert.equal(missing.resultType, "failure");
+  assert.match(missing.textResultForLlm, /browser_snapshot.*current elementId/u);
+  selectorMissing = false;
+
+  pageChangedAfterCapture = true;
+  const changed = await captureTool.handler!({
+    referenceId: "synthetic-reference",
+    surfaceId: "overview",
+    selector: "#search-region",
+  }, { sessionId: "s", toolCallId: "cap-changed", toolName: "pack_capture_evidence", arguments: {} }) as {
+    resultType: string;
+    textResultForLlm: string;
+  };
+  assert.equal(changed.resultType, "failure");
+  assert.match(changed.textResultForLlm, /page is stable/u);
+  assert.equal(
+    harness.service["pendingBrowserCaptures"].get(harness.window)?.size ?? 0,
+    0,
+    "a paired-read failure clears the capture taken before the page changed",
+  );
+  pageChangedAfterCapture = false;
+
   const regionlessRaw = await captureTool.handler!({
     referenceId: "synthetic-reference",
     surfaceId: "overview",
@@ -10375,9 +10632,11 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   assert.equal(linked.structure.evidenceId, linked.evidenceId);
   assert.deepEqual(pairedTargets, [
     { selector: "#search-region" },
+    { selector: "#no-longer-current" },
+    { selector: "#search-region" },
     { selector: "#search-region" },
   ]);
-  assert.equal(pairedCaptureOperations, 2);
+  assert.equal(pairedCaptureOperations, 4);
 });
 
 test("queued workspace write keeps original request binding across Stop and a new request reusing the same toolCallId", async (t) => {

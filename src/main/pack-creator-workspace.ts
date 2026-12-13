@@ -111,18 +111,24 @@ function packReferencePinIntent(
   const clause = before.slice(boundary + 1);
   const afterReference = message.slice(reference.end);
   const sentenceTail = afterReference.split(/[\n!]|\.\s/u, 1)[0]!;
-  if (sentenceTail.includes("?")) return null;
+  const sentence = clause + message.slice(reference.start, reference.end) + sentenceTail;
+  if (sentence.includes("?")) return null;
   const seededHandoff = reference.kind === "icon-collection" &&
     reference.start === reference.end;
-  const verbs = [...clause.matchAll(
+  const verbs = [...sentence.matchAll(
     /\b(use|using|reuse|add|pin|include|replace|upgrade|switch|change|update)\b/giu,
   )];
   const verb = verbs.at(-1)?.[1]?.toLocaleLowerCase();
   const negated = /\b(?:avoid|ignore|not|do\s+not|don'?t)\b/iu.test(
-    seededHandoff ? message : clause,
+    seededHandoff ? message : sentence,
   );
   if (negated) return null;
   if (seededHandoff) return "add";
+  if (!verb &&
+      /\b(build|create|continue|rebuild)\b/iu.test(sentence) &&
+      /\b(selected|attached|dependenc(?:y|ies)|references?)\b/iu.test(sentence)) {
+    return "add";
+  }
   if (!verb) return null;
   return ["replace", "upgrade", "switch", "change", "update"].includes(verb)
     ? "replace"
@@ -1157,6 +1163,7 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
     fingerprint: sha256(new TextEncoder().encode(JSON.stringify({
       files: (output?.files ?? []).map((file) => [file.path, sha256(new TextEncoder().encode(file.content))]),
       components: output?.components ?? [],
+      dependencies: output?.dependencies ?? [],
       milestones,
       states: coverage.states.count,
       design: coverage.design.map((item) => item.count),
@@ -4064,8 +4071,10 @@ export class PackCreatorWorkspaceService {
       ),
       tool(
         "pack_propose_dependency_pin",
-        "Propose one explicit add or replacement change set for all requested exact accepted Pack references. " +
-          "Pass packIds with every requested Pack ID in one call; packId remains supported for one Pack.",
+        "Propose one explicit add or replacement approval card for all exact accepted Pack references " +
+          "the author selected to use as dependencies. Call this on the first turn when a create or build " +
+          "request says to use selected or attached Packs. Pass packIds with every requested Pack ID in one call; " +
+          "packId remains supported for one Pack.",
         {
           action: { type: "string", enum: ["add", "replace"] },
           packId: { type: "string" },
@@ -5271,7 +5280,8 @@ export class PackCreatorWorkspaceService {
           selector: {
             type: "string",
             description: "Optional selector accepted directly by Playwright Locator for one element in the top page. " +
-              "Do not pass locator code or options such as exact=true. Prefer a stable numbered element ID where available. " +
+              "Do not invent a selector from page content or pass locator code or options such as exact=true. " +
+              "Prefer a current numbered elementId from browser_snapshot whenever available. " +
               "The capture is cropped to the selected element.",
           },
           elementId: {
@@ -5307,6 +5317,7 @@ export class PackCreatorWorkspaceService {
         const assertNotStopped = () => {
           if (signal?.aborted) throw new Error("The Pack capture stopped.");
         };
+        let attemptedCapture: { binding: PackWorkspaceBindingV1; captureId: string } | null = null;
         try {
           assertNotStopped();
           const input = z.strictObject({
@@ -5388,6 +5399,10 @@ export class PackCreatorWorkspaceService {
                   : `Evidence for ${input.surfaceId} at ${profileId}.`,
                 ...(input.stateId ? { stateId: input.stateId } : {}),
               });
+              attemptedCapture = {
+                binding: workspaceBinding(snapshot),
+                captureId: image.captureId,
+              };
               assertNotStopped();
               scanAfter = await this.scanCaptureMasksSafely(window);
               assertNotStopped();
@@ -5525,8 +5540,20 @@ export class PackCreatorWorkspaceService {
 
         } catch (error) {
           if (signal?.aborted) throw new Error("The Pack capture stopped.");
+          if (attemptedCapture) {
+            try {
+              this.discardBrowserCapture(window, attemptedCapture);
+            } catch {
+              // Keep the original read error; ownership or revision changes can make cleanup stale.
+            }
+          }
           return {
-            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
+            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)) +
+              (/matched 0 elements/iu.test(error instanceof Error ? error.message : String(error))
+                ? " Re-run browser_snapshot and use one current elementId, or omit selector and elementId for a full-surface capture."
+                : /page changed while the component was captured/iu.test(error instanceof Error ? error.message : String(error))
+                  ? " Re-run browser_snapshot and capture the current page once the page is stable."
+                  : ""),
             resultType: "failure" as const,
           };
         }
@@ -9239,7 +9266,8 @@ export class PackCreatorWorkspaceService {
     if (active) (active as ActivePackChoiceRequest).owner = { kind: "pack-workspace", binding };
     await this.resolveWorkspaceChoiceRecord(window, binding.workspaceId, card.choiceId, option.optionId, "resolved");
     const chat = await this.continueAfterChoice(window, binding, modelId, card.requestId,
-      "Approved operation completed.", signal);
+      "Approved operation completed.", signal,
+      "candidate" in change ? change.mode : undefined);
     refreshed = this.currentChoiceSnapshot(window, binding);
     return { kind: "pack-workspace", snapshot: refreshed, chat, activeRequestId: null };
   }
@@ -9541,6 +9569,7 @@ export class PackCreatorWorkspaceService {
       requestId: string,
       message: string,
       signal: AbortSignal,
+      mode?: PackChatExecutionMode,
     ): Promise<PackChatStateV1> {
       const current = this.currentChoiceSnapshot(window, binding);
       const currentBinding = packChatBinding(current);
@@ -9551,6 +9580,7 @@ export class PackCreatorWorkspaceService {
         message,
         modelId,
         preserveDraft: true,
+        ...(mode ? { mode } : {}),
       });
       const active = this.pendingPackChatReviews.get(window);
       if (active) {

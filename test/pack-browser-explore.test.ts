@@ -145,21 +145,72 @@ test("late TYPE_TEXT generation causes no action", async () => {
   assert.equal(actions, 0);
 });
 
-test("stale or covered targets and provider errors return control to the caller", async () => {
-  for (const fail of [
-    "The observed browser element is stale.",
-    "The observed browser element is stale or covered.",
-  ]) {
-    const result = await explorePackBrowser(baseOptions({
-      client: { decide: async () => decision("CLICK") },
-      control: {
-        captureBrowserElementSnapshot: async () => snapshot(),
-        executeBrowserElementAction: async () => { throw new Error(fail); },
+test("one stale browser state recovers from a fresh snapshot", async () => {
+  let captures = 0;
+  let actions = 0;
+  const result = await explorePackBrowser(baseOptions({
+    client: { decide: async () => actions === 0 ? decision("CLICK") : decision("DONE") },
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(++captures),
+      executeBrowserElementAction: async () => {
+        actions += 1;
+        if (actions === 1) throw new Error("The observed browser element is stale or covered.");
+        return "acted";
       },
-    }));
-    assert.equal(result.stopped, "error");
-    assert.match(result.message, /stale or covered|stale/u);
-  }
+    },
+  }));
+  assert.equal(result.stopped, "done");
+  assert.equal(captures, 2);
+});
+
+test("a detached capture snapshot is retried once with a fresh snapshot", async () => {
+  let captures = 0;
+  const recovered = await explorePackBrowser(baseOptions({
+    client: { decide: async () => decision("DONE") },
+    control: {
+      captureBrowserElementSnapshot: async () => {
+        captures += 1;
+        if (captures === 1) {
+          throw new Error("The requested browser tab is not attached to this browser.");
+        }
+        return snapshot(captures);
+      },
+      executeBrowserElementAction: async () => "acted",
+    },
+  }));
+  assert.equal(recovered.stopped, "done");
+  assert.equal(recovered.observations[0]?.revision, 2);
+  assert.equal(recovered.decisions.length, 1);
+  assert.equal(captures, 2);
+
+  let repeatedCaptures = 0;
+  const bounded = await explorePackBrowser(baseOptions({
+    control: {
+      captureBrowserElementSnapshot: async () => {
+        repeatedCaptures += 1;
+        throw new Error("The requested browser tab is not attached to this browser.");
+      },
+      executeBrowserElementAction: async () => "acted",
+    },
+  }));
+  assert.equal(bounded.stopped, "error");
+  assert.equal(repeatedCaptures, 2);
+  assert.equal(bounded.observations.length, 0);
+});
+
+test("repeated stale targets and provider errors return control to the caller", async () => {
+  const result = await explorePackBrowser(baseOptions({
+    client: { decide: async () => decision("CLICK") },
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(),
+      executeBrowserElementAction: async () => {
+        throw new Error("The observed browser element is stale or covered.");
+      },
+    },
+  }));
+  assert.equal(result.stopped, "error");
+  assert.match(result.message, /stale or covered/u);
+
   const failedRequest = await explorePackBrowser(baseOptions({
     client: { decide: async () => { throw new Error("provider unavailable"); } },
   }));

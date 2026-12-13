@@ -30,7 +30,9 @@ test("pack_capture_evidence maps a component or page-pattern ID to its surface a
   assert.equal(resolveCaptureSurface(snapshot, "portal-home"), "surface-home", "a pattern maps through its components");
   assert.equal(resolveCaptureSurface(snapshot, "resource-list"), "surface-shell", "a pattern maps through its evidence");
   assert.throws(() => resolveCaptureSurface(snapshot, "service-list"),
-    /"service-list" has no linked surface\. Surfaces: surface-shell, surface-home\./u);
+    (error: Error) =>
+      /"service-list" has no linked surface\. Surfaces: surface-shell, surface-home\./u.test(error.message) &&
+      /pass one listed surface ID now and then link that surface/u.test(error.message));
   assert.throws(() => resolveCaptureSurface(snapshot, "unknown"), (error: Error) =>
     /is not a surface, component, or page pattern/u.test(error.message) &&
     /Components with a surface: portal-search, home-tiles/u.test(error.message) &&

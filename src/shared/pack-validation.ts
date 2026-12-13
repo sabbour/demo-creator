@@ -133,7 +133,7 @@ export function validatePaths(files: readonly { path: string }[]): void {
 }
 const extensions: Record<PackFileV1["role"], readonly string[]> = {
   source: [".tsx", ".ts"], style: [".css"], tokens: [".json"], theme: [".json"], layout: [".json"],
-  "test-fixture": [".json"], design: [".md"], "built-js": [".js"], "built-css": [".css"], "source-map": [".map"],
+  "test-fixture": [".json"], design: [".md", ".json"], "built-js": [".js"], "built-css": [".css"], "source-map": [".map"],
   font: [".woff2"], "icon-original": [".svg", ".png", ".webp"],
   "icon-transformed": [".svg", ".png", ".webp"], capture: [".png", ".jpg", ".jpeg", ".webp", ".json", ".txt"],
   "test-evidence": [".png", ".json", ".txt"], license: [".txt"],
@@ -358,7 +358,7 @@ export function validatePackCandidateOutput(value: unknown, selection: PackCandi
   let bytes = 0;
   for (const file of candidate.files) {
     bytes += utf8(file.content).byteLength;
-    if (["tokens", "theme", "layout", "test-fixture"].includes(file.role)) {
+    if (["tokens", "theme", "layout", "test-fixture"].includes(file.role) || file.path.endsWith(".json")) {
       let json: unknown;
       try { json = JSON.parse(file.content); } catch { throw new PackContractError(file.path, "Invalid JSON file."); }
       assertBoundedJson(json, true);

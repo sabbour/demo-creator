@@ -317,10 +317,13 @@ function candidateSelection(
   };
 }
 
-function mimeForRole(role: PackCandidateOutputV1["files"][number]["role"]): PackFileV1["mime"] {
+function mimeForRole(
+  path: string,
+  role: PackCandidateOutputV1["files"][number]["role"],
+): PackFileV1["mime"] {
   if (role === "source") return "text/typescript";
   if (role === "style") return "text/css";
-  if (role === "design") return "text/plain";
+  if (role === "design" && path.endsWith(".md")) return "text/plain";
   return "application/json";
 }
 
@@ -386,7 +389,7 @@ function buildDraftPackage(
   for (const source of output.files) {
     const bytes = new TextEncoder().encode(source.content);
     files.push({ path: source.path, bytes });
-    inventory.push(fileRecord(source.path, source.role, mimeForRole(source.role), bytes, sha256));
+    inventory.push(fileRecord(source.path, source.role, mimeForRole(source.path, source.role), bytes, sha256));
   }
   if (output.components.length > 0) {
     const consumer = buildPackConsumerKit(output, {
@@ -396,7 +399,7 @@ function buildDraftPackage(
     for (const source of consumer.files) {
       const bytes = new TextEncoder().encode(source.content);
       files.push({ path: source.path, bytes });
-      inventory.push(fileRecord(source.path, source.role, mimeForRole(source.role), bytes, sha256));
+      inventory.push(fileRecord(source.path, source.role, mimeForRole(source.path, source.role), bytes, sha256));
     }
     const consumerBytes = new TextEncoder().encode(JSON.stringify(consumer.manifest, null, 2));
     files.push({ path: "consumer/manifest.json", bytes: consumerBytes });

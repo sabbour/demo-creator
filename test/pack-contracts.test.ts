@@ -526,6 +526,28 @@ test("escaping, Windows devices, aliases, directory collisions, and unsafe confi
 });
 
 test("file extensions, declared files, IDs, targets, selected receipts, and asset links are enforced", () => {
+  for (const [path, role] of [
+    ["design/values.json", "design"],
+    ["design/patterns.json", "design"],
+  ] as const) {
+    const candidate = createPackCandidateFixtureV1();
+    candidate.files.push({
+      path,
+      role,
+      content: path.endsWith("patterns.json")
+        ? JSON.stringify({ schemaVersion: 1, patterns: [] })
+        : JSON.stringify({ schemaVersion: 1, categories: {} }),
+    });
+    if (path.endsWith("patterns.json")) {
+      candidate.files.push({
+        path: "DESIGN.md",
+        role: "design",
+        content: "# Design\n\n## Page and form patterns\n",
+      });
+    }
+    assert.doesNotThrow(() => validatePackCandidateOutput(candidate, selection));
+    assert.equal(path.endsWith(".json"), true);
+  }
   rejectedCandidate((c) => { c.files[0]!.path = "src/component.js"; }, /extension/);
   rejectedCandidate((c) => { c.components[0]!.sourceEntry = "src/missing.tsx"; }, /Missing source file/);
   rejectedCandidate((c) => { c.components[0]!.stylePaths = ["src/missing.css"]; }, /Missing style file/);
