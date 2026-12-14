@@ -329,13 +329,22 @@ Microsoft Foundry decision model for short Browser steps and checks.
   origin-approval, takeover, deadline/cancellation, execution-mode (`plan` is
   read-only; `autopilot` alone does not authorize mutations), and
   tool-permission gates. When the current run's tool-permission policy
-  (`Allow all`) is enabled, `browser_explore` skips the per-action prompt and
-  rechecks `Allow all`, `plan` mode, explicit site denials, credential blocking,
-  ownership, takeover, and cancellation immediately before acting (`Allow all`
-  does not enforce read-only DOM/network guarantees). When `Allow all` is off,
-  each `CLICK`, `TYPE_TEXT`, and `SELECT` shows an explicit one-action approval
-  prompt (`Approve once`) that stays open until the author responds or
-  stops/cancels the run. For general release—including
+  (`Allow all`) is enabled, `browser_explore` and direct Pack action tools
+  (`browser_click`, `browser_type`, `browser_select`, `browser_press`) skip
+  the action risk check and per-action prompt and recheck `Allow all`, `plan`
+  mode, explicit site denials, credential blocking, ownership, takeover, and
+  cancellation immediately before acting (`Allow all` does not enforce
+  read-only DOM/network guarantees). When `Allow all` is off, Main queries the
+  configured Decision model with redacted live element context for a structured
+  `low_risk` or `needs_approval` verdict across both `browser_explore` and
+  direct Pack action tools. A validated `low_risk` verdict at or above the
+  confidence threshold proceeds on the already-approved site without prompting;
+  any missing, unavailable, invalid, uncertain, or `needs_approval` verdict
+  shows an explicit one-action approval prompt (`Approve once`) that explains
+  the uncertainty or risk and stays open until the author responds or
+  stops/cancels the run. Main pins and re-evaluates the exact resolved target
+  before acting, including after approval and after cursor positioning, and
+  rejects changed targets as stale. For general release—including
   unattended Decision-1 actions or skipping main-model checks—tune thresholds
   on labeled examples and pass the
   [evaluation gate](#decision-1-evaluation-gate) on separate Icon and

@@ -14,7 +14,11 @@ import {
 import { browserViewportPresets } from "../src/shared/browser-agent.js";
 import { toPhysicalBounds } from "../src/main/reference-browser.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
-import { createBrowserEmptyState } from "../src/renderer/browser-canvas.js";
+import {
+  createBrowserEmptyState,
+  resolveSystemOneBrowserDriver,
+  systemOneDriverIndicatorState,
+} from "../src/renderer/browser-canvas.js";
 
 test("fitted browser lays the page out at exactly the preset size at any pane and display scale", () => {
   const panes = [
@@ -265,6 +269,11 @@ test("browser success status is hidden while loading and failure feedback remain
     HTMLButtonElement: class {},
     HTMLInputElement: class {},
     rendererErrorText,
+    resolveSystemOneBrowserDriver,
+    systemOneDriverIndicatorState,
+    modelDefaults: {},
+    packBrowserDriver: "standard",
+    decisionConnectionReady: false,
   };
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -525,6 +534,11 @@ test("shared browser glows only while the agent controls that browser", async ()
     updateFluentButton: () => {},
     HTMLButtonElement: class {},
     HTMLInputElement: class {},
+    resolveSystemOneBrowserDriver,
+    systemOneDriverIndicatorState,
+    modelDefaults: {},
+    packBrowserDriver: "standard",
+    decisionConnectionReady: false,
   };
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -844,9 +858,10 @@ test("the browser status bar exposes the driver and share action", async () => {
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
     ["appendBrowserCanvasControls", "browserAgentActionStatus",
+      "systemOneDriverIndicatorState",
       "browserAgentIsDriving", "browserDriverStatusText",
       "browserUserHasControl", "createViewportMenu"].includes(item.name.text));
-  assert.equal(declarations.length, 6);
+  assert.equal(declarations.length, 7);
   class Element {
     children: Element[] = [];
     attributes = new Map<string, string>();
@@ -1371,9 +1386,10 @@ test("app and transition states never report You are browsing and expose truthfu
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
     ["appendBrowserCanvasControls", "browserAgentActionStatus",
+      "systemOneDriverIndicatorState",
       "browserAgentIsDriving", "browserDriverStatusText",
       "browserUserHasControl", "createViewportMenu"].includes(item.name.text));
-  assert.equal(declarations.length, 6);
+  assert.equal(declarations.length, 7);
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;

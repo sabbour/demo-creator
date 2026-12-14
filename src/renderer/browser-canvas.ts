@@ -42,6 +42,10 @@ export interface BrowserCanvasProps {
   packShareEligible: boolean;
   activeTurn: boolean;
   viewportPresets: readonly BrowserViewportPreset[];
+  systemOneDriver?: {
+    selected: boolean;
+    ready: boolean;
+  };
   dependencies: BrowserCanvasDependencies;
   sourceUrl: string | null;
   observeViewport(viewport: HTMLElement): void;
@@ -342,6 +346,21 @@ export function appendBrowserCanvasControls(
     driver.append(progress);
   }
   statusBar.append(driver);
+  const systemOneState = systemOneDriverIndicatorState(
+    props.systemOneDriver?.selected === true,
+    props.systemOneDriver?.ready === true,
+  );
+  const systemOneIndicator = props.dependencies.textElement(
+    "span",
+    systemOneState.text,
+    systemOneState.className,
+  );
+  systemOneIndicator.id = "m1d-browser-systemone";
+  systemOneIndicator.setAttribute("role", "status");
+  systemOneIndicator.setAttribute("aria-live", "polite");
+  systemOneIndicator.setAttribute("aria-label", systemOneState.accessibleLabel);
+  systemOneIndicator.title = systemOneState.accessibleLabel;
+  statusBar.append(systemOneIndicator);
   if (agentDriving) {
     const takeover = props.dependencies.button("Take over", () => {
       if (state) void props.onStopSharing(state.browserId);
@@ -358,6 +377,42 @@ export function appendBrowserCanvasControls(
   statusBar.append(divider);
   statusBar.append(createViewportMenu(props));
   panel.append(statusBar);
+}
+
+export function resolveSystemOneBrowserDriver(
+  browserDefault: string | undefined,
+  legacyDriver: "standard" | "decision-1",
+  ready: boolean,
+): { selected: boolean; ready: boolean } {
+  const selectedDriver = browserDefault === "standard" || browserDefault === "decision-1"
+    ? browserDefault
+    : legacyDriver;
+  return {
+    selected: selectedDriver === "decision-1",
+    ready,
+  };
+}
+
+export function systemOneDriverIndicatorState(
+  selected: boolean,
+  ready: boolean,
+): {
+  enabled: boolean;
+  text: string;
+  className: string;
+  accessibleLabel: string;
+} {
+  const enabled = selected && ready;
+  return {
+    enabled,
+    text: `SystemOne · ${enabled ? "Enabled" : "Disabled"}`,
+    className: `reference-browser-systemone${enabled ? " is-enabled" : " is-disabled"}`,
+    accessibleLabel: enabled
+      ? "SystemOne browser driver: enabled. Decision-1 is selected and ready."
+      : selected
+        ? "SystemOne browser driver: disabled. Decision-1 is selected but its connection is not ready."
+        : "SystemOne browser driver: disabled. Decision-1 is not selected.",
+  };
 }
 
 export function browserUserHasControl(

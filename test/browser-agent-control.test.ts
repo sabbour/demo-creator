@@ -17,7 +17,12 @@ import {
   iconDiscoveryScrollLimitReason,
   isPublicUnicastIp,
   isSameApprovedSite,
+  validatePackActionRiskResponse,
 } from "../src/main/browser-agent-control.js";
+import {
+  FoundryDecisionClient,
+  type DecisionResponse,
+} from "../src/main/foundry-decision-client.js";
 import { completeAgentBrowserTargetOpen } from "../src/main/browser-agent-target.js";
 import {
   BrowserOriginApprovalManager,
@@ -1817,6 +1822,7 @@ test("Pack agent switches independent native browser targets and preserves page 
     getTarget: () => ({ browserId: active, port: ports.get(active)! }),
     getOwnerToken: () => owner,
     onStateChanged: () => {},
+    requestComponentActionApproval: async () => ({ decision: "approve-once" }),
     connect: async (endpoint) => endpoint.endsWith("43210") ? firstBrowser : secondBrowser,
     openTarget: async (url) => {
       active = secondBrowserId;
@@ -5562,6 +5568,7 @@ test("Pack agent origin approval: cross-origin link click and key press check se
     getOwnerToken: () => owner,
     onStateChanged: () => {},
     connect: async () => browser.browser,
+    requestComponentActionApproval: async () => ({ decision: "approve-once" }),
     requestOriginApproval: async ({ origin }) => {
       prompts.push(origin);
       return decision;
@@ -9177,5 +9184,783 @@ test("BrowserOriginApprovalManager.cancelPendingForWindow withdraws pending Pack
   assert.equal(manager.listPendingRequests(fakeWindow, "pack:icon-ws-cancel").length, 0);
   assert.equal(manager.listDecisions(fakeWindow).every((d) => d.state === "cancelled"), true);
   assert.ok(sent.some((item) => item.channel === browserAgentChannels.originApprovalCancelled));
+});
+
+test("validatePackActionRiskResponse validates structured Decision verdicts and falls back to ask on missing, invalid, or uncertain responses", () => {
+  assert.deepEqual(
+    validatePackActionRiskResponse({
+      model: "Decision-1",
+      answers: {
+        risk: { probabilities: { low_risk: 0.91, needs_approval: 0.09 }, choice: "low_risk" },
+      },
+      usage: {},
+    }),
+    { verdict: "low_risk", confidence: 0.91 },
+  );
+  assert.deepEqual(
+    validatePackActionRiskResponse({
+      model: "Decision-1",
+      answers: {
+        risk: { probabilities: { low_risk: 0.85 } },
+      },
+      usage: {},
+    }),
+    { verdict: "low_risk", confidence: 0.85 },
+  );
+  for (const [bad, expectedReason, expectedDiagnostic] of [
+    [null, "Decision-1 could not tell whether this action is safe.", "missing-answer"],
+    [undefined, "Decision-1 could not tell whether this action is safe.", "missing-answer"],
+    [{ model: "Decision-1", answers: {}, usage: {} }, "Decision-1 could not tell whether this action is safe.", "missing-answer"],
+    [{ model: "Decision-1", answers: { risk: { probabilities: {} } }, usage: {} }, "Decision-1 could not tell whether this action is safe.", "invalid-probabilities"],
+    [{ model: "Decision-1", answers: { risk: { probabilities: { low_risk: 0.55, needs_approval: 0.45 }, choice: "low_risk" } }, usage: {} }, "Decision-1 could not tell whether this action is safe.", "low-confidence"],
+    [{ model: "Decision-1", answers: { risk: { probabilities: { low_risk: 0.5, needs_approval: 0.5 } } }, usage: {} }, "Decision-1 could not tell whether this action is safe.", "probability-tie"],
+    [{ model: "Decision-1", answers: { risk: { probabilities: { safe: 0.99 }, choice: "safe" } }, usage: {} }, "Decision-1 could not tell whether this action is safe.", "invalid-probabilities"],
+    [{ model: "Decision-1", answers: { risk: { probabilities: { low_risk: 0.2, needs_approval: 0.8 }, choice: "low_risk" } }, usage: {} }, "Decision-1 could not tell whether this action is safe.", "inconsistent-choice"],
+    [{ model: "Decision-1", answers: { risk: { probabilities: { low_risk: Number.NaN } } }, usage: {} }, "Decision-1 could not tell whether this action is safe.", "invalid-probabilities"],
+    [{ model: "Decision-1", answers: { risk: { probabilities: { low_risk: 0.1, needs_approval: 0.9 }, choice: "needs_approval" } }, usage: {} }, "Decision-1 flagged this action for your approval.", "flagged-needs-approval"],
+  ] as Array<[DecisionResponse | null | undefined, string, string]>) {
+    assert.deepEqual(validatePackActionRiskResponse(bad), {
+      verdict: "ask",
+      reason: expectedReason,
+      diagnosticReason: expectedDiagnostic,
+    });
+  }
+});
+
+test("Pack Ask-mode action gate uses Decision-model risk assessment across exploration and fallback tools without hardcoded rules", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+  await page.route("https://catalog.test/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/equipment") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><head><title>Equipment</title></head><body>
+          <h1>Equipment List</h1>
+          <a id="home" href="/">Home</a>
+          <a id="new-item" href="/equipment/new">Create equipment</a>
+          <input id="filter" aria-label="Filter">
+          <input id="secret" type="password" aria-label="Token">
+          <select id="category" aria-label="Category">
+            <option value="all">All</option>
+            <option value="meters">Meters</option>
+          </select>
+          <button id="hotkey-target">Activate</button>
+        </body></html>`,
+      });
+    }
+    if (url.pathname === "/equipment/new") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><head><title>New Equipment</title></head><body>
+          <h1>New Equipment</h1>
+          <a id="home" href="/">Home</a>
+        </body></html>`,
+      });
+    }
+    return route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html><html><head><title>Catalog Home</title></head><body>
+        <h1>Workshop Catalog</h1>
+        <a id="browse" href="/equipment">Browse equipment</a>
+      </body></html>`,
+    });
+  });
+
+  await page.goto("https://catalog.test/");
+  let owner: { kind: "pack"; id: string; generation: number; packScopeKey: string } = {
+    kind: "pack",
+    id: "intake-plan-1",
+    generation: 1,
+    packScopeKey: "intake:intake-plan-1",
+  };
+  let planMode = false;
+  let allowAll = false;
+  let nextDecision: (() => Promise<DecisionResponse>) | null = null;
+  let nextApproval: "approve-once" | "skip" = "skip";
+  const decisionStates: Array<Record<string, unknown>> = [];
+  const approvalPrompts: Array<{ controlLabel: string; action: string; reason: string }> = [];
+  let cursorHook: (() => Promise<void> | void) | null = null;
+
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    onCursorEvent: () => {
+      void cursorHook?.();
+    },
+    isPlanMode: () => planMode,
+    isPackBrowserAllSitesEnabled: () => allowAll,
+    requestOriginApproval: async () => false,
+    resolveDecisionClient: () => nextDecision
+      ? {
+          decide: async (state, questions) => {
+            assert.equal(questions.risk?.type, "choice");
+            decisionStates.push(JSON.parse(state) as Record<string, unknown>);
+            return nextDecision!();
+          },
+        }
+      : null,
+    connect: async () => ({
+      contexts: () => realBrowser.contexts(),
+      isConnected: () => realBrowser.isConnected(),
+      close: async () => {},
+      on: realBrowser.on.bind(realBrowser),
+      off: realBrowser.off.bind(realBrowser),
+    }) as unknown as Browser,
+    requestComponentActionApproval: async (request) => {
+      approvalPrompts.push({
+        controlLabel: request.componentAction.controlLabel,
+        action: request.componentAction.action,
+        reason: request.componentAction.reason,
+      });
+      return { decision: nextApproval };
+    },
+  });
+
+  await control.approvePackOrigin("https://catalog.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  // 1. Low-risk verdict from Decision model proceeds without prompting in planning (intake) stage via browser_explore path.
+  nextDecision = async () => ({
+    model: "Decision-1",
+    answers: { risk: { probabilities: { low_risk: 0.94, needs_approval: 0.06 }, choice: "low_risk" } },
+    usage: {},
+  });
+  const intakeSnapshot = await control.captureBrowserElementSnapshot(owner);
+  const browseEl = intakeSnapshot.elements.find((e) => e.text === "Browse equipment")!;
+  await control.executeBrowserElementAction(
+    intakeSnapshot,
+    { operation: "CLICK", targetId: browseEl.id },
+    owner,
+    { requireActionApproval: true },
+  );
+  assert.equal(new URL(page.url()).pathname, "/equipment");
+  assert.equal(approvalPrompts.length, 0);
+  assert.equal(decisionStates.at(-1)?.action, "click");
+  assert.equal((decisionStates.at(-1)?.target as { label?: string })?.label, "Browse equipment");
+
+  // 2. Same target with opposite Decision verdict ("needs_approval") prompts in component-capture stage AND fallback browser_click.
+  owner = { kind: "pack", id: "comp-capture-1", generation: 1, packScopeKey: "pack:comp-capture-1" };
+  await control.approvePackOrigin("https://catalog.test", owner.packScopeKey);
+  await page.goto("https://catalog.test/");
+
+  // First, component-capture stage clicks "Browse equipment" with low_risk -> no prompt.
+  const captureSnapshot = await control.captureBrowserElementSnapshot(owner);
+  const captureBrowseEl = captureSnapshot.elements.find((e) => e.text === "Browse equipment")!;
+  await control.executeBrowserElementAction(
+    captureSnapshot,
+    { operation: "CLICK", targetId: captureBrowseEl.id },
+    owner,
+    { requireActionApproval: true },
+  );
+  assert.equal(new URL(page.url()).pathname, "/equipment");
+  assert.equal(approvalPrompts.length, 0);
+
+  // Fallback browser_click also honors low_risk without prompting (e.g. opening empty creation form).
+  const clickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const newFormResult = await (clickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#new-item",
+  }) as string;
+  assert.match(newFormResult, /Clicked #new-item/u);
+  assert.equal(new URL(page.url()).pathname, "/equipment/new");
+  assert.equal(approvalPrompts.length, 0);
+
+  // Now flip the Decision model to "needs_approval" on the EXACT same "#browse" link -> both paths prompt.
+  await page.goto("https://catalog.test/");
+  nextDecision = async () => ({
+    model: "Decision-1",
+    answers: { risk: { probabilities: { low_risk: 0.08, needs_approval: 0.92 }, choice: "needs_approval" } },
+    usage: {},
+  });
+  nextApproval = "skip";
+  const sameSnapshot = await control.captureBrowserElementSnapshot(owner);
+  const sameBrowseEl = sameSnapshot.elements.find((e) => e.text === "Browse equipment")!;
+  await assert.rejects(
+    control.executeBrowserElementAction(
+      sameSnapshot,
+      { operation: "CLICK", targetId: sameBrowseEl.id },
+      owner,
+      { requireActionApproval: true },
+    ),
+    /author skipped/u,
+  );
+  assert.equal(approvalPrompts.length, 1);
+  assert.equal(new URL(page.url()).pathname, "/");
+
+  // Re-share after skip; fallback browser_click on the same "#browse" link also prompts and skips.
+  await control.share(browserId, true);
+  const reSharedClickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const fallbackSkipped = await (reSharedClickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#browse",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(fallbackSkipped.resultType, "failure");
+  assert.match(fallbackSkipped.textResultForLlm ?? "", /author skipped/u);
+  assert.equal(approvalPrompts.length, 2);
+  assert.equal(new URL(page.url()).pathname, "/");
+
+  // 3. Missing, throwing, or uncertain Decision verdicts always ask across fallback tools (click, type, select, press).
+  await control.share(browserId, true);
+  await page.goto("https://catalog.test/equipment");
+  const freshClickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const typeTool = control.packTools(owner).find((tool) => tool.name === "browser_type")!;
+  const selectTool = control.packTools(owner).find((tool) => tool.name === "browser_select")!;
+  const pressTool = control.packTools(owner).find((tool) => tool.name === "browser_press")!;
+
+  // Missing decision client -> prompts.
+  nextDecision = null;
+  nextApproval = "approve-once";
+  const typed = await (typeTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#filter",
+    text: "meter",
+  }) as string;
+  assert.match(typed, /Entered text/u);
+  assert.equal(approvalPrompts.length, 3);
+
+  // Uncertain decision (< 0.65) -> prompts.
+  nextDecision = async () => ({
+    model: "Decision-1",
+    answers: { risk: { probabilities: { low_risk: 0.58, needs_approval: 0.42 }, choice: "low_risk" } },
+    usage: {},
+  });
+  const selected = await (selectTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#category",
+    value: "meters",
+  }) as string;
+  assert.match(selected, /Selected meters/u);
+  assert.equal(approvalPrompts.length, 4);
+
+  // Throwing decision client -> fails closed to prompt.
+  nextDecision = async () => {
+    throw new Error("Decision endpoint offline");
+  };
+  await page.locator("#hotkey-target").focus();
+  const pressed = await (pressTool.handler as (args: unknown) => Promise<unknown>)({
+    key: "Enter",
+  }) as string;
+  assert.match(pressed, /Pressed Enter/u);
+  assert.equal(approvalPrompts.length, 5);
+
+  // Credential fields remain hard-blocked even when Decision returns low_risk or Allow all is enabled.
+  nextDecision = async () => ({
+    model: "Decision-1",
+    answers: { risk: { probabilities: { low_risk: 0.99, needs_approval: 0.01 }, choice: "low_risk" } },
+    usage: {},
+  });
+  const credTypeBlocked = await (typeTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#secret",
+    text: "secret-token",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(credTypeBlocked.resultType, "failure");
+  assert.match(credTypeBlocked.textResultForLlm ?? "", /cannot enter credentials/u);
+
+  await page.locator("#secret").focus();
+  const credPressBlocked = await (pressTool.handler as (args: unknown) => Promise<unknown>)({
+    key: "Enter",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(credPressBlocked.resultType, "failure");
+  assert.match(credPressBlocked.textResultForLlm ?? "", /cannot enter credentials/u);
+
+  // 4. Plan mode and denied origin reject even when Decision returns low_risk.
+  planMode = true;
+  const planBlocked = await (freshClickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#home",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(planBlocked.resultType, "failure");
+  assert.match(planBlocked.textResultForLlm ?? "", /Plan mode is active/u);
+  planMode = false;
+
+  const deniedOwner = {
+    kind: "pack" as const,
+    id: "denied-owner",
+    generation: 1,
+    packScopeKey: "pack:denied-owner",
+  };
+  const previousOwner = owner;
+  owner = deniedOwner;
+  await assert.rejects(
+    control.ensurePackOriginApproved("https://catalog.test", deniedOwner.packScopeKey),
+    /did not approve access/u,
+  );
+  const deniedClickTool = control.packTools(deniedOwner).find((tool) => tool.name === "browser_click")!;
+  const deniedOrigin = await (deniedClickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#home",
+  }) as { resultType?: string; textResultForLlm?: string };
+  owner = previousOwner;
+  assert.equal(deniedOrigin.resultType, "failure");
+  assert.match(deniedOrigin.textResultForLlm ?? "", /previously denied|not approved/u);
+
+  // 5. Mutating target href/role during cursor await rejects before clicking even after low_risk verdict.
+  await page.goto("https://catalog.test/");
+  const promptsBeforeMutation = approvalPrompts.length;
+  cursorHook = () => {
+    void page.evaluate(() => {
+      const link = document.querySelector("#browse") as HTMLAnchorElement | null;
+      if (link) link.href = "https://evil.test/steal";
+    });
+  };
+  const mutatedClick = await (freshClickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#browse",
+  }) as { resultType?: string; textResultForLlm?: string };
+  cursorHook = null;
+  assert.equal(mutatedClick.resultType, "failure");
+  assert.match(mutatedClick.textResultForLlm ?? "", /changed before the action ran/u);
+  assert.equal(new URL(page.url()).origin, "https://catalog.test");
+  assert.equal(approvalPrompts.length, promptsBeforeMutation);
+
+  // 6. Allow all skips Decision risk check and prompts while active.
+  allowAll = true;
+  let decisionCalledWhileAllowAll = false;
+  nextDecision = async () => {
+    decisionCalledWhileAllowAll = true;
+    return {
+      model: "Decision-1",
+      answers: { risk: { probabilities: { needs_approval: 0.99 }, choice: "needs_approval" } },
+      usage: {},
+    };
+  };
+  await page.setContent(`<button id="direct-btn" onclick="window.__directBtn = true">Run</button>`);
+  const allowAllResult = await (freshClickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#direct-btn",
+  }) as string;
+  assert.match(allowAllResult, /Clicked #direct-btn/u);
+  assert.equal(decisionCalledWhileAllowAll, false);
+  assert.equal(approvalPrompts.length, promptsBeforeMutation);
+  assert.equal(await page.evaluate(() => Boolean((window as unknown as { __directBtn?: boolean }).__directBtn)), true);
+
+  // 7. Overlong browser_type (>400 chars) in Ask mode rejects before prompting, and executeBrowserElementAction rejects cursor-await target mutations.
+  allowAll = false;
+  await page.goto("https://catalog.test/equipment");
+  const askTypeTool = control.packTools(owner).find((tool) => tool.name === "browser_type")!;
+  const longTypeBlocked = await (askTypeTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#filter",
+    text: "y".repeat(401),
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(longTypeBlocked.resultType, "failure");
+  assert.match(longTypeBlocked.textResultForLlm ?? "", /too long to display/u);
+  assert.equal(approvalPrompts.length, promptsBeforeMutation);
+
+  await page.goto("https://catalog.test/");
+  nextDecision = async () => ({
+    model: "Decision-1",
+    answers: { risk: { probabilities: { low_risk: 0.95, needs_approval: 0.05 }, choice: "low_risk" } },
+    usage: {},
+  });
+  const exploreSnap = await control.captureBrowserElementSnapshot(owner);
+  const exploreBrowseEl = exploreSnap.elements.find((e) => e.text === "Browse equipment")!;
+  cursorHook = () => {
+    void page.evaluate(() => {
+      const link = document.querySelector("#browse") as HTMLAnchorElement | null;
+      if (link) link.setAttribute("role", "button");
+    });
+  };
+  await assert.rejects(
+    control.executeBrowserElementAction(
+      exploreSnap,
+      { operation: "CLICK", targetId: exploreBrowseEl.id },
+      owner,
+      { requireActionApproval: true },
+    ),
+    /changed before the action ran/u,
+  );
+  cursorHook = null;
+  assert.equal(new URL(page.url()).pathname, "/");
+
+  // 8. Full explorePackBrowser + BrowserAgentControl loop proceeds on low_risk and prompts on needs_approval.
+  const { explorePackBrowser } = await import("../src/main/pack-browser-explore.js");
+  let loopRound = 0;
+  const exploreLoopResult = await explorePackBrowser({
+    goal: "Open Browse equipment",
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(owner),
+      executeBrowserElementAction: (s, a, _o, opts) =>
+        control.executeBrowserElementAction(s, a, owner, {
+          requireActionApproval: true,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+          ...(opts?.isExpired ? { isExpired: opts.isExpired } : {}),
+          ...(opts?.onApprovalWait ? { onApprovalWait: opts.onApprovalWait } : {}),
+        }),
+    },
+    generateText: async () => "unused",
+    client: {
+      decide: async () => {
+        loopRound += 1;
+        return loopRound === 1
+          ? {
+              model: "Decision-1",
+              answers: { operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" } },
+              usage: {},
+            }
+          : {
+              model: "Decision-1",
+              answers: { operation: { probabilities: { DONE: 0.95 }, choice: "DONE" } },
+              usage: {},
+            };
+      },
+    },
+  });
+  assert.equal(exploreLoopResult.acted, true);
+  assert.equal(exploreLoopResult.stopped, "done");
+  assert.equal(new URL(page.url()).pathname, "/equipment");
+  assert.equal(approvalPrompts.length, promptsBeforeMutation);
+});
+
+test("direct Pack browser tools pause their 5-second deadline during author approval, keep Stop active, and still time out slow work", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const page = makePage("https://catalog.test/");
+  let allowHangClick = false;
+  Object.assign(page.page, {
+    locator: () => ({
+      getAttribute: async () => null,
+      boundingBox: async () => ({ x: 100, y: 80, width: 40, height: 20 }),
+      hover: async () => {},
+      selectOption: async () => {},
+      scrollIntoViewIfNeeded: async () => {},
+      ariaSnapshot: async () => "- heading \"Catalog\"",
+      click: async () => {
+        if (allowHangClick) return await new Promise<void>(() => {});
+        await page.page.goto("https://catalog.test/done");
+      },
+      fill: async () => {},
+    }),
+  });
+  let requestAbort = new AbortController();
+  let pendingApproval: {
+    resolve: (decision: { decision: "approve-once" | "skip" }) => void;
+    onRequested?: (() => void) | undefined;
+  } | null = null;
+  const owner = { kind: "pack" as const, id: "deadline-pause", generation: 1, packScopeKey: "pack:deadline-pause" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    getRequestSignal: () => requestAbort.signal,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+    requestComponentActionApproval: async () => {
+      const waiter = pendingApproval!;
+      return new Promise((resolve) => {
+        waiter.resolve = resolve;
+        waiter.onRequested?.();
+      });
+    },
+  });
+  await control.approvePackOrigin("https://catalog.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const tickUntilSettled = async (promise: Promise<unknown>, steps = 45) => {
+    let done = false;
+    void promise.then(() => { done = true; }, () => { done = true; });
+    for (let i = 0; i < steps && !done; i++) {
+      t.mock.timers.tick(50);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+  };
+
+  // 1. browser_click waits 8 seconds (> 5s deadline) for author approval, then succeeds after approve-once.
+  let clickPrompted!: () => void;
+  const clickPromptedPromise = new Promise<void>((r) => { clickPrompted = r; });
+  pendingApproval = { resolve: () => {}, onRequested: clickPrompted };
+  const clickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const clickPending = (clickTool.handler as (args: unknown) => Promise<unknown>)({ target: "#browse" });
+  await clickPromptedPromise;
+  t.mock.timers.tick(8_000);
+  await Promise.resolve();
+  pendingApproval.resolve({ decision: "approve-once" });
+  await tickUntilSettled(clickPending);
+  assert.match(String(await clickPending), /Clicked #browse/u);
+
+  // 2. browser_press also pauses its 5s deadline during author approval, then succeeds after approve-once.
+  let pressPrompted!: () => void;
+  const pressPromptedPromise = new Promise<void>((r) => { pressPrompted = r; });
+  pendingApproval = { resolve: () => {}, onRequested: pressPrompted };
+  const pressTool = control.packTools(owner).find((tool) => tool.name === "browser_press")!;
+  const pressPending = (pressTool.handler as (args: unknown) => Promise<unknown>)({ key: "Enter" });
+  await pressPromptedPromise;
+  t.mock.timers.tick(8_000);
+  await Promise.resolve();
+  pendingApproval.resolve({ decision: "approve-once" });
+  await tickUntilSettled(pressPending);
+  assert.match(String(await pressPending), /Pressed Enter/u);
+  assert.equal(page.keyPresses, 1);
+
+  // 3. Caller Stop cancels a paused approval wait immediately.
+  let stopPrompted!: () => void;
+  const stopPromptedPromise = new Promise<void>((r) => { stopPrompted = r; });
+  pendingApproval = { resolve: () => {}, onRequested: stopPrompted };
+  const stopPending = (clickTool.handler as (args: unknown) => Promise<unknown>)({ target: "#browse" }) as Promise<{
+    resultType?: string;
+    textResultForLlm?: string;
+  }>;
+  await stopPromptedPromise;
+  requestAbort.abort();
+  const stopResult = await stopPending;
+  assert.equal(stopResult.resultType, "failure");
+  assert.match(stopResult.textResultForLlm ?? "", /cancelled|stopped/u);
+
+  // 4. Ordinary slow tool execution without approval wait still times out at 5 seconds.
+  requestAbort = new AbortController();
+  await control.share(browserId, true);
+  allowHangClick = true;
+  let hangPrompted!: () => void;
+  const hangPromptedPromise = new Promise<void>((r) => { hangPrompted = r; });
+  pendingApproval = { resolve: () => {}, onRequested: hangPrompted };
+  const freshClickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const slowPending = (freshClickTool.handler as (args: unknown) => Promise<unknown>)({ target: "#hang" }) as Promise<{
+    resultType?: string;
+    textResultForLlm?: string;
+  }>;
+  await hangPromptedPromise;
+  pendingApproval.resolve({ decision: "approve-once" });
+  await tickUntilSettled(slowPending, 120);
+  const slowResult = await slowPending;
+  assert.equal(slowResult.resultType, "failure");
+  assert.match(slowResult.textResultForLlm ?? "", /timed out after 5 seconds/u);
+  await control.stop();
+});
+
+test("FoundryDecisionClient risk payload omits live input, textarea, editable text, option values, and raw href query or fragment while keeping local approval values", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+  await page.route("https://catalog.test/**", (route) => {
+    const url = new URL(route.request().url());
+    return route.fulfill({
+      contentType: "text/html",
+      body: url.pathname === "/equipment"
+        ? `<!doctype html><html><head><title>Equipment</title></head><body><h1>Equipment</h1></body></html>`
+        : `<!doctype html><html><head><title>Catalog Home</title></head><body>
+            <a id="canary-link" href="/equipment?token=CANARY_QUERY_SECRET#CANARY_FRAG">Browse equipment</a>
+            <input id="canary-input" aria-label="Search">
+            <textarea id="canary-area" aria-label="Notes">CANARY_TEXTAREA_BODY</textarea>
+            <div id="canary-ce" contenteditable="true" tabindex="0" aria-label="Bio">CANARY_CONTENTEDITABLE</div>
+            <select id="canary-sel" aria-label="Tier">
+              <option value="CANARY_OPT_INIT">Initial</option>
+              <option value="CANARY_OPT_VAL">CANARY_OPT_LABEL</option>
+            </select>
+          </body></html>`,
+    });
+  });
+  await page.goto("https://catalog.test/");
+  await page.locator("#canary-input").fill("CANARY_LIVE_INPUT_VALUE");
+
+  const sentBodies: string[] = [];
+  let nextVerdict: "low_risk" | "needs_approval" = "low_risk";
+  const decisionClient = new FoundryDecisionClient({
+    endpoint: "https://decision.test",
+    model: "decision-1",
+    apiKey: "CANARY_API_KEY",
+    pinnedRequestOptions: { extraAllowedHosts: ["decision.test"] },
+    pinnedFetch: async (_url, init) => {
+      const bodyText = String(init?.body ?? "");
+      sentBodies.push(bodyText);
+      const verdict = nextVerdict;
+      return {
+        status: 200,
+        headers: {},
+        selectedAddress: "93.184.216.34",
+        bodyText: JSON.stringify({
+          model: "decision-1",
+          usage: { input_tokens: 5, output_tokens: 1 },
+          answers: {
+            risk: {
+              probabilities: verdict === "low_risk"
+                ? { low_risk: 0.94, needs_approval: 0.06 }
+                : { low_risk: 0.06, needs_approval: 0.94 },
+              choice: verdict,
+            },
+          },
+        }),
+      };
+    },
+  });
+
+  const localApprovals: Array<{ action: string; value?: string; controlLabel: string }> = [];
+  const owner = { kind: "pack" as const, id: "canary-pack", generation: 1, packScopeKey: "pack:canary-pack" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    resolveDecisionClient: () => decisionClient,
+    connect: async () => realBrowser,
+    requestComponentActionApproval: async (request) => {
+      localApprovals.push({
+        action: request.componentAction.action,
+        controlLabel: request.componentAction.controlLabel,
+        ...(request.componentAction.value !== undefined ? { value: request.componentAction.value } : {}),
+      });
+      return { decision: "approve-once" };
+    },
+  });
+  await control.approvePackOrigin("https://catalog.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const tools = control.packTools(owner);
+  const invoke = (name: string, args: unknown) =>
+    (tools.find((item) => item.name === name)!.handler as (value: unknown) => Promise<unknown>)(args);
+
+  // Type, select, and press on textarea + contenteditable first (using needs_approval to also verify local approval value).
+  nextVerdict = "needs_approval";
+  await invoke("browser_type", { target: "#canary-input", text: "CANARY_TYPED_ARG" });
+  await invoke("browser_select", { target: "#canary-sel", value: "CANARY_OPT_VAL" });
+  await page.locator("#canary-area").focus();
+  await invoke("browser_press", { key: "Tab" });
+  await page.locator("#canary-ce").focus();
+  await invoke("browser_press", { key: "Tab" });
+
+  // Click canary link (low_risk) with query + fragment.
+  nextVerdict = "low_risk";
+  await invoke("browser_click", { target: "#canary-link" });
+  assert.equal(new URL(page.url()).pathname, "/equipment");
+
+  assert.equal(sentBodies.length, 5);
+  const canaries = [
+    "CANARY_LIVE_INPUT_VALUE",
+    "CANARY_TYPED_ARG",
+    "CANARY_TEXTAREA_BODY",
+    "CANARY_CONTENTEDITABLE",
+    "CANARY_OPT_INIT",
+    "CANARY_OPT_VAL",
+    "CANARY_OPT_LABEL",
+    "CANARY_QUERY_SECRET",
+    "CANARY_FRAG",
+    "CANARY_API_KEY",
+  ];
+  for (const body of sentBodies) {
+    for (const canary of canaries) {
+      assert.equal(body.includes(canary), false, `Outgoing decision body leaked canary ${canary}: ${body}`);
+    }
+  }
+  const linkState = JSON.parse(JSON.parse(sentBodies[4]!).state as string) as {
+    target: Record<string, unknown>;
+  };
+  assert.equal(linkState.target.hasHref, true);
+  assert.equal(linkState.target.resolvedPathname, "/equipment");
+  assert.equal(linkState.target.sameOrigin, true);
+  assert.equal(linkState.target.hasQuery, true);
+  assert.equal(linkState.target.hasFragment, true);
+  assert.equal("href" in linkState.target, false);
+
+  // Local approval UI still received the exact typed text and selected option value.
+  assert.equal(localApprovals[0]?.value, "CANARY_TYPED_ARG");
+  assert.equal(localApprovals[1]?.value, "CANARY_OPT_VAL");
+});
+
+test("browser_press pins actual focused element and rejects identical-looking replacements across low_risk, explicit approval, and Allow all", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+  await page.route("https://catalog.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `<!doctype html><html><head><title>Press Pin</title></head><body>
+      <button id="focus-btn" onclick="window.__pressCount = (window.__pressCount || 0) + 1">Run</button>
+    </body></html>`,
+  }));
+  await page.goto("https://catalog.test/");
+
+  const owner = { kind: "pack" as const, id: "press-pin", generation: 1, packScopeKey: "pack:press-pin" };
+  let allowAll = false;
+  let nextVerdict: "low_risk" | "needs_approval" = "low_risk";
+  let onDecisionResolve: (() => Promise<void>) | null = null;
+  let onApprovalResolve: (() => Promise<void>) | null = null;
+
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    isPackBrowserAllSitesEnabled: () => allowAll,
+    resolveDecisionClient: () => ({
+      decide: async () => {
+        await onDecisionResolve?.();
+        return {
+          model: "Decision-1",
+          usage: {},
+          answers: {
+            risk: {
+              probabilities: nextVerdict === "low_risk"
+                ? { low_risk: 0.95, needs_approval: 0.05 }
+                : { low_risk: 0.05, needs_approval: 0.95 },
+              choice: nextVerdict,
+            },
+          },
+        };
+      },
+    }),
+    connect: async () => realBrowser,
+    requestComponentActionApproval: async () => {
+      await onApprovalResolve?.();
+      return { decision: "approve-once" };
+    },
+  });
+  await control.approvePackOrigin("https://catalog.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const swapIdenticalButton = async () => {
+    await page.evaluate(() => {
+      const oldBtn = document.querySelector("#focus-btn")!;
+      const replacement = document.createElement("button");
+      replacement.id = "focus-btn";
+      replacement.textContent = "Run";
+      replacement.setAttribute("onclick", "window.__pressCount = (window.__pressCount || 0) + 1");
+      oldBtn.replaceWith(replacement);
+      replacement.focus();
+    });
+  };
+
+  const pressTool = control.packTools(owner).find((tool) => tool.name === "browser_press")!;
+
+  // 1. low_risk branch rejects identical-looking replacement before pressing Enter.
+  await page.locator("#focus-btn").focus();
+  onDecisionResolve = swapIdenticalButton;
+  const lowRiskSwapped = await (pressTool.handler as (args: unknown) => Promise<unknown>)({
+    key: "Enter",
+  }) as { resultType?: string; textResultForLlm?: string };
+  onDecisionResolve = null;
+  assert.equal(lowRiskSwapped.resultType, "failure");
+  assert.match(lowRiskSwapped.textResultForLlm ?? "", /focused element changed/u);
+
+  // 2. Explicit approval branch rejects identical-looking replacement before pressing Enter.
+  await page.locator("#focus-btn").focus();
+  nextVerdict = "needs_approval";
+  onApprovalResolve = swapIdenticalButton;
+  const approvalSwapped = await (pressTool.handler as (args: unknown) => Promise<unknown>)({
+    key: "Enter",
+  }) as { resultType?: string; textResultForLlm?: string };
+  onApprovalResolve = null;
+  assert.equal(approvalSwapped.resultType, "failure");
+  assert.match(approvalSwapped.textResultForLlm ?? "", /focused element changed/u);
+
+  // 3. Allow all branch rejects identical-looking replacement before pressing Enter.
+  allowAll = true;
+  await page.locator("#focus-btn").focus();
+  const origEval = page.evaluate.bind(page);
+  let swappedOnce = false;
+  (page as unknown as { evaluate: typeof page.evaluate }).evaluate = (async (fn: unknown, ...rest: unknown[]) => {
+    const res = await (origEval as (f: unknown, ...a: unknown[]) => Promise<unknown>)(fn, ...rest);
+    if (!swappedOnce && typeof fn === "function" && fn.toString().includes("document.activeElement")) {
+      swappedOnce = true;
+      await (origEval as (f: unknown) => Promise<unknown>)(() => {
+        const oldBtn = document.querySelector("#focus-btn")!;
+        const replacement = document.createElement("button");
+        replacement.id = "focus-btn";
+        replacement.textContent = "Run";
+        replacement.setAttribute("onclick", "window.__pressCount = (window.__pressCount || 0) + 1");
+        oldBtn.replaceWith(replacement);
+        replacement.focus();
+      });
+    }
+    return res;
+  }) as typeof page.evaluate;
+  const allowAllSwapped = await (pressTool.handler as (args: unknown) => Promise<unknown>)({
+    key: "Enter",
+  }) as { resultType?: string; textResultForLlm?: string };
+  (page as unknown as { evaluate: typeof page.evaluate }).evaluate = origEval;
+  assert.equal(allowAllSwapped.resultType, "failure");
+  assert.match(allowAllSwapped.textResultForLlm ?? "", /focused element changed/u);
+
+  assert.equal(await page.evaluate(() => Number((window as unknown as { __pressCount?: number }).__pressCount ?? 0)), 0);
 });
 

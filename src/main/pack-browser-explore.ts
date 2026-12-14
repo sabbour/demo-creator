@@ -1,5 +1,5 @@
 import type { Tool } from "@microsoft/copilot-sdk";
-import type { BrowserAgentControl, BrowserElementSnapshot } from "./browser-agent-control.js";
+import type { BrowserAgentControl, BrowserElementObservation, BrowserElementSnapshot } from "./browser-agent-control.js";
 import type {
   DecisionAnswer,
   DecisionQuestion,
@@ -284,6 +284,19 @@ function stop(
   };
 }
 
+function isToggleObservation(element: BrowserElementObservation | undefined): boolean {
+  if (!element) return false;
+  const role = element.role.toLowerCase();
+  return element.pressed !== undefined ||
+    element.checked !== undefined ||
+    element.expanded !== undefined ||
+    role === "switch" ||
+    role === "checkbox" ||
+    role === "radio" ||
+    role === "menuitemcheckbox" ||
+    role === "menuitemradio";
+}
+
 function isRecoverableBrowserReadError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return /(?:stale|covered|page changed|not attached to this browser|no longer open)/iu.test(error.message);
@@ -461,8 +474,8 @@ export async function explorePackBrowser(
         );
       }
       const targetAlreadySelected = Boolean(
-        targetElement?.selected ||
-        targetElement?.current,
+        !isToggleObservation(targetElement) &&
+        (targetElement?.selected || targetElement?.current),
       );
       const currentTargetKey = targetElement?.elementKey ?? target.value;
       if (operation.value === "CLICK" && targetAlreadySelected && lastAction &&

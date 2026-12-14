@@ -62,6 +62,11 @@ import {
   type AccountControlKind,
   type DomSensitiveHint,
 } from "./capture-redaction.js";
+import type {
+  DecisionQuestion,
+  DecisionResponse,
+  FoundryDecisionClient,
+} from "./foundry-decision-client.js";
 import {
   isPackCaptureTimeoutError,
   packCaptureCoordinator,
@@ -179,6 +184,16 @@ export interface BrowserAgentControlOptions {
   packApprovalsFilePath?: string;
   packInventoryDirectory?: string;
   isPackBrowserAllSitesEnabled?: () => boolean;
+  isPlanMode?: () => boolean;
+  resolveDecisionClient?: () =>
+    | Promise<
+        | Pick<FoundryDecisionClient, "decide">
+        | { client: Pick<FoundryDecisionClient, "decide">; modelId?: string }
+        | null
+      >
+    | Pick<FoundryDecisionClient, "decide">
+    | { client: Pick<FoundryDecisionClient, "decide">; modelId?: string }
+    | null;
   encodeViewportImage?(png: Uint8Array, maxWidth: number): Uint8Array;
   compareComponentScreenshots?(args: {
     evidenceId: string;
@@ -518,6 +533,131 @@ interface CachedBrowserElementSnapshot {
   snapshot: BrowserElementSnapshot;
   selectorById: Map<string, string>;
   fingerprintById: Map<string, string>;
+}
+
+export interface PackBrowserActionRiskContext {
+  action: "click" | "type" | "select" | "press";
+  page: {
+    origin: string;
+    pathname: string;
+    title: string;
+  };
+  target: {
+    verifiable: boolean;
+    isConnected: boolean;
+    tagName: string;
+    role: string;
+    label: string;
+    inputType?: string;
+    autocomplete?: string;
+    hasHref?: boolean;
+    hrefScheme?: string;
+    resolvedOrigin?: string;
+    resolvedPathname?: string;
+    sameOrigin?: boolean;
+    hasQuery?: boolean;
+    hasFragment?: boolean;
+    download?: boolean;
+    targetAttr?: string;
+    insideForm?: boolean;
+    hasInlineHandler?: boolean;
+    selected?: boolean;
+    current?: string;
+    pressed?: boolean;
+    checked?: boolean;
+    expanded?: boolean;
+    disabled?: boolean;
+    inputLength?: number;
+    key?: string;
+  };
+  signature: string;
+}
+
+export type PackBrowserActionRiskVerdict =
+  | { verdict: "low_risk"; confidence: number }
+  | { verdict: "ask"; reason: string; diagnosticReason: string };
+
+const packActionRiskMinimumConfidence = 0.65;
+const packActionRiskTimeoutMs = 2_000;
+const packRiskUncertainPromptReason = "Decision-1 could not tell whether this action is safe.";
+const packRiskFlaggedPromptReason = "Decision-1 flagged this action for your approval.";
+const packRiskUnavailablePromptReason = "No decision model checked this action.";
+
+const packActionRiskQuestions: Record<string, DecisionQuestion> = {
+  risk: {
+    type: "choice",
+    instructions:
+      "Classify whether running this exact browser action in context on the already-approved site is low-risk read-only navigation or requires explicit author approval.",
+    criteria: {
+      low_risk:
+        "Ordinary read-only navigation or inspection on the approved site without submitting forms, modifying or selecting data, downloading files, running side-effect handlers, leaving the site, or risking unintended changes.",
+      needs_approval:
+        "Action submits or modifies form, input, or selection state, runs scripts or side-effect controls, downloads files, leaves the site, performs sensitive or destructive operations, or has uncertain consequences.",
+    },
+  },
+};
+
+export function validatePackActionRiskResponse(
+  response: DecisionResponse | null | undefined,
+): PackBrowserActionRiskVerdict {
+  const answer = response?.answers?.risk;
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
+    return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "missing-answer" };
+  }
+  const rawProbabilities = answer.probabilities;
+  if (!rawProbabilities || typeof rawProbabilities !== "object" || Array.isArray(rawProbabilities)) {
+    return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "missing-probabilities" };
+  }
+  const entries = Object.entries(rawProbabilities);
+  if (!entries.length ||
+      entries.some(([key, value]) =>
+        (key !== "low_risk" && key !== "needs_approval") ||
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        value < 0 ||
+        value > 1)) {
+    return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "invalid-probabilities" };
+  }
+  entries.sort((left, right) => right[1] - left[1]);
+  const top = entries[0]!;
+  const second = entries[1];
+  const hasTie = Boolean(second && second[1] === top[1]);
+
+  let selected: string;
+  if (answer.choice !== undefined) {
+    if (typeof answer.choice !== "string" ||
+        (answer.choice !== "low_risk" && answer.choice !== "needs_approval") ||
+        typeof rawProbabilities[answer.choice] !== "number") {
+      return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "invalid-choice" };
+    }
+    if (answer.choice !== top[0] && top[1] > rawProbabilities[answer.choice]!) {
+      return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "inconsistent-choice" };
+    }
+    selected = answer.choice;
+  } else {
+    if (hasTie) {
+      return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "probability-tie" };
+    }
+    selected = top[0];
+  }
+
+  if (selected === "low_risk") {
+    const lowRiskProb = rawProbabilities.low_risk;
+    const needsApprovalProb = rawProbabilities.needs_approval ?? 0;
+    if (typeof lowRiskProb === "number" &&
+        lowRiskProb >= packActionRiskMinimumConfidence &&
+        lowRiskProb > needsApprovalProb &&
+        needsApprovalProb <= 1 - packActionRiskMinimumConfidence) {
+      return { verdict: "low_risk", confidence: lowRiskProb };
+    }
+    return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "low-confidence" };
+  }
+
+  return {
+    verdict: "ask",
+    reason: packRiskFlaggedPromptReason,
+    diagnosticReason: "flagged-needs-approval",
+  };
 }
 
 function encodeViewportJpeg(png: Uint8Array, maxWidth: number): Uint8Array {
@@ -1370,8 +1510,8 @@ export class BrowserAgentControl {
       await this.installBrowserElementSnapshotObserver(page);
       const captured = await page.evaluate(() => {
         const interactive = "button,a[href],input:not([type=hidden]),textarea,select," +
-          "[role=button],[role=link],[role=menuitem],[role=checkbox],[role=radio]," +
-          "[contenteditable=true],[tabindex]";
+          "[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio]," +
+          "[contenteditable=true],[tabindex],summary";
         const candidates = Array.from(document.querySelectorAll(interactive));
         const rows: Array<{
           role: string;
@@ -1768,6 +1908,806 @@ export class BrowserAgentControl {
       return locator;
     }
 
+    private isCredentialAttributes(
+      inputType: string | null | undefined,
+      autocomplete: string | null | undefined,
+    ): boolean {
+      const normalizedType = inputType?.trim().toLowerCase() ?? "";
+      const tokens = (autocomplete ?? "").trim().toLowerCase().split(/\s+/u).filter(Boolean);
+      return normalizedType === "password" ||
+        tokens.some((token) =>
+          /^(username|current-password|new-password|one-time-code|webauthn|cc-)/u.test(token));
+    }
+
+    private async readPackPageSummary(page: Page): Promise<{
+      address: string;
+      origin: string;
+      pathname: string;
+      title: string;
+    }> {
+      const address = page.url();
+      let origin = "";
+      let pathname = "/";
+      try {
+        const parsed = new URL(address);
+        origin = parsed.origin;
+        pathname = scrubSnapshotText(parsed.pathname, { preserveNumericIds: true }).value.slice(0, 160) || "/";
+      } catch {
+        origin = safeOrigin(address) ?? "";
+      }
+      const title = scrubSnapshotText(
+        typeof page.title === "function" ? await page.title().catch(() => "") : "",
+        { preserveNumericIds: true },
+      ).value.slice(0, 160);
+      return { address, origin, pathname, title };
+    }
+
+    private async inspectPackLocatorContext(
+      page: Page,
+      locator: Locator,
+      action: "click" | "type" | "select",
+      extra?: { inputLength?: number },
+    ): Promise<{ pinnedHandle: ElementHandle<Element> | null; context: PackBrowserActionRiskContext }> {
+      const { address, origin: pageOrigin, pathname: pagePathname, title } = await this.readPackPageSummary(page);
+      if (typeof locator.evaluate !== "function") {
+        const inputType = typeof locator.getAttribute === "function"
+          ? await locator.getAttribute("type", { timeout: actionTimeoutMs }).catch(() => null)
+          : null;
+        const autocomplete = typeof locator.getAttribute === "function"
+          ? await locator.getAttribute("autocomplete", { timeout: actionTimeoutMs }).catch(() => null)
+          : null;
+        return {
+          pinnedHandle: null,
+          context: {
+            action,
+            page: { origin: pageOrigin, pathname: pagePathname, title },
+            target: {
+              verifiable: false,
+              isConnected: true,
+              tagName: "",
+              role: "",
+              label: "",
+              ...(inputType ? { inputType: inputType.toLowerCase() } : {}),
+              ...(autocomplete ? { autocomplete: autocomplete.toLowerCase() } : {}),
+              ...(extra?.inputLength !== undefined ? { inputLength: extra.inputLength } : {}),
+            },
+            signature: `unverifiable:${action}:${inputType ?? ""}:${autocomplete ?? ""}`,
+          },
+        };
+      }
+
+      const raw = await locator.evaluate((element, input) => {
+        const tagName = element.tagName.toLowerCase();
+        const role = (element.getAttribute("role") ?? "").trim().toLowerCase() ||
+          (element instanceof HTMLButtonElement ? "button" :
+            element instanceof HTMLAnchorElement ? "link" :
+              element instanceof HTMLSelectElement ? "select" :
+                element instanceof HTMLTextAreaElement ? "textbox" :
+                  element instanceof HTMLInputElement ? (element.type || "textbox").toLowerCase() :
+                    tagName);
+        const inputTypeAttr = (element.getAttribute("type") ?? "").trim().toLowerCase();
+        const isStaticButtonInput = element instanceof HTMLInputElement &&
+          ["button", "submit", "reset"].includes((element.type || inputTypeAttr).toLowerCase());
+        const isEditableControl = (element instanceof HTMLInputElement && !isStaticButtonInput) ||
+          element instanceof HTMLTextAreaElement ||
+          element instanceof HTMLSelectElement ||
+          (element.hasAttribute("contenteditable") &&
+            element.getAttribute("contenteditable")?.toLowerCase() !== "false") ||
+          (element as HTMLElement).isContentEditable === true;
+        const hasEditableDescendant = Boolean(element.querySelector(
+          "input:not([type='button']):not([type='submit']):not([type='reset']), textarea, select, [contenteditable]",
+        ));
+        const labelledBy = (element.getAttribute("aria-labelledby") ?? "")
+          .split(/\s+/u)
+          .map((id) => {
+            const labelEl = id ? element.ownerDocument.getElementById(id) : null;
+            if (!labelEl || labelEl.matches("input, textarea, select, [contenteditable]") ||
+                labelEl.querySelector("input, textarea, select, [contenteditable]")) {
+              return "";
+            }
+            return labelEl.textContent ?? "";
+          })
+          .join(" ")
+          .replace(/\s+/gu, " ")
+          .trim();
+        const ariaLabel = (element.getAttribute("aria-label") ?? "").replace(/\s+/gu, " ").trim();
+        const placeholderAttr = (element.getAttribute("placeholder") ?? "").replace(/\s+/gu, " ").trim();
+        const nameAttr = (element.getAttribute("name") ?? "").replace(/\s+/gu, " ").trim();
+        const titleAttr = (element.getAttribute("title") ?? "").replace(/\s+/gu, " ").trim();
+        const valueAttr = (isStaticButtonInput || element instanceof HTMLButtonElement)
+          ? element.value.replace(/\s+/gu, " ").trim()
+          : "";
+        const ownText = (!isEditableControl && !hasEditableDescendant)
+          ? (element.textContent ?? "").replace(/\s+/gu, " ").trim()
+          : "";
+        const imgAlt = Array.from(element.querySelectorAll("img[alt]"))
+          .map((img) => img.getAttribute("alt")?.trim() ?? "")
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        const rawLabel = isEditableControl
+          ? (labelledBy || ariaLabel || placeholderAttr || nameAttr || titleAttr).slice(0, 160)
+          : (labelledBy || ariaLabel || valueAttr || ownText || imgAlt || titleAttr).slice(0, 160);
+
+        const anchor = element instanceof HTMLAnchorElement && element.hasAttribute("href")
+          ? element
+          : (!element.matches("button, input, select, textarea, summary, [role='button'], [role='tab'], [role='checkbox'], [role='radio'], [role='switch']")
+              ? (element.closest("a[href]") as HTMLAnchorElement | null)
+              : null);
+        const rawHref = anchor ? (anchor.getAttribute("href")?.trim() ?? "") : "";
+        let hrefScheme = "";
+        let resolvedOrigin = "";
+        let resolvedPathname = "";
+        let resolvedHref = "";
+        let sameOrigin = false;
+        let hasQuery = false;
+        let hasFragment = false;
+        if (anchor && rawHref) {
+          const explicitScheme = /^([a-z][a-z0-9+.-]*):/iu.exec(rawHref);
+          if (explicitScheme) hrefScheme = `${explicitScheme[1]!.toLowerCase()}:`;
+          try {
+            const targetUrl = new URL(rawHref, anchor.ownerDocument.baseURI || input.pageUrl);
+            hrefScheme = targetUrl.protocol;
+            resolvedOrigin = targetUrl.origin === "null" ? "" : targetUrl.origin;
+            resolvedPathname = targetUrl.pathname;
+            resolvedHref = targetUrl.href;
+            sameOrigin = Boolean(resolvedOrigin) && resolvedOrigin === input.pageOrigin;
+            hasQuery = Boolean(targetUrl.search);
+            hasFragment = Boolean(targetUrl.hash);
+          } catch {
+            resolvedHref = "";
+          }
+        }
+        const handlerAttrs = [
+          "onclick", "onauxclick", "ondblclick", "onmousedown", "onmouseup",
+          "onpointerdown", "onpointerup", "onkeydown", "onkeyup", "onkeypress", "onsubmit",
+        ];
+        const hasInlineHandler = handlerAttrs.some((attr) =>
+          element.hasAttribute(attr) || Boolean(anchor && anchor.hasAttribute(attr)));
+        const insideForm = Boolean(element.closest("form")) ||
+          element.hasAttribute("form") ||
+          Boolean((element as { form?: unknown }).form);
+        const inputType = inputTypeAttr ||
+          ((element instanceof HTMLInputElement || element instanceof HTMLButtonElement)
+            ? element.type.toLowerCase()
+            : "");
+        const autocomplete = (element.getAttribute("autocomplete") ?? "").trim().toLowerCase();
+        const disabled = element.matches(":disabled") || element.getAttribute("aria-disabled") === "true";
+        const ariaSelected = element.getAttribute("aria-selected");
+        const ariaCurrent = element.getAttribute("aria-current")?.trim() ?? "";
+        const ariaPressed = element.getAttribute("aria-pressed");
+        const ariaChecked = element.getAttribute("aria-checked");
+        const ariaExpanded = element.getAttribute("aria-expanded");
+        const formAction = element.getAttribute("formaction") ?? "";
+        const formMethod = element.getAttribute("formmethod") ?? "";
+        const download = Boolean(anchor && anchor.hasAttribute("download"));
+        const targetAttr = anchor ? (anchor.getAttribute("target")?.trim().toLowerCase() ?? "") : "";
+
+        return {
+          isConnected: element.isConnected,
+          tagName,
+          role,
+          rawLabel,
+          inputType,
+          autocomplete,
+          hasHref: Boolean(anchor),
+          rawHref,
+          hrefScheme,
+          resolvedHref,
+          resolvedOrigin,
+          resolvedPathname,
+          sameOrigin,
+          hasQuery,
+          hasFragment,
+          download,
+          targetAttr,
+          insideForm,
+          hasInlineHandler,
+          formAction,
+          formMethod,
+          disabled,
+          ...(ariaSelected === "true" ? { selected: true } : {}),
+          ...(ariaCurrent && ariaCurrent !== "false" ? { current: ariaCurrent } : {}),
+          ...(ariaPressed === "true" ? { pressed: true } : {}),
+          ...(ariaChecked === "true" ||
+            ((element instanceof HTMLInputElement) &&
+              (element.type === "checkbox" || element.type === "radio") &&
+              element.checked)
+            ? { checked: true }
+            : {}),
+          ...(ariaExpanded === "true" ? { expanded: true } : ariaExpanded === "false" ? { expanded: false } : {}),
+        };
+      }, { pageUrl: address, pageOrigin }, { timeout: actionTimeoutMs });
+
+      const pinnedHandle = typeof locator.elementHandle === "function"
+        ? await locator.elementHandle({ timeout: actionTimeoutMs }).catch(() => null)
+        : null;
+      const cleanLabel = scrubSnapshotText(raw.rawLabel, { preserveNumericIds: true }).value.slice(0, 160);
+      const cleanResolvedPath = raw.resolvedPathname
+        ? scrubSnapshotText(raw.resolvedPathname, { preserveNumericIds: true }).value.slice(0, 160)
+        : "";
+      const signature = JSON.stringify([
+        address,
+        raw.isConnected,
+        raw.tagName,
+        raw.role,
+        raw.rawLabel,
+        raw.inputType,
+        raw.autocomplete,
+        raw.rawHref,
+        raw.resolvedHref,
+        raw.download,
+        raw.targetAttr,
+        raw.insideForm,
+        raw.hasInlineHandler,
+        raw.formAction,
+        raw.formMethod,
+        raw.disabled,
+        Boolean(raw.selected),
+        raw.current ?? "",
+        Boolean(raw.pressed),
+        Boolean(raw.checked),
+        raw.expanded ?? null,
+      ]);
+
+      return {
+        pinnedHandle,
+        context: {
+          action,
+          page: { origin: pageOrigin, pathname: pagePathname, title },
+          target: {
+            verifiable: true,
+            isConnected: raw.isConnected,
+            tagName: raw.tagName,
+            role: raw.role,
+            label: cleanLabel,
+            ...(raw.inputType ? { inputType: raw.inputType } : {}),
+            ...(raw.autocomplete ? { autocomplete: raw.autocomplete } : {}),
+            ...(raw.hasHref ? { hasHref: true } : {}),
+            ...(raw.hrefScheme ? { hrefScheme: raw.hrefScheme } : {}),
+            ...(raw.resolvedOrigin ? { resolvedOrigin: raw.resolvedOrigin } : {}),
+            ...(cleanResolvedPath ? { resolvedPathname: cleanResolvedPath } : {}),
+            ...(raw.hasHref ? { sameOrigin: raw.sameOrigin } : {}),
+            ...(raw.hasQuery ? { hasQuery: true } : {}),
+            ...(raw.hasFragment ? { hasFragment: true } : {}),
+            ...(raw.download ? { download: true } : {}),
+            ...(raw.targetAttr ? { targetAttr: raw.targetAttr } : {}),
+            ...(raw.insideForm ? { insideForm: true } : {}),
+            ...(raw.hasInlineHandler ? { hasInlineHandler: true } : {}),
+            ...(raw.selected ? { selected: true } : {}),
+            ...(raw.current ? { current: raw.current } : {}),
+            ...(raw.pressed ? { pressed: true } : {}),
+            ...(raw.checked ? { checked: true } : {}),
+            ...(raw.expanded !== undefined ? { expanded: raw.expanded } : {}),
+            ...(raw.disabled ? { disabled: true } : {}),
+            ...(extra?.inputLength !== undefined ? { inputLength: extra.inputLength } : {}),
+          },
+          signature,
+        },
+      };
+    }
+
+    private async inspectPackActiveElementContext(
+      page: Page,
+      key: string,
+    ): Promise<{ pinnedHandle: ElementHandle<Element> | null; context: PackBrowserActionRiskContext }> {
+      const { address, origin: pageOrigin, pathname: pagePathname, title } = await this.readPackPageSummary(page);
+      if (typeof page.evaluate !== "function") {
+        return {
+          pinnedHandle: null,
+          context: {
+            action: "press",
+            page: { origin: pageOrigin, pathname: pagePathname, title },
+            target: {
+              verifiable: false,
+              isConnected: true,
+              tagName: "",
+              role: "",
+              label: "",
+              key,
+            },
+            signature: `unverifiable:press:${key}`,
+          },
+        };
+      }
+      let pinnedHandle: ElementHandle<Element> | null = null;
+      if (typeof page.evaluateHandle === "function") {
+        const activeJsHandle = await page.evaluateHandle(() => document.activeElement).catch(() => null);
+        pinnedHandle = activeJsHandle?.asElement() ?? null;
+        if (activeJsHandle && !pinnedHandle) {
+          await activeJsHandle.dispose().catch(() => undefined);
+        }
+      }
+      const raw = await page.evaluate((input) => {
+        const element = document.activeElement;
+        if (!element) {
+          return {
+            hasElement: false,
+            tagName: "",
+            role: "",
+            rawLabel: "",
+            inputType: "",
+            autocomplete: "",
+            hasHref: false,
+            rawHref: "",
+            hrefScheme: "",
+            resolvedOrigin: "",
+            resolvedPathname: "",
+            sameOrigin: false,
+            hasQuery: false,
+            hasFragment: false,
+            insideForm: false,
+            hasInlineHandler: false,
+            disabled: false,
+          };
+        }
+        const tagName = element.tagName.toLowerCase();
+        const role = (element.getAttribute("role") ?? "").trim().toLowerCase() ||
+          (element instanceof HTMLButtonElement ? "button" :
+            element instanceof HTMLAnchorElement ? "link" :
+              element instanceof HTMLSelectElement ? "select" :
+                element instanceof HTMLTextAreaElement ? "textbox" :
+                  element instanceof HTMLInputElement ? (element.type || "textbox").toLowerCase() :
+                    tagName);
+        const inputTypeAttr = (element.getAttribute("type") ?? "").trim().toLowerCase();
+        const isStaticButtonInput = element instanceof HTMLInputElement &&
+          ["button", "submit", "reset"].includes((element.type || inputTypeAttr).toLowerCase());
+        const isEditableControl = (element instanceof HTMLInputElement && !isStaticButtonInput) ||
+          element instanceof HTMLTextAreaElement ||
+          element instanceof HTMLSelectElement ||
+          (element.hasAttribute("contenteditable") &&
+            element.getAttribute("contenteditable")?.toLowerCase() !== "false") ||
+          (element as HTMLElement).isContentEditable === true;
+        const hasEditableDescendant = Boolean(element.querySelector(
+          "input:not([type='button']):not([type='submit']):not([type='reset']), textarea, select, [contenteditable]",
+        ));
+        const labelledBy = (element.getAttribute("aria-labelledby") ?? "")
+          .split(/\s+/u)
+          .map((id) => {
+            const labelEl = id ? element.ownerDocument.getElementById(id) : null;
+            if (!labelEl || labelEl.matches("input, textarea, select, [contenteditable]") ||
+                labelEl.querySelector("input, textarea, select, [contenteditable]")) {
+              return "";
+            }
+            return labelEl.textContent ?? "";
+          })
+          .join(" ")
+          .replace(/\s+/gu, " ")
+          .trim();
+        const ariaLabel = (element.getAttribute("aria-label") ?? "").replace(/\s+/gu, " ").trim();
+        const placeholderAttr = (element.getAttribute("placeholder") ?? "").replace(/\s+/gu, " ").trim();
+        const nameAttr = (element.getAttribute("name") ?? "").replace(/\s+/gu, " ").trim();
+        const titleAttr = (element.getAttribute("title") ?? "").replace(/\s+/gu, " ").trim();
+        const valueAttr = (isStaticButtonInput || element instanceof HTMLButtonElement)
+          ? element.value.replace(/\s+/gu, " ").trim()
+          : "";
+        const ownText = (!isEditableControl && !hasEditableDescendant)
+          ? (element.textContent ?? "").replace(/\s+/gu, " ").trim()
+          : "";
+        const rawLabel = isEditableControl
+          ? (labelledBy || ariaLabel || placeholderAttr || nameAttr || titleAttr).slice(0, 160)
+          : (labelledBy || ariaLabel || valueAttr || ownText || titleAttr).slice(0, 160);
+        const anchor = element instanceof HTMLAnchorElement && element.hasAttribute("href")
+          ? element
+          : null;
+        const rawHref = anchor ? (anchor.getAttribute("href")?.trim() ?? "") : "";
+        let hrefScheme = "";
+        let resolvedOrigin = "";
+        let resolvedPathname = "";
+        let sameOrigin = false;
+        let hasQuery = false;
+        let hasFragment = false;
+        if (anchor && rawHref) {
+          const explicitScheme = /^([a-z][a-z0-9+.-]*):/iu.exec(rawHref);
+          if (explicitScheme) hrefScheme = `${explicitScheme[1]!.toLowerCase()}:`;
+          try {
+            const targetUrl = new URL(rawHref, anchor.ownerDocument.baseURI || input.pageUrl);
+            hrefScheme = targetUrl.protocol;
+            resolvedOrigin = targetUrl.origin === "null" ? "" : targetUrl.origin;
+            resolvedPathname = targetUrl.pathname;
+            sameOrigin = Boolean(resolvedOrigin) && resolvedOrigin === input.pageOrigin;
+            hasQuery = Boolean(targetUrl.search);
+            hasFragment = Boolean(targetUrl.hash);
+          } catch {
+            // Keep scheme/empty path for unparseable URLs.
+          }
+        }
+        const inputType = inputTypeAttr ||
+          ((element instanceof HTMLInputElement || element instanceof HTMLButtonElement)
+            ? element.type.toLowerCase()
+            : "");
+        const autocomplete = (element.getAttribute("autocomplete") ?? "").trim().toLowerCase();
+        const insideForm = Boolean(element.closest("form")) ||
+          element.hasAttribute("form") ||
+          Boolean((element as { form?: unknown }).form);
+        const hasInlineHandler = element.hasAttribute("onclick") ||
+          element.hasAttribute("onkeydown") ||
+          element.hasAttribute("onkeyup") ||
+          element.hasAttribute("onsubmit");
+        const disabled = element.matches(":disabled") || element.getAttribute("aria-disabled") === "true";
+        return {
+          hasElement: true,
+          tagName,
+          role,
+          rawLabel,
+          inputType,
+          autocomplete,
+          hasHref: Boolean(anchor),
+          rawHref,
+          hrefScheme,
+          resolvedOrigin,
+          resolvedPathname,
+          sameOrigin,
+          hasQuery,
+          hasFragment,
+          insideForm,
+          hasInlineHandler,
+          disabled,
+        };
+      }, { pageUrl: address, pageOrigin });
+      const cleanLabel = scrubSnapshotText(raw.rawLabel, { preserveNumericIds: true }).value.slice(0, 160);
+      const cleanResolvedPath = raw.resolvedPathname
+        ? scrubSnapshotText(raw.resolvedPathname, { preserveNumericIds: true }).value.slice(0, 160)
+        : "";
+      const signature = JSON.stringify([
+        address,
+        key,
+        raw.hasElement,
+        raw.tagName,
+        raw.role,
+        raw.rawLabel,
+        raw.inputType,
+        raw.autocomplete,
+        raw.rawHref,
+        raw.insideForm,
+        raw.hasInlineHandler,
+        raw.disabled,
+      ]);
+      return {
+        pinnedHandle,
+        context: {
+          action: "press",
+          page: { origin: pageOrigin, pathname: pagePathname, title },
+          target: {
+            verifiable: true,
+            isConnected: true,
+            tagName: raw.tagName,
+            role: raw.role,
+            label: cleanLabel,
+            ...(raw.inputType ? { inputType: raw.inputType } : {}),
+            ...(raw.autocomplete ? { autocomplete: raw.autocomplete } : {}),
+            ...(raw.hasHref ? { hasHref: true } : {}),
+            ...(raw.hrefScheme ? { hrefScheme: raw.hrefScheme } : {}),
+            ...(raw.resolvedOrigin ? { resolvedOrigin: raw.resolvedOrigin } : {}),
+            ...(cleanResolvedPath ? { resolvedPathname: cleanResolvedPath } : {}),
+            ...(raw.hasHref ? { sameOrigin: raw.sameOrigin } : {}),
+            ...(raw.hasQuery ? { hasQuery: true } : {}),
+            ...(raw.hasFragment ? { hasFragment: true } : {}),
+            ...(raw.insideForm ? { insideForm: true } : {}),
+            ...(raw.hasInlineHandler ? { hasInlineHandler: true } : {}),
+            ...(raw.disabled ? { disabled: true } : {}),
+            key,
+          },
+          signature,
+        },
+      };
+    }
+
+    private async verifyPinnedActiveElementContext(
+      page: Page,
+      key: string,
+      pinnedHandle: ElementHandle<Element> | null,
+      beforeContext: PackBrowserActionRiskContext,
+    ): Promise<void> {
+      if (pinnedHandle && typeof page.evaluate === "function") {
+        const sameFocusedNode = await page.evaluate(
+          (pinned) => document.activeElement === pinned && pinned.isConnected,
+          pinnedHandle,
+        ).catch(() => false);
+        if (!sameFocusedNode) {
+          throw new BrowserElementSnapshotStaleError(
+            "The focused element changed before the key press ran. Read browser_snapshot again.",
+          );
+        }
+      }
+      const after = await this.inspectPackActiveElementContext(page, key);
+      try {
+        if (this.isCredentialAttributes(after.context.target.inputType, after.context.target.autocomplete)) {
+          throw new Error("The agent cannot enter credentials, codes, or payment details.");
+        }
+        if (beforeContext.target.verifiable &&
+            (!after.context.target.verifiable || after.context.signature !== beforeContext.signature)) {
+          throw new BrowserElementSnapshotStaleError(
+            "The focused element changed before the key press ran. Read browser_snapshot again.",
+          );
+        }
+      } finally {
+        await after.pinnedHandle?.dispose().catch(() => undefined);
+      }
+    }
+
+    private async verifyPinnedLocatorContext(
+      page: Page,
+      locator: Locator,
+      pinnedHandle: ElementHandle<Element> | null,
+      beforeContext: PackBrowserActionRiskContext,
+      action: "click" | "type" | "select",
+      extra?: { inputLength?: number },
+    ): Promise<void> {
+      if (!beforeContext.target.verifiable) return;
+      if (pinnedHandle && typeof locator.elementHandle === "function" && typeof page.evaluate === "function") {
+        const currentHandle = await locator.elementHandle({ timeout: actionTimeoutMs }).catch(() => null);
+        try {
+          if (!currentHandle) {
+            throw new BrowserElementSnapshotStaleError(
+              "The target element is no longer on the page. Read browser_snapshot again.",
+            );
+          }
+          const sameNode = await page.evaluate(
+            ([pinned, current]) => pinned === current && pinned.isConnected,
+            [pinnedHandle, currentHandle] as const,
+          ).catch(() => false);
+          if (!sameNode) {
+            throw new BrowserElementSnapshotStaleError(
+              "The target element was replaced before the action ran. Read browser_snapshot again.",
+            );
+          }
+        } finally {
+          await currentHandle?.dispose().catch(() => undefined);
+        }
+      }
+      const after = await this.inspectPackLocatorContext(page, locator, action, extra);
+      try {
+        if (!after.context.target.verifiable || after.context.signature !== beforeContext.signature) {
+          throw new BrowserElementSnapshotStaleError(
+            "The target element changed before the action ran. Read browser_snapshot again.",
+          );
+        }
+      } finally {
+        await after.pinnedHandle?.dispose().catch(() => undefined);
+      }
+    }
+
+    private async assessPackActionRisk(
+      context: PackBrowserActionRiskContext,
+      signal: AbortSignal | undefined,
+    ): Promise<PackBrowserActionRiskVerdict> {
+      if (signal?.aborted) {
+        throw new Error("The browser request was stopped.");
+      }
+      if (!this.options.resolveDecisionClient) {
+        return { verdict: "ask", reason: packRiskUnavailablePromptReason, diagnosticReason: "client-unconfigured" };
+      }
+      let resolved:
+        | Pick<FoundryDecisionClient, "decide">
+        | { client: Pick<FoundryDecisionClient, "decide">; modelId?: string }
+        | null;
+      try {
+        resolved = await this.options.resolveDecisionClient();
+      } catch {
+        if (signal?.aborted) throw new Error("The browser request was stopped.");
+        return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "client-resolve-failed" };
+      }
+      if (signal?.aborted) {
+        throw new Error("The browser request was stopped.");
+      }
+      const client = resolved && "decide" in resolved
+        ? resolved
+        : resolved?.client ?? null;
+      if (!client) {
+        return { verdict: "ask", reason: packRiskUnavailablePromptReason, diagnosticReason: "client-unavailable" };
+      }
+      const state = JSON.stringify({
+        action: context.action,
+        page: context.page,
+        target: context.target,
+      });
+      try {
+        const response = await client.decide(state, packActionRiskQuestions, {
+          ...(signal ? { signal } : {}),
+          timeoutMs: packActionRiskTimeoutMs,
+        });
+        if (signal?.aborted) {
+          throw new Error("The browser request was stopped.");
+        }
+        return validatePackActionRiskResponse(response);
+      } catch (error) {
+        if (signal?.aborted) {
+          throw error instanceof Error ? error : new Error("The browser request was stopped.");
+        }
+        return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "request-failed" };
+      }
+    }
+
+    private async requestAndCheckPackApproval(input: {
+      page: Page;
+      expectedOwner: BrowserOwnerToken | null;
+      action: "click" | "type" | "select";
+      controlLabel: string;
+      value?: string;
+      reason: string;
+      signal?: AbortSignal | undefined;
+      isExpired?: (() => boolean) | undefined;
+      onApprovalWait?: { start(): void; end(): void } | undefined;
+    }): Promise<void> {
+      if (!this.options.requestComponentActionApproval) {
+        throw new Error("This browser action cannot execute without explicit author approval.");
+      }
+      if (input.action === "type" && input.value !== undefined && input.value.length > 400) {
+        throw new Error("Text input is too long to display for one-action approval.");
+      }
+      const currentOwner = this.options.getOwnerToken?.() ?? input.expectedOwner;
+      const packScopeKey = currentOwner ? this.packScopeKeyForOwner(currentOwner) ?? undefined : undefined;
+      const siteOrigin = safeOrigin(input.page.url()) ?? input.page.url();
+      input.onApprovalWait?.start();
+      let decision: BrowserComponentActionApprovalResult;
+      try {
+        decision = await this.options.requestComponentActionApproval({
+          origin: siteOrigin,
+          componentAction: {
+            site: siteOrigin,
+            controlLabel: input.controlLabel.slice(0, 80),
+            action: input.action,
+            inputKind: input.action,
+            ...(input.value !== undefined ? { value: input.value } : {}),
+            reason: input.reason,
+          },
+          owner: currentOwner,
+          ownerKind: currentOwner?.kind === "pack" ? "pack" : "reference",
+          ...(packScopeKey ? { packScopeKey } : {}),
+          timeoutMs: 0,
+          signal: input.signal,
+        });
+      } finally {
+        input.onApprovalWait?.end();
+      }
+      if (input.signal?.aborted || input.isExpired?.()) {
+        throw new Error("The browser request was stopped.");
+      }
+      if (decision.decision === "open-myself") {
+        if (this.browserId) await this.share(this.browserId, false).catch(() => undefined);
+        throw new Error("Manual action requested; returning control to the author.");
+      }
+      if (decision.decision !== "approve-once") {
+        if (this.browserId) await this.share(this.browserId, false).catch(() => undefined);
+        throw new Error(
+          decision.decision === "skip"
+            ? "The author skipped the browser action."
+            : `Browser action approval ended (${decision.reason}).`,
+        );
+      }
+    }
+
+    private async runPackGatedElementAction(input: {
+      page: Page;
+      generation: number;
+      expectedOwner: BrowserOwnerToken | null;
+      action: "click" | "type" | "select";
+      locator: Locator;
+      cursorAction: AgentCursorAction;
+      controlLabel: string;
+      value?: string;
+      snapshot?: BrowserElementSnapshot;
+      requireActionApproval: boolean;
+      isPlanMode?: (() => boolean) | undefined;
+      isAutoApproveEnabled?: (() => boolean) | undefined;
+      signal?: AbortSignal | undefined;
+      isExpired?: (() => boolean) | undefined;
+      onApprovalWait?: { start(): void; end(): void } | undefined;
+      extraContext?: { inputLength?: number };
+      execute: (assertReadyBeforeMutation: () => { page: Page; address: string }) => Promise<void>;
+    }): Promise<void> {
+      const {
+        page,
+        generation,
+        expectedOwner,
+        action,
+        locator,
+        cursorAction,
+        controlLabel,
+        value,
+        snapshot,
+        requireActionApproval,
+        isPlanMode,
+        isAutoApproveEnabled,
+        signal,
+        isExpired,
+        onApprovalWait,
+        extraContext,
+        execute,
+      } = input;
+
+      let autoApproved = false;
+      const assertReadyBeforeMutation = () => {
+        if (signal?.aborted || isExpired?.()) {
+          throw new Error("The browser request was stopped.");
+        }
+        if (isPlanMode?.() || this.options.isPlanMode?.()) {
+          throw new Error("Plan mode is active. Return a plan without executing browser actions.");
+        }
+        if (autoApproved && !(isAutoApproveEnabled?.() ?? this.isPackAllSitesActive())) {
+          throw new Error("Tool permissions Allow all was turned off before the action ran.");
+        }
+        if (!this.browser || !this.browserId || !this.activeTabId || this.generation !== generation) {
+          throw new Error("The author is not sharing a browser page.");
+        }
+        if (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null)) {
+          throw new Error("The browser workspace owner changed.");
+        }
+        const current = this.currentPage(generation, this.browserId, this.activeTabId);
+        if (this.unapprovedOriginFor(current.address, expectedOwner)) {
+          throw new Error("The page is no longer approved for this Pack.");
+        }
+        return current;
+      };
+
+      const { pinnedHandle, context: beforeContext } = await this.inspectPackLocatorContext(
+        page,
+        locator,
+        action,
+        extraContext,
+      );
+      try {
+        if (action === "type" &&
+            this.isCredentialAttributes(beforeContext.target.inputType, beforeContext.target.autocomplete)) {
+          throw new Error("The agent cannot enter credentials, codes, or payment details.");
+        }
+        if (requireActionApproval) {
+          autoApproved = Boolean(isAutoApproveEnabled?.() ?? this.isPackAllSitesActive());
+          if (!autoApproved) {
+            const risk = await this.assessPackActionRisk(beforeContext, signal);
+            assertReadyBeforeMutation();
+            if (risk.verdict !== "low_risk") {
+              await this.requestAndCheckPackApproval({
+                page,
+                expectedOwner,
+                action,
+                controlLabel: controlLabel || beforeContext.target.label || action,
+                ...(value !== undefined ? { value } : {}),
+                reason: risk.reason,
+                signal,
+                isExpired,
+                onApprovalWait,
+              });
+              const rechecked = assertReadyBeforeMutation();
+              if (snapshot) {
+                const afterApprovalCache = this.browserElementSnapshots.get(rechecked.page);
+                if (!afterApprovalCache || afterApprovalCache.snapshot.documentKey !== snapshot.documentKey ||
+                    afterApprovalCache.snapshot.revision !== snapshot.revision ||
+                    safePageAddress(rechecked.address) !== snapshot.address ||
+                    afterApprovalCache.snapshot.revision !==
+                      (this.browserElementSnapshotRevisions.get(rechecked.page) ?? 0)) {
+                  throw new BrowserElementSnapshotStaleError();
+                }
+              }
+              await this.verifyPinnedLocatorContext(
+                rechecked.page,
+                locator,
+                pinnedHandle,
+                beforeContext,
+                action,
+                extraContext,
+              );
+            }
+          }
+        }
+        assertReadyBeforeMutation();
+        await this.showCursorAt(locator, cursorAction);
+        const readyAfterCursor = assertReadyBeforeMutation();
+        await this.verifyPinnedLocatorContext(
+          readyAfterCursor.page,
+          locator,
+          pinnedHandle,
+          beforeContext,
+          action,
+          extraContext,
+        );
+        await execute(assertReadyBeforeMutation);
+      } finally {
+        await pinnedHandle?.dispose().catch(() => undefined);
+      }
+    }
+
     async executeBrowserElementAction(
       snapshot: BrowserElementSnapshot,
       action:
@@ -1792,7 +2732,7 @@ export class BrowserAgentControl {
       if (actionSignal?.aborted || options?.isExpired?.()) {
         throw new Error("The browser request was stopped.");
       }
-      if (options?.isPlanMode?.()) {
+      if (options?.isPlanMode?.() || this.options.isPlanMode?.()) {
         throw new Error("Plan mode is active. Return a plan without executing browser actions.");
       }
       if (!this.browser || !this.browserId || !this.activeTabId) {
@@ -1817,152 +2757,76 @@ export class BrowserAgentControl {
       if (!observed) {
         throw new Error("The decision selected an element that was not observed.");
       }
+
+      if (action.operation === "TYPE_TEXT" && observed.targetType !== "text") {
+        throw new Error("The selected target is not a text field.");
+      }
+      if (action.operation === "SELECT" &&
+          (observed.targetType !== "option" || observed.optionValue === undefined)) {
+        throw new Error("The selected target is not an observed option.");
+      }
+
       const locator = action.operation === "SELECT"
-        ? null
+        ? (() => {
+            const selectSelector = cached.selectorById.get(observed.selectId ?? "");
+            if (!selectSelector) throw new Error("The observed option has no select control.");
+            return page.locator(selectSelector);
+          })()
         : await this.resolveObservedBrowserElement(
             page,
             snapshot,
             action.targetId,
             expectedOwner,
           );
-      if (action.operation === "TYPE_TEXT") {
-        if (observed.targetType !== "text") throw new Error("The selected target is not a text field.");
-        const inputType = (await locator!.getAttribute("type", { timeout: actionTimeoutMs }))?.toLowerCase();
-        const autocomplete = (await locator!.getAttribute("autocomplete", { timeout: actionTimeoutMs }))
-          ?.toLowerCase().split(/\s+/u) ?? [];
-        if (inputType === "password" || autocomplete.some((token) =>
-          /^(username|current-password|new-password|one-time-code|webauthn|cc-)/u.test(token))) {
-          throw new Error("The agent cannot enter credentials, codes, or payment details.");
-        }
-      }
-      let autoApproved = false;
-      if (options?.requireActionApproval) {
-        autoApproved = Boolean(options.isAutoApproveEnabled?.() ?? this.isPackAllSitesActive());
-        if (!autoApproved) {
-          if (!this.options.requestComponentActionApproval) {
-            throw new Error(
-              "Decision-1 cannot execute this action without explicit author approval.",
-            );
-          }
-          if (action.operation === "TYPE_TEXT" && action.text.length > 400) {
-            throw new Error(
-              "Decision-1 text input is too long to display for one-action approval.",
-            );
-          }
-          const currentOwner = this.options.getOwnerToken?.() ?? expectedOwner;
-          const packScopeKey = currentOwner ? this.packScopeKeyForOwner(currentOwner) ?? undefined : undefined;
-          const controlLabel = (observed.text || observed.role || action.targetId).slice(0, 80);
-          const inputKind = action.operation === "CLICK"
-            ? "click"
-            : action.operation === "TYPE_TEXT"
-              ? "type"
-              : "select";
-          const value = action.operation === "TYPE_TEXT"
-            ? action.text
-            : action.operation === "SELECT"
-              ? observed.optionValue
-              : undefined;
-          options?.onApprovalWait?.start();
-          let decision: BrowserComponentActionApprovalResult;
-          try {
-            decision = await this.options.requestComponentActionApproval({
-              origin: snapshot.origin,
-              componentAction: {
-                site: snapshot.origin,
-                controlLabel,
-                action: inputKind,
-                inputKind,
-                ...(value !== undefined ? { value } : {}),
-                reason: `Decision-1 proposed ${action.operation} on observed element ${action.targetId}.`,
-              },
-              owner: currentOwner,
-              ownerKind: currentOwner?.kind === "pack" ? "pack" : "reference",
-              ...(packScopeKey ? { packScopeKey } : {}),
-              timeoutMs: 0,
-              signal: actionSignal,
+
+      const mappedAction = action.operation === "CLICK"
+        ? "click"
+        : action.operation === "TYPE_TEXT"
+          ? "type"
+          : "select";
+      const controlLabel = (observed.text || observed.role || action.targetId).slice(0, 80);
+      const value = action.operation === "TYPE_TEXT"
+        ? action.text
+        : action.operation === "SELECT"
+          ? observed.optionValue
+          : undefined;
+      const extraContext = action.operation === "TYPE_TEXT"
+        ? { inputLength: action.text.length }
+        : undefined;
+
+      await this.runPackGatedElementAction({
+        page,
+        generation,
+        expectedOwner,
+        action: mappedAction,
+        locator,
+        cursorAction: mappedAction,
+        controlLabel,
+        ...(value !== undefined ? { value } : {}),
+        snapshot,
+        requireActionApproval: Boolean(options?.requireActionApproval),
+        isPlanMode: options?.isPlanMode,
+        isAutoApproveEnabled: options?.isAutoApproveEnabled,
+        signal: actionSignal,
+        isExpired: options?.isExpired,
+        onApprovalWait: options?.onApprovalWait,
+        ...(extraContext ? { extraContext } : {}),
+        execute: async (assertReadyBeforeMutation) => {
+          if (action.operation === "CLICK") {
+            const previousAddress = page.url();
+            await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
+              assertReadyBeforeMutation();
+              await locator.click({ timeout: actionTimeoutMs });
             });
-          } finally {
-            options?.onApprovalWait?.end();
+          } else if (action.operation === "TYPE_TEXT") {
+            assertReadyBeforeMutation();
+            await locator.fill(action.text, { timeout: actionTimeoutMs });
+          } else {
+            assertReadyBeforeMutation();
+            await locator.selectOption(observed.optionValue!, { timeout: actionTimeoutMs });
           }
-          if (actionSignal?.aborted || options?.isExpired?.()) {
-            throw new Error("The browser request was stopped.");
-          }
-          if (decision.decision === "open-myself") {
-            if (this.browserId) await this.share(this.browserId, false).catch(() => undefined);
-            throw new Error("Manual action requested; returning control to the author.");
-          }
-          if (decision.decision !== "approve-once") {
-            if (this.browserId) await this.share(this.browserId, false).catch(() => undefined);
-            throw new Error(
-              decision.decision === "skip"
-                ? "The author skipped the Decision-1 browser action."
-                : `Decision-1 action approval ended (${decision.reason}).`,
-            );
-          }
-          if (!this.browser || !this.browserId || !this.activeTabId || this.generation !== generation) {
-            throw new Error("The author is not sharing a browser page.");
-          }
-          if (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null)) {
-            throw new Error("The browser workspace owner changed.");
-          }
-          const rechecked = this.currentPage(generation, this.browserId, this.activeTabId);
-          if (this.unapprovedOriginFor(rechecked.address, expectedOwner)) {
-            throw new Error("The page is no longer approved for this Pack.");
-          }
-          const afterApprovalCache = this.browserElementSnapshots.get(rechecked.page);
-          if (!afterApprovalCache || afterApprovalCache.snapshot.documentKey !== snapshot.documentKey ||
-              afterApprovalCache.snapshot.revision !== snapshot.revision ||
-              safePageAddress(rechecked.address) !== snapshot.address ||
-              afterApprovalCache.snapshot.revision !== (this.browserElementSnapshotRevisions.get(rechecked.page) ?? 0)) {
-            throw new BrowserElementSnapshotStaleError();
-          }
-        }
-      }
-      const assertReadyBeforeMutation = () => {
-        if (actionSignal?.aborted || options?.isExpired?.()) {
-          throw new Error("The browser request was stopped.");
-        }
-        if (options?.isPlanMode?.()) {
-          throw new Error("Plan mode is active. Return a plan without executing browser actions.");
-        }
-        if (autoApproved && !(options?.isAutoApproveEnabled?.() ?? this.isPackAllSitesActive())) {
-          throw new Error("Tool permissions Allow all was turned off before the action ran.");
-        }
-        if (!this.browser || !this.browserId || !this.activeTabId || this.generation !== generation) {
-          throw new Error("The author is not sharing a browser page.");
-        }
-        if (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null)) {
-          throw new Error("The browser workspace owner changed.");
-        }
-        const current = this.currentPage(generation, this.browserId, this.activeTabId);
-        if (this.unapprovedOriginFor(current.address, expectedOwner)) {
-          throw new Error("The page is no longer approved for this Pack.");
-        }
-        return current;
-      };
-      assertReadyBeforeMutation();
-      if (action.operation === "CLICK") {
-        const previousAddress = page.url();
-        await this.showCursorAt(locator!, "click");
-        assertReadyBeforeMutation();
-        await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
-          assertReadyBeforeMutation();
-          await locator!.click({ timeout: actionTimeoutMs });
-        });
-      } else if (action.operation === "TYPE_TEXT") {
-        await this.showCursorAt(locator!, "type");
-        assertReadyBeforeMutation();
-        await locator!.fill(action.text, { timeout: actionTimeoutMs });
-      } else {
-        if (observed.targetType !== "option" || observed.optionValue === undefined) {
-          throw new Error("The selected target is not an observed option.");
-        }
-        const selectSelector = cached.selectorById.get(observed.selectId ?? "");
-        if (!selectSelector) throw new Error("The observed option has no select control.");
-        await this.showCursorAt(page.locator(selectSelector), "select");
-        assertReadyBeforeMutation();
-        await page.locator(selectSelector).selectOption(observed.optionValue, { timeout: actionTimeoutMs });
-      }
+        },
+      });
       this.invalidateBrowserElementSnapshot(page);
       return `${action.operation.toLowerCase()} completed on element ${action.targetId}.`;
     }
@@ -6130,6 +6994,42 @@ export class BrowserAgentControl {
     const captureTools = includeUnopened && expectedOwner?.kind !== "project"
       ? this.componentCaptureTools(expectedOwner, ownerGuard)
       : [];
+    const runPackToolElementAction = async (
+      page: Page,
+      args: Record<string, unknown>,
+      invocation: ToolInvocation,
+      action: "click" | "type" | "select",
+      locator: Locator,
+      execute: () => Promise<void>,
+      options?: { value?: string; extraContext?: { inputLength?: number } },
+    ) => {
+      const cachedSnapshot = typeof args.elementId === "string"
+        ? this.browserElementSnapshots.get(page)?.snapshot
+        : undefined;
+      const observedText = typeof args.elementId === "string"
+        ? cachedSnapshot?.elements.find((element) => element.id === args.elementId)?.text
+        : undefined;
+      const onApprovalWait = invocation && typeof invocation === "object"
+        ? toolApprovalWaitHooks.get(invocation)
+        : undefined;
+      await this.runPackGatedElementAction({
+        page,
+        generation: this.generation,
+        expectedOwner,
+        action,
+        locator,
+        cursorAction: action,
+        controlLabel: observedText || "",
+        ...(options?.value !== undefined ? { value: options.value } : {}),
+        ...(cachedSnapshot ? { snapshot: cachedSnapshot } : {}),
+        requireActionApproval: true,
+        signal: mergeAbortSignals(this.options.getRequestSignal?.(), invocation?.signal),
+        ...(onApprovalWait ? { onApprovalWait } : {}),
+        ...(options?.extraContext ? { extraContext: options.extraContext } : {}),
+        execute: async () => execute(),
+      });
+      this.invalidateBrowserElementSnapshot(page);
+    };
     return [
       this.unboundTool("browser_list_tabs",
         "List the open author-visible browser tabs in this Pack workspace.",
@@ -6687,14 +7587,20 @@ export class BrowserAgentControl {
           });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_click", "Click one element on the shared browser page.",
-        { target, elementId, tabId }, async (page, args) => {
+        { target, elementId, tabId }, async (page, args, invocation) => {
           const previousAddress = page.url();
           const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
           const locator = resolved.locator;
-          await this.showCursorAt(locator, "click");
-          await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
-            await locator.click({ timeout: actionTimeoutMs });
-          }, assertOwner);
+          if (expectedOwner?.kind === "pack") {
+            await runPackToolElementAction(page, args, invocation, "click", locator, () =>
+              this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, () =>
+                locator.click({ timeout: actionTimeoutMs }), assertOwner));
+          } else {
+            await this.showCursorAt(locator, "click");
+            await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
+              await locator.click({ timeout: actionTimeoutMs });
+            }, assertOwner);
+          }
           assertOwner();
           const current = this.currentPage(this.generation, this.browserId!);
           if (this.activeTabId) {
@@ -6705,19 +7611,28 @@ export class BrowserAgentControl {
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_type", "Replace the text in one field on the shared browser page.",
         { target, elementId, tabId, text: { type: "string", description: "The text to enter." } },
-        async (page, args) => {
+        async (page, args, invocation) => {
+          const textValue = requireString(args.text, "text");
           const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
           const locator = resolved.locator;
-          const inputType = (await locator.getAttribute("type", { timeout: actionTimeoutMs }))
-            ?.toLowerCase();
-          const autocomplete = (await locator.getAttribute("autocomplete", { timeout: actionTimeoutMs }))
-            ?.toLowerCase().split(/\s+/) ?? [];
-          if (inputType === "password" || autocomplete.some((token) =>
-            /^(username|current-password|new-password|one-time-code|webauthn|cc-)/.test(token))) {
-            throw new Error("The agent cannot enter credentials, codes, or payment details.");
+          if (expectedOwner?.kind === "pack") {
+            await runPackToolElementAction(
+              page, args, invocation, "type", locator,
+              () => locator.fill(textValue, { timeout: actionTimeoutMs }),
+              { value: textValue, extraContext: { inputLength: textValue.length } },
+            );
+          } else {
+            const inputType = (await locator.getAttribute("type", { timeout: actionTimeoutMs }))
+              ?.toLowerCase();
+            const autocomplete = (await locator.getAttribute("autocomplete", { timeout: actionTimeoutMs }))
+              ?.toLowerCase().split(/\s+/) ?? [];
+            if (inputType === "password" || autocomplete.some((token) =>
+              /^(username|current-password|new-password|one-time-code|webauthn|cc-)/.test(token))) {
+              throw new Error("The agent cannot enter credentials, codes, or payment details.");
+            }
+            await this.showCursorAt(locator, "type");
+            await locator.fill(textValue, { timeout: actionTimeoutMs });
           }
-          await this.showCursorAt(locator, "type");
-          await locator.fill(requireString(args.text, "text"), { timeout: actionTimeoutMs });
           this.currentPage(this.generation, this.browserId!);
           return `Entered text in ${resolved.label}.`;
         }, this.generation, this.browserId!, ownerGuard, ["text"], expectedOwner),
@@ -6735,11 +7650,20 @@ export class BrowserAgentControl {
           elementId,
           tabId,
           value: { type: "string", description: "The option value to select." },
-        }, async (page, args) => {
+        }, async (page, args, invocation) => {
+          const optionValue = requireText(args.value, "value");
           const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
           const locator = resolved.locator;
-          await this.showCursorAt(locator, "select");
-          await locator.selectOption(requireText(args.value, "value"), { timeout: actionTimeoutMs });
+          if (expectedOwner?.kind === "pack") {
+            await runPackToolElementAction(
+              page, args, invocation, "select", locator,
+              () => locator.selectOption(optionValue, { timeout: actionTimeoutMs }).then(() => undefined),
+              { value: optionValue },
+            );
+          } else {
+            await this.showCursorAt(locator, "select");
+            await locator.selectOption(optionValue, { timeout: actionTimeoutMs });
+          }
           return `Selected ${args.value} in ${resolved.label}.`;
         }, this.generation, this.browserId!, ownerGuard, ["value"], expectedOwner),
       this.tool("browser_scroll_to_element",
@@ -6754,11 +7678,80 @@ export class BrowserAgentControl {
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_press", "Press one key on the shared browser page, for example Enter.",
         { key: { type: "string", description: "A Playwright key name, for example Enter or Tab." }, tabId },
-        async (page, args) => {
+        async (page, args, invocation) => {
+          const key = requireText(args.key, "key");
           const previousAddress = page.url();
-          await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
-            await page.keyboard.press(requireText(args.key, "key"));
-          }, assertOwner);
+          if (expectedOwner?.kind === "pack") {
+            const actionSignal = mergeAbortSignals(
+              this.options.getRequestSignal?.(),
+              invocation?.signal,
+            );
+            const onApprovalWait = invocation && typeof invocation === "object"
+              ? toolApprovalWaitHooks.get(invocation)
+              : undefined;
+            const generation = this.generation;
+            let autoApproved = false;
+            const assertReadyBeforePress = () => {
+              if (actionSignal?.aborted) {
+                throw new Error("The browser request was stopped.");
+              }
+              if (this.options.isPlanMode?.()) {
+                throw new Error("Plan mode is active. Return a plan without executing browser actions.");
+              }
+              if (autoApproved && !this.isPackAllSitesActive()) {
+                throw new Error("Tool permissions Allow all was turned off before the action ran.");
+              }
+              if (!this.browser || !this.browserId || !this.activeTabId || this.generation !== generation) {
+                throw new Error("The author is not sharing a browser page.");
+              }
+              if (!sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null)) {
+                throw new Error("The browser workspace owner changed.");
+              }
+              const current = this.currentPage(generation, this.browserId, this.activeTabId);
+              if (this.unapprovedOriginFor(current.address, expectedOwner)) {
+                throw new Error("The page is no longer approved for this Pack.");
+              }
+              return current;
+            };
+            const { pinnedHandle, context: beforeContext } = await this.inspectPackActiveElementContext(page, key);
+            try {
+              if (this.isCredentialAttributes(beforeContext.target.inputType, beforeContext.target.autocomplete)) {
+                throw new Error("The agent cannot enter credentials, codes, or payment details.");
+              }
+              autoApproved = this.isPackAllSitesActive();
+              if (!autoApproved) {
+                const risk = await this.assessPackActionRisk(beforeContext, actionSignal);
+                assertReadyBeforePress();
+                if (risk.verdict !== "low_risk") {
+                  const label = beforeContext.target.label
+                    ? `${key} on ${beforeContext.target.label}`
+                    : `Key "${key}"`;
+                  await this.requestAndCheckPackApproval({
+                    page,
+                    expectedOwner,
+                    action: "click",
+                    controlLabel: label,
+                    reason: risk.reason,
+                    signal: actionSignal,
+                    onApprovalWait,
+                  });
+                }
+              }
+              const ready = assertReadyBeforePress();
+              await this.verifyPinnedActiveElementContext(ready.page, key, pinnedHandle, beforeContext);
+              await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
+                assertReadyBeforePress();
+                await page.keyboard.press(key);
+              }, assertOwner);
+              this.invalidateBrowserElementSnapshot(page);
+            } finally {
+              await pinnedHandle?.dispose().catch(() => undefined);
+            }
+          } else {
+            await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
+              await page.keyboard.press(key);
+            }, assertOwner);
+          }
           assertOwner();
           const current = this.currentPage(this.generation, this.browserId!);
           if (this.activeTabId) {
@@ -7033,12 +8026,17 @@ export class BrowserAgentControl {
             const actionId = this.setAgentAction(name);
             let result: BrowserToolResult;
             try {
-              const operation = async (signal: AbortSignal | undefined) => {
+              const operation = async (
+                signal: AbortSignal | undefined,
+                onApprovalWait?: { start(): void; end(): void },
+              ) => {
                   this.activeToolInvocationSignal = signal;
+                  const toolInvocation = withInvocationSignal(invocation, signal);
+                  if (onApprovalWait) toolApprovalWaitHooks.set(toolInvocation, onApprovalWait);
                   const execute = () => run(
                     page,
                     args,
-                    withInvocationSignal(invocation, signal),
+                    toolInvocation,
                   );
                   const captureScope = name === "browser_screenshot"
                     ? componentCaptureScope(expectedOwner, this.tabId(page))
@@ -9744,12 +10742,16 @@ function mergeAbortSignals(
   return unique.length === 1 ? unique[0] : AbortSignal.any(unique);
 }
 
+const toolApprovalWaitHooks = new WeakMap<object, { start(): void; end(): void }>();
+
 function withInvocationSignal(
   invocation: ToolInvocation,
   signal: AbortSignal | undefined,
 ): ToolInvocation {
-  if (!invocation || !signal || invocation.signal === signal) return invocation;
-  return { ...invocation, signal };
+  if (invocation && typeof invocation === "object") {
+    return signal ? { ...invocation, signal } : { ...invocation };
+  }
+  return (signal ? { signal } : {}) as ToolInvocation;
 }
 
 function browserToolExecutionTimeoutMs(name: string): number {
@@ -9770,12 +10772,18 @@ async function runToolWithDeadline<T>(
   name: string,
   signal: AbortSignal | undefined,
   timeoutMs: number,
-  run: (signal: AbortSignal | undefined) => Promise<T>,
+  run: (
+    signal: AbortSignal | undefined,
+    onApprovalWait: { start(): void; end(): void },
+  ) => Promise<T>,
 ): Promise<T> {
   throwIfAborted(signal, "The browser action was cancelled.");
   const deadlineController = new AbortController();
   const effectiveSignal = mergeAbortSignals(signal, deadlineController.signal);
   let timedOut = false;
+  let remainingMs = timeoutMs;
+  let startedAt = Date.now();
+  let pausedAt: number | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cancelCleanup = () => {};
   const cancel = new Promise<never>((_resolve, reject) => {
@@ -9791,12 +10799,40 @@ async function runToolWithDeadline<T>(
     effectiveSignal?.addEventListener("abort", onAbort, { once: true });
     cancelCleanup = () => effectiveSignal?.removeEventListener("abort", onAbort);
   });
-  try {
+  const scheduleTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    if (timedOut || effectiveSignal?.aborted) return;
+    if (remainingMs <= 0) {
+      timedOut = true;
+      deadlineController.abort();
+      return;
+    }
     timer = setTimeout(() => {
       timedOut = true;
       deadlineController.abort();
-    }, timeoutMs);
-    const operation = Promise.resolve().then(() => run(effectiveSignal));
+    }, remainingMs);
+  };
+  const onApprovalWait = {
+    start: () => {
+      if (pausedAt !== null || timedOut || effectiveSignal?.aborted) return;
+      pausedAt = Date.now();
+      remainingMs = Math.max(0, remainingMs - Math.max(0, pausedAt - startedAt));
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
+    end: () => {
+      if (pausedAt === null || timedOut || effectiveSignal?.aborted) return;
+      pausedAt = null;
+      startedAt = Date.now();
+      scheduleTimer();
+    },
+  };
+  try {
+    scheduleTimer();
+    const operation = Promise.resolve().then(() => run(effectiveSignal, onApprovalWait));
     return await Promise.race([operation, cancel]);
   } finally {
     if (timer) clearTimeout(timer);

@@ -316,6 +316,9 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
     loadFunction(source, "syncReferenceImageSelectionButtons", context);
   }
   if (name === "createM1dReferenceBrowserPanel") {
+    context.modelDefaults ??= {};
+    context.packBrowserDriver ??= "standard";
+    context.decisionConnectionReady ??= false;
     context.packChatRequestId ??= null;
     context.packIntakeRequestId ??= null;
     context.chatRequestActive ??= false;
@@ -341,6 +344,8 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
       "browserUserHasControl",
       "browserAgentActionStatus",
       "browserAgentIsDriving",
+      "resolveSystemOneBrowserDriver",
+      "systemOneDriverIndicatorState",
       "createBrowserEmptyState",
       "appendBrowserCanvasControls",
       "BrowserCanvas",

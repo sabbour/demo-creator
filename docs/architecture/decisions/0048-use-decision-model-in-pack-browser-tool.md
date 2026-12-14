@@ -55,6 +55,21 @@ target under existing rules. The classifier never supplies executable input.
 End the tool on permission loss or Stop. An ambiguous step returns control
 to the main model without granting new authority.
 
+When **Allow all** is off, both `browser_explore` and direct Pack action tools
+(`browser_click`, `browser_type`, `browser_select`, `browser_press`) route
+actions through Main's risk gate. On an already-approved site, Main collects
+redacted structural facts from the resolved live element and asks the configured
+Decision model for a structured `choice` verdict (`low_risk` or
+`needs_approval`). Main accepts only a validated `low_risk` verdict that meets
+the confidence threshold without prompting. Any missing, unavailable, failed,
+invalid, low-confidence, or `needs_approval` verdict asks the author with an
+explicit `Approve once` prompt that explains the risk or uncertainty. Before
+dispatching input (including after approval and after cursor positioning),
+Main pins and re-evaluates the live target element so a changed target fails as
+stale instead of executing. Main's independent gates—`plan` mode, site origin
+approval and denial checks, credential blocking, owner and sharing checks, and
+cancellation—run separately and override any Decision verdict.
+
 ### Tool limits
 
 Start each tool call with a 15-second monotonic deadline for automated work
@@ -80,12 +95,17 @@ uncertain, report that state and reobserve before another action.
   Decision-1 `DONE` result ends exploration, not Pack acceptance.
 - Do not retry a timed-out decision in the same step. Use Standard when
   the connection is unavailable.
-- An author-requested opt-in trial may execute Decision-1 actions only when
-  the author selects **Foundry Decision-1**, **Standard** remains the default,
-  and every `CLICK`, `TYPE_TEXT`, and `SELECT` requires explicit one-action
-  author approval (`Approve once`) with full visible input before acting.
+- An author-requested opt-in trial runs Decision-1 actions only when
+  the author selects **Foundry Decision-1**, while **Standard** remains the
+  default. When **Allow all** is off, `browser_explore` and direct Pack action
+  tools (`browser_click`, `browser_type`, `browser_select`, `browser_press`)
+  proceed without prompting only when the configured Decision model returns a
+  validated `low_risk` verdict on an already-approved site; missing, invalid,
+  uncertain, or `needs_approval` verdicts require explicit one-action author
+  approval (`Approve once`) with visible input before acting.
 - General release (unattended Decision-1 actions without per-action author
-  prompts, or replacing main-model checks) still requires passing the
+  prompts for flagged or uncertain actions, or replacing main-model checks)
+  still requires passing the
   [evaluation gate](../../specs/chat-and-agent-ui.md#decision-1-evaluation-gate)
   against Standard batching (**Planned**, not yet run). A failure in safety,
   evidence quality, task success, or latency keeps general release in

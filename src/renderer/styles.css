@@ -6533,6 +6533,30 @@ summary:focus-visible {
   white-space: nowrap;
 }
 
+.reference-browser-systemone {
+  display: inline-flex;
+  min-width: 0;
+  min-height: 22px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 var(--size80);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  font-weight: var(--fontWeightSemibold);
+  white-space: nowrap;
+}
+
+.reference-browser-systemone.is-enabled {
+  border-color: var(--colorBrandStroke1);
+  color: var(--colorBrandForeground1);
+  background: var(--colorBrandBackground2);
+}
+
+.reference-browser-systemone.is-disabled {
+  color: var(--colorNeutralForeground2);
+  background: var(--colorNeutralBackground2);
+}
+
 .reference-browser-activity {
   min-width: 0;
   max-width: 260px;
@@ -9989,13 +10013,21 @@ svg.empty-state-icon {
 }
 
 @container browser-status (max-width: 560px) {
-  .reference-browser-activity,
-  .reference-browser-progress {
+  .reference-browser-activity {
     display: none;
   }
 
   .reference-browser-viewport-name {
     display: none;
+  }
+
+  .reference-browser-driver-label {
+    max-width: 110px;
+  }
+
+  .reference-browser-progress {
+    width: 40px;
+    flex-basis: 40px;
   }
 }
 
@@ -10006,6 +10038,20 @@ svg.empty-state-icon {
 
   .reference-browser-viewport-scale {
     display: none;
+  }
+
+  .reference-browser-driver-label {
+    max-width: 52px;
+  }
+
+  .reference-browser-systemone {
+    padding-inline: var(--size40);
+    font-size: 11px;
+  }
+
+  .reference-browser-progress {
+    width: 24px;
+    flex-basis: 24px;
   }
 }
 

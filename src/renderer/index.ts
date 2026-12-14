@@ -42,6 +42,8 @@ import {
   BrowserCanvas,
   browserAgentActionStatus,
   browserDriverStatusText,
+  resolveSystemOneBrowserDriver,
+  systemOneDriverIndicatorState,
 } from "./browser-canvas.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
@@ -2930,6 +2932,7 @@ const customModelsPane = customModelSettings({
       );
       decisionConnectionReady = status.keyStatus.configured && status.keyStatus.available;
       refreshDefaultModelsSettings();
+      updateM1dReferenceBrowserPanel();
       return { keySaved: decisionConnectionReady };
     },
     test: async (endpoint, deployment, draftKey) => {
@@ -3819,6 +3822,7 @@ function syncPendingInlineBrowserOriginApprovals(scope: string | null): void {
       }
       let added = false;
       for (const request of requests) {
+        if (pendingBrowserOriginApprovals.has(request.requestId)) continue;
         if (queueInlineBrowserOriginApproval(request) === "added") {
           pendingBrowserOriginApprovals.set(request.requestId, () => {
             inlineBrowserOriginApprovals.delete(request.requestId);
@@ -3833,12 +3837,12 @@ function syncPendingInlineBrowserOriginApprovals(scope: string | null): void {
 }
 
 window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
-  const packOwned = "ownerKind" in request && request.ownerKind === "pack";
-  if (packOwned) {
+  if (pendingBrowserOriginApprovals.has(request.requestId)) return;
+  if (request.packScopeKey) {
     const result = queueInlineBrowserOriginApproval(request);
     if (result === "duplicate") return;
     if (result === "stale") {
-      if (request.packScopeKey && lastSyncedPackOriginApprovalScope === request.packScopeKey) {
+      if (lastSyncedPackOriginApprovalScope === request.packScopeKey) {
         lastSyncedPackOriginApprovalScope = null;
       }
       return;
@@ -3968,7 +3972,11 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
 
 function focusInlineBrowserOriginApproval(card: HTMLElement): void {
   card.scrollIntoView({ block: "nearest" });
-  card.querySelector<HTMLButtonElement>("[data-origin-approval-allow]")?.focus({
+  const action = card.querySelector<HTMLButtonElement>("[data-origin-approval-allow]") ??
+    card.querySelector<HTMLButtonElement>(
+      "[data-decision-action='allow-pack'], [data-decision-action='approve-once']",
+    );
+  action?.focus({
     preventScroll: true,
   });
 }
@@ -3988,18 +3996,40 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
   const decisionApprovals = directorDecisions?.decisions.filter((decision) =>
     ["browser-approval", "worker-approval"].includes(decision.sourceKind) &&
     decision.owner.id.replace(/^(pack|intake):/u, "") === ownerId) ?? [];
+  const inlineRequestsWithValues = new Set(
+    [...inlineBrowserOriginApprovals.values()]
+      .filter((approval) =>
+        approval.request.packScopeKey === activeScope &&
+        approval.status === "pending" &&
+        approval.request.componentAction?.value !== undefined)
+      .map((approval) => approval.request.requestId),
+  );
+  const renderedDecisionRequests = new Set<string>();
   const representedRequests = new Set(decisionApprovals
     .filter((decision) => decision.sourceKind === "browser-approval")
     .map((decision) => decision.sourceId));
   for (const decision of decisionApprovals) {
+    if (decision.sourceKind === "browser-approval" &&
+        decision.state === "pending" &&
+        inlineRequestsWithValues.has(decision.sourceId)) {
+      continue;
+    }
+    const node = renderDirectorDecisionCard(decision, directorDecisionActions(), true);
+    if (decision.sourceKind === "browser-approval") {
+      node.dataset.originApproval = decision.sourceId;
+      renderedDecisionRequests.add(decision.sourceId);
+    }
     cards.push({
-      node: renderDirectorDecisionCard(decision, directorDecisionActions(), true),
+      node,
       requestedAt: Date.parse(decision.createdAt),
     });
   }
   for (const approval of inlineBrowserOriginApprovals.values()) {
     if (approval.request.packScopeKey !== activeScope) continue;
-    if (representedRequests.has(approval.request.requestId)) continue;
+    if (representedRequests.has(approval.request.requestId) &&
+        renderedDecisionRequests.has(approval.request.requestId)) {
+      continue;
+    }
     const card = document.createElement("section");
     card.className = "pack-chat-origin-approval chat-card";
     card.dataset.originApproval = approval.request.requestId;
@@ -4057,7 +4087,14 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
       body.append(textElement("p", contextText, "chat-card-context"));
       details.append(summary, body);
       card.append(details);
-      cards.push({ node: card, requestedAt: approval.requestedAt });
+      cards.push({
+        node: card,
+        requestedAt: Date.parse(
+          decisionApprovals.find((decision) =>
+            decision.sourceKind === "browser-approval" &&
+            decision.sourceId === approval.request.requestId)?.createdAt ?? "",
+        ) || approval.requestedAt,
+      });
       continue;
     }
 
@@ -4132,7 +4169,14 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
       );
     }
     card.append(actions);
-    cards.push({ node: card, requestedAt: approval.requestedAt });
+    cards.push({
+      node: card,
+      requestedAt: Date.parse(
+        decisionApprovals.find((decision) =>
+          decision.sourceKind === "browser-approval" &&
+          decision.sourceId === approval.request.requestId)?.createdAt ?? "",
+      ) || approval.requestedAt,
+    });
   }
   return cards;
 }
@@ -4345,6 +4389,7 @@ async function loadModelDefaults(): Promise<void> {
     );
     packBrowserDriver = browserDriver.driver;
     modelDefaultsLoaded = true;
+    updateM1dReferenceBrowserPanel();
     if (status.storageError) setNotice(status.storageError, true);
   } catch (error) {
     setNotice(rendererErrorText(error), true);
@@ -4383,6 +4428,7 @@ function refreshDefaultModelsSettings(): void {
             packBrowserDriver = driver.driver;
           }
           refreshDefaultModelsSettings();
+          updateM1dReferenceBrowserPanel();
         } catch (error) {
           setNotice(rendererErrorText(error), true);
         }
@@ -10800,7 +10846,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     ? renderPackTaskTranscript(taskConversation.state)
     : null;
   if (taskTranscript) nodes.push(taskTranscript);
-  const originApprovals = renderInlineBrowserOriginApprovals();
+  const originApprovals = [...renderInlineBrowserOriginApprovals()].sort((left, right) =>
+    (Number.isFinite(left.requestedAt) ? left.requestedAt : Number.POSITIVE_INFINITY) -
+    (Number.isFinite(right.requestedAt) ? right.requestedAt : Number.POSITIVE_INFINITY));
   const snapshot = packChatWorkspaceSnapshot;
   const intake = !snapshot ? packIntakeState : null;
   const messages: ReadonlyArray<
@@ -10955,6 +11003,17 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     if (anchor < 0) unanchoredOriginApprovals.push(approval.node);
     else originApprovalAnchors.set(anchor, [...(originApprovalAnchors.get(anchor) ?? []), approval.node]);
   }
+  const approvalsAdded = new Set<number>();
+  const appendApprovals = (anchor: number | undefined) => {
+    if (anchor === undefined || approvalsAdded.has(anchor)) return;
+    const approvals = originApprovalAnchors.get(anchor);
+    if (!approvals) return;
+    nodes.push(...approvals);
+    approvalsAdded.add(anchor);
+  };
+  const userAnchorForRequest = (requestId: string | undefined) =>
+    requestId ? messages.findIndex((message) =>
+      message.role === "user" && message.requestId === requestId) : -1;
   const failureCard = (): HTMLDetailsElement => {
     const failure = document.createElement("details");
     failure.className = "pack-chat-failure-card";
@@ -10975,7 +11034,31 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     return failure;
   };
   let buildFailureAdded = false;
-  for (const entry of taskTranscript ? [] : messages) {
+  for (let messageIndex = 0; messageIndex < (taskTranscript ? 0 : messages.length); messageIndex++) {
+    const entry = messages[messageIndex]!;
+    if (entry.role === "user") {
+      for (const anchor of originApprovalAnchors.keys()) {
+        if (anchor < messageIndex) appendApprovals(anchor);
+      }
+    }
+    const approvalAnchor = entry.role === "assistant"
+      ? userAnchorForRequest(entry.requestId)
+      : undefined;
+    const hasApprovalBeforeEntry = approvalAnchor !== undefined && approvalAnchor >= 0 &&
+      originApprovalAnchors.has(approvalAnchor);
+    const showActivityBeforeApprovals = Boolean(
+      hasApprovalBeforeEntry &&
+      packChatActivityWidget?.requestId === entry.requestId &&
+      activityState &&
+      (activityState.tools.length > 0 || Boolean(activityState.intent)),
+    );
+    if (showActivityBeforeApprovals) {
+      const progress = document.createElement("article");
+      progress.className = "chat-message chat-message-assistant chat-progress";
+      progress.append(packChatActivityWidget!.host);
+      nodes.push(progress);
+    }
+    if (hasApprovalBeforeEntry) appendApprovals(approvalAnchor);
     if (failedBuildCause && !failedAssistant && !buildFailureAdded &&
         entry.role === "user" && Date.parse(entry.createdAt) > buildFailureAt) {
       nodes.push(failureCard());
@@ -11015,7 +11098,8 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     if (entry.role === "user") {
       body.append(textElement("p", entry.text, "chat-message-text"));
     } else {
-      if (!packChatRequestActive && !packIntakeRequestActive &&
+      if (!showActivityBeforeApprovals &&
+          !packChatRequestActive && !packIntakeRequestActive &&
           packChatActivityWidget && packChatActivityState &&
           entry.requestId === packChatActivityState.requestId &&
           (packChatActivityState.tools.length > 0 || Boolean(packChatActivityState.intent))) {
@@ -11149,10 +11233,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     }
     item.append(body);
     nodes.push(item);
-    const anchoredApprovals = originApprovalAnchors.get(messages.indexOf(entry));
-    if (anchoredApprovals) nodes.push(...anchoredApprovals);
   }
-  if (!taskTranscript) nodes.push(...unanchoredOriginApprovals);
   if (failedBuildCause && !taskTranscript && !buildFailureAdded) {
     nodes.push(failureCard());
   }
@@ -11171,6 +11252,12 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       }
       nodes.push(progress);
     }
+  }
+  if (!taskTranscript) {
+    const activeApprovalAnchor = userAnchorForRequest(activeRequestId ?? undefined);
+    appendApprovals(activeApprovalAnchor);
+    for (const [anchor] of originApprovalAnchors) appendApprovals(anchor);
+    nodes.push(...unanchoredOriginApprovals);
   }
   const desired = new Set(nodes);
   for (const child of Array.from(chatHistory.children)) {
@@ -21770,6 +21857,11 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     packShareEligible: !packScreen || Boolean(packOwner) || Boolean(packIntakeState),
     activeTurn: Boolean(activeCanvasTurnId()),
     viewportPresets: browserViewportPresets,
+    systemOneDriver: resolveSystemOneBrowserDriver(
+      modelDefaults.browser,
+      packBrowserDriver,
+      decisionConnectionReady,
+    ),
     sourceUrl: m1dBrowserSourceUrl(),
     dependencies: {
       button: (label, action, options) => {
@@ -22246,6 +22338,30 @@ function updateM1dReferenceBrowserPanel(): void {
     browserAgentIsDriving(state, true)
   );
   statusBar?.classList.toggle("is-agent-driving", statusBarDriving);
+  const systemOneDriver = resolveSystemOneBrowserDriver(
+    modelDefaults.browser,
+    packBrowserDriver,
+    decisionConnectionReady,
+  );
+  const systemOneState = systemOneDriverIndicatorState(
+    systemOneDriver.selected,
+    systemOneDriver.ready,
+  );
+  const systemOneIndicator = statusBar?.querySelector<HTMLElement>("#m1d-browser-systemone");
+  if (systemOneIndicator) {
+    if (systemOneIndicator.textContent !== systemOneState.text) {
+      systemOneIndicator.textContent = systemOneState.text;
+    }
+    if (systemOneIndicator.className !== systemOneState.className) {
+      systemOneIndicator.className = systemOneState.className;
+    }
+    if (systemOneIndicator.getAttribute("aria-label") !== systemOneState.accessibleLabel) {
+      systemOneIndicator.setAttribute("aria-label", systemOneState.accessibleLabel);
+    }
+    if (systemOneIndicator.title !== systemOneState.accessibleLabel) {
+      systemOneIndicator.title = systemOneState.accessibleLabel;
+    }
+  }
   const statusLabel = statusBar?.querySelector<HTMLElement>(".reference-browser-driver-label-full");
   if (statusLabel) {
     const action = statusBarDriving && m1dBrowserAgentState.action

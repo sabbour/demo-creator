@@ -284,6 +284,7 @@ test("the author can stop sharing while the browser is loading", async () => {
     "browserUserHasControl",
     "browserDriverStatusText",
     "createViewportMenu",
+    "systemOneDriverIndicatorState",
     "appendBrowserCanvasControls",
   ].map(name => {
     const declaration = file.statements.find(item =>

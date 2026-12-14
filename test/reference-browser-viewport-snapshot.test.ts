@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 import {
   BrowserCanvas,
   browserTabLabels,
+  resolveSystemOneBrowserDriver,
+  systemOneDriverIndicatorState,
   type BrowserCanvasDependencies,
 } from "../src/renderer/browser-canvas.js";
 import { ReferenceBrowserDialogs } from "../src/renderer/reference-browser-dialogs.js";
@@ -15,7 +17,8 @@ type Listener = (event: Record<string, unknown>) => void;
 class MockElement {
   id = "";
   className = "";
-  textContent = "";
+  private content = "";
+  textContentWrites = 0;
   title = "";
   hidden = false;
   disabled = false;
@@ -33,6 +36,15 @@ class MockElement {
   isConnected = true;
 
   constructor(public readonly tagName: string) {}
+
+  get textContent(): string {
+    return this.content;
+  }
+
+  set textContent(value: string) {
+    this.content = value;
+    this.textContentWrites++;
+  }
 
   get childElementCount(): number {
     return this.children.length;
@@ -224,6 +236,169 @@ test("browser tab labels use paths to distinguish same-host pages", () => {
     "cloud.google.com · /products/compute · 2",
     "example.test",
   ]);
+});
+
+test("browser footer reports the effective SystemOne driver and readiness", () => {
+  assert.deepEqual(resolveSystemOneBrowserDriver("decision-1", "standard", true), {
+    selected: true,
+    ready: true,
+  });
+  assert.deepEqual(resolveSystemOneBrowserDriver(undefined, "decision-1", false), {
+    selected: true,
+    ready: false,
+  });
+  assert.deepEqual(resolveSystemOneBrowserDriver("standard", "decision-1", true), {
+    selected: false,
+    ready: true,
+  });
+  assert.match(
+    systemOneDriverIndicatorState(true, false).accessibleLabel,
+    /selected but its connection is not ready/u,
+  );
+
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { createElement: (tag: string) => new MockElement(tag) },
+  });
+  const state = makeReadyState();
+  const panel = BrowserCanvas({
+    state,
+    agentState: { browserId: state.browserId, sharing: false, error: null },
+    addressValue: state.address ?? "",
+    opening: false,
+    operationPending: false,
+    notice: "",
+    packShareEligible: true,
+    activeTurn: false,
+    viewportPresets: browserViewportPresets,
+    systemOneDriver: { selected: true, ready: true },
+    sourceUrl: null,
+    dependencies: makeDependencies(),
+    observeViewport: () => {},
+    onAddressChange: () => {},
+    onSubmitAddress: () => {},
+    onNavigateHistory: () => {},
+    onSelectTab: () => {},
+    onShare: () => {},
+    onStopSharing: () => {},
+    onHandoff: () => {},
+    onClosePopup: () => {},
+    onCloseBrowser: () => {},
+    onShowAccessInformation: () => {},
+    onSelectViewport: () => {},
+  });
+  const indicator = panel.querySelector("#m1d-browser-systemone") as unknown as MockElement | null;
+  assert.equal(indicator?.textContent, "SystemOne · Enabled");
+  assert.equal(indicator?.classList.contains("is-enabled"), true);
+  assert.match(indicator?.getAttribute("aria-label") ?? "", /enabled/u);
+  assert.equal(indicator?.getAttribute("role"), "status");
+  delete (globalThis as { document?: unknown }).document;
+});
+
+test("rendered SystemOne footer changes from enabled to dim without replacing its live region", async () => {
+  const state = makeReadyState();
+  let panel: MockElement;
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      createElement: (tag: string) => new MockElement(tag),
+      querySelector: (selector: string) =>
+        selector === ".reference-browser-status-bar"
+          ? panel.querySelector(selector)
+          : null,
+    },
+  });
+  try {
+    panel = BrowserCanvas({
+      state,
+      agentState: { browserId: state.browserId, sharing: false, error: null },
+      addressValue: state.address ?? "",
+      opening: false,
+      operationPending: false,
+      notice: "",
+      packShareEligible: true,
+      activeTurn: false,
+      viewportPresets: browserViewportPresets,
+      systemOneDriver: { selected: true, ready: true },
+      sourceUrl: null,
+      dependencies: makeDependencies(),
+      observeViewport: () => {},
+      onAddressChange: () => {},
+      onSubmitAddress: () => {},
+      onNavigateHistory: () => {},
+      onSelectTab: () => {},
+      onShare: () => {},
+      onStopSharing: () => {},
+      onHandoff: () => {},
+      onClosePopup: () => {},
+      onCloseBrowser: () => {},
+      onShowAccessInformation: () => {},
+      onSelectViewport: () => {},
+    }) as unknown as MockElement;
+    const indicator = panel.querySelector<MockElement>("#m1d-browser-systemone")!;
+    const initialWrites = indicator.textContentWrites;
+    const { runInNewContext } = await import("node:vm");
+    const ts = await import("typescript");
+    const source = await readFile("src/renderer/index.ts", "utf8");
+    const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+    const declaration = file.statements.find((item) =>
+      ts.isFunctionDeclaration(item) &&
+      item.name?.text === "updateM1dReferenceBrowserPanel"
+    );
+    assert.ok(declaration);
+    const code = ts.transpileModule(declaration.getText(), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    const context = {
+      document: globalThis.document,
+      m1dPageAcquisitionRequest: null,
+      m1dCancelledPageRequestId: null,
+      m1dReferenceBrowserState: state,
+      m1dBrowserNotice: "",
+      packScreen: false,
+      packOwner: null,
+      packIntakeState: null,
+      m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
+      m1dBrowserOperationPending: false,
+      modelDefaults: { browser: "decision-1" },
+      packBrowserDriver: "standard",
+      decisionConnectionReady: true as boolean,
+      resolveSystemOneBrowserDriver,
+      systemOneDriverIndicatorState,
+      browserAgentActionStatus: () => ({ label: "", completed: null, total: null }),
+      browserDriverStatusText: () => "",
+      browserAgentIsDriving: () => false,
+      activeCanvasTurnId: () => "",
+      rendererErrorText: (value: string) => value,
+      syncM1dViewportMenuSnapshot: () => {},
+      updateFluentButton: () => {},
+      HTMLButtonElement: MockElement,
+      HTMLInputElement: MockElement,
+    };
+    const update = runInNewContext(`${code}; updateM1dReferenceBrowserPanel`, context) as
+      () => void;
+
+    update();
+    assert.equal(indicator.textContent, "SystemOne · Enabled");
+    assert.equal(indicator.classList.contains("is-enabled"), true);
+    assert.equal(indicator.textContentWrites, initialWrites);
+    update();
+    assert.equal(indicator.textContentWrites, initialWrites);
+
+    context.decisionConnectionReady = false;
+    update();
+    assert.equal(
+      panel.querySelector("#m1d-browser-systemone"),
+      indicator,
+      "the live region must remain mounted",
+    );
+    assert.equal(indicator.textContent, "SystemOne · Disabled");
+    assert.equal(indicator.classList.contains("is-disabled"), true);
+    assert.match(indicator.getAttribute("aria-label") ?? "", /not ready/u);
+    assert.equal(indicator.textContentWrites, initialWrites + 1);
+  } finally {
+    delete (globalThis as { document?: unknown }).document;
+  }
 });
 
 test("resolution menu captures before hiding, shows snapshot, and clears on close paths", async () => {
@@ -556,6 +731,10 @@ test("quick reopen ignores stale in-flight capture and zeroes PNG buffers on dis
     packIntakeState: null,
     activeCanvasTurnId: () => "",
     browserViewportPresets,
+    resolveSystemOneBrowserDriver,
+    modelDefaults: {},
+    packBrowserDriver: "standard",
+    decisionConnectionReady: false,
     m1dBrowserSourceUrl: () => null,
     button: () => new MockElement("button"),
     browserIconButton: () => new MockElement("button"),

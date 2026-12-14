@@ -690,6 +690,32 @@ const browserAgentControls = new Map<number, BrowserAgentControl>();
 const browserSessions = new Map<number, BrowserSession>();
 const agentCursorOverlays = new Map<number, AgentCursorOverlay>();
 const browserOriginApprovals = new BrowserOriginApprovalManager();
+async function resolvePackDecisionClient() {
+  const [defaults, legacyDriver] = await Promise.all([
+    appSettingsStore.getModelDefaults(),
+    appSettingsStore.getPackBrowserDriver(),
+  ]);
+  const selectedDriver = defaults.defaults.browser === "standard" ||
+    defaults.defaults.browser === "decision-1"
+    ? defaults.defaults.browser
+    : legacyDriver.driver;
+  const driver = selectedDriver === "decision-1" ? "decision-1" : "standard";
+  if (driver !== "decision-1") return null;
+  const [configured, key] = await Promise.all([
+    appSettingsStore.getDecisionConnection(),
+    modelEndpointSecrets.getKey(DECISION_SECRET_KEY_ID).catch(() => null),
+  ]);
+  if (!configured.connection || !key) return null;
+  return {
+    modelId: configured.connection.deployment,
+    mode: "active" as const,
+    client: new FoundryDecisionClient({
+      endpoint: configured.connection.endpoint,
+      model: configured.connection.deployment,
+      apiKey: key,
+    }),
+  };
+}
 copilot.setBrowserToolsProvider((taskName) => {
   if (!mainWindow) return [];
   const referenceWindow = mainWindow as ReferenceBrowserWindow;
@@ -735,32 +761,7 @@ copilot.setBrowserToolsProvider((taskName) => {
         }
         return text;
       },
-      resolveClient: async () => {
-        const [defaults, legacyDriver] = await Promise.all([
-          appSettingsStore.getModelDefaults(),
-          appSettingsStore.getPackBrowserDriver(),
-        ]);
-        const selectedDriver = defaults.defaults.browser === "standard" ||
-          defaults.defaults.browser === "decision-1"
-          ? defaults.defaults.browser
-          : legacyDriver.driver;
-        const driver = selectedDriver === "decision-1" ? "decision-1" : "standard";
-        if (driver !== "decision-1") return null;
-        const [configured, key] = await Promise.all([
-          appSettingsStore.getDecisionConnection(),
-          modelEndpointSecrets.getKey(DECISION_SECRET_KEY_ID).catch(() => null),
-        ]);
-        if (!configured.connection || !key) return null;
-        return {
-          modelId: configured.connection.deployment,
-          mode: "active",
-          client: new FoundryDecisionClient({
-            endpoint: configured.connection.endpoint,
-            model: configured.connection.deployment,
-            apiKey: key,
-          }),
-        };
-      },
+      resolveClient: resolvePackDecisionClient,
       recordMetrics: (metrics) => copilot.recordLifecycle("pack-browser-explore-metrics", {
         role: "browser-driver",
         modelId: metrics.modelId,
@@ -2008,6 +2009,8 @@ function createWindow(): void {
     userDataDirectory: app.getPath("userData"),
     permissionService: permissions,
     isPackBrowserAllSitesEnabled: () => appSettingsStore.isPackBrowserAllSitesEnabledSync(),
+    isPlanMode: () => packWorkspaces?.isPlanModeRequestActive(window as ReferenceBrowserWindow) ?? false,
+    resolveDecisionClient: resolvePackDecisionClient,
     getRequestSignal: () => copilot.currentRequestSignal(),
     onStopped: (details) => {
       void copilot.recordLifecycle("browser-share-stopped", details).catch(() => undefined);

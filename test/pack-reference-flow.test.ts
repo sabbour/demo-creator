@@ -10,7 +10,10 @@ import {
   finalizePackChatActivity,
 } from "../src/shared/pack-chat-activity.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
-import { browserDriverStatusText } from "../src/renderer/browser-canvas.js";
+import {
+  browserDriverStatusText,
+  systemOneDriverIndicatorState,
+} from "../src/renderer/browser-canvas.js";
 import { parsePackSlashCommand } from "../src/renderer/pack-browser-access.js";
 import { shouldAdoptActivePackChatRequest } from "../src/renderer/pack-chat-request.js";
 
@@ -1034,6 +1037,7 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
   const names = [
     "browserAgentIsDriving",
     "browserAgentActionStatus",
+    "systemOneDriverIndicatorState",
     "createViewportMenu",
     "appendBrowserCanvasControls",
   ];
@@ -1096,6 +1100,7 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
   };
   const context = {
     browserDriverStatusText,
+    systemOneDriverIndicatorState,
     document: {
       createElement: () => new Element(),
       querySelector: () => null,
@@ -1470,6 +1475,123 @@ test("Pack Chat places each origin approval after the user message that started 
   assert.equal(chatHistory.children[4], newerApproval);
 });
 
+test("Pack Chat renders tool progress before oldest-first approvals for live and restored turns", () => {
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const olderApproval = new FakeElement("older approval");
+  const newerApproval = new FakeElement("newer approval");
+  const toolList = new FakeElement("tool list");
+  const chatHistory = new FakeElement();
+  const requestId = "request-one";
+  const activity = {
+    requestId,
+    status: "running",
+    lastSequence: 2,
+    tools: [{ tool: "browse" }],
+    intent: "Browse",
+  };
+  const context = {
+    chatHistory,
+    packChatRequestActive: true,
+    packIntakeRequestActive: false,
+    packChatRequestId: requestId,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace", revision: 1 },
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: "workspace",
+      draft: "",
+      messages: [{
+        role: "user",
+        status: "sending",
+        text: "Browse this site",
+        requestId,
+        createdAt: "2026-12-06T10:00:00.000Z",
+      }],
+      changeSets: [],
+    },
+    packChatActivityState: activity,
+    packChatActivityWidget: {
+      requestId,
+      host: toolList,
+      update() {},
+      isMounted: () => true,
+    },
+    packChatStreamNode: null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: (_name: string, className: string) => Object.assign(new FakeElement(), { className }),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    fluentPackChatActivity: () => ({
+      host: toolList,
+      update() {},
+      isMounted: () => true,
+    }),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: () => new FakeElement(),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [
+      { node: newerApproval, requestedAt: Date.parse("2026-12-06T10:02:00.000Z") },
+      { node: olderApproval, requestedAt: Date.parse("2026-12-06T10:01:00.000Z") },
+    ],
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: () => new FakeElement(),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage() {},
+    preparePackIntakeMessage() {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+  const labels = () => chatHistory.children.map((child) =>
+    child === toolList || child.find("tool list") ? "tool list"
+      : child === olderApproval ? "older approval"
+        : child === newerApproval ? "newer approval"
+          : child.className);
+
+  render(0, true);
+  assert.deepEqual(labels(), [
+    "chat-message chat-message-user",
+    "tool list",
+    "older approval",
+    "newer approval",
+  ]);
+
+  context.packChatRequestActive = false;
+  context.packChatRequestId = "";
+  activity.status = "complete";
+  context.packChatState.messages = [
+    {
+      ...context.packChatState.messages[0]!,
+      status: "complete",
+    },
+    {
+      role: "assistant",
+      status: "complete",
+      text: "Finished browsing.",
+      requestId,
+      createdAt: "2026-12-06T10:03:00.000Z",
+    },
+  ] as typeof context.packChatState.messages;
+  render(0, true);
+  assert.deepEqual(labels(), [
+    "chat-message chat-message-user",
+    "tool list",
+    "older approval",
+    "newer approval",
+    "chat-message chat-message-assistant",
+  ]);
+});
+
 test("Pack origin approvals are scoped to their intake and deduped by request id", () => {
   const selected = ["currentPackOriginApprovalScope", "queueInlineBrowserOriginApproval"].map((name) => {
     const declaration = parsed.statements.find((item) =>
@@ -1511,6 +1633,87 @@ test("Pack origin approvals are scoped to their intake and deduped by request id
     packScopeKey: "intake:intake-previous",
   }), "stale");
   assert.equal(approvals.size, 1);
+});
+
+test("Pack Chat keeps value-bearing approval inline until the decision completes", () => {
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderInlineBrowserOriginApprovals");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const createdAt = "2026-12-06T10:00:00.000Z";
+  const requestId = "approval-value-1";
+  const decision = {
+    id: `browser-approval:${requestId}`,
+    sourceKind: "browser-approval",
+    sourceId: requestId,
+    owner: { id: "pack:workspace", kind: "pack", label: "Pack", routeKey: "pack:workspace" },
+    question: "Allow type on Search?",
+    reason: "Selected input redacted from the generic inbox.",
+    actions: [],
+    state: "pending",
+    revision: 1,
+    createdAt,
+    updatedAt: createdAt,
+    actionable: false,
+  };
+  const approval = {
+    request: {
+      requestId,
+      origin: "https://example.com",
+      ownerKind: "pack",
+      packScopeKey: "pack:workspace",
+      kind: "component-action",
+      componentAction: {
+        site: "https://example.com",
+        controlLabel: "Search",
+        action: "type",
+        inputKind: "type",
+        value: "private typed value",
+        reason: "Fill the search field.",
+      },
+    },
+    status: "pending",
+    requestedAt: Date.parse("2026-12-06T10:05:00.000Z"),
+  };
+  let genericCards = 0;
+  const context = {
+    packChatWorkspaceSnapshot: { workspaceId: "workspace" },
+    packIntakeState: null,
+    directorDecisions: { decisions: [decision] },
+    inlineBrowserOriginApprovals: new Map([[requestId, approval]]),
+    currentPackOriginApprovalScope: () => "pack:workspace",
+    syncPendingInlineBrowserOriginApprovals() {},
+    directorDecisionActions: () => ({}),
+    renderDirectorDecisionCard: () => {
+      genericCards += 1;
+      return new FakeElement("generic decision");
+    },
+    document: { createElement: () => new FakeElement() },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    button: (label: string) => new FakeElement(label),
+    URL,
+  };
+  const render = runInNewContext(
+    `${code}; renderInlineBrowserOriginApprovals`,
+    context,
+  ) as () => Array<{ node: FakeElement; requestedAt: number }>;
+
+  const pending = render();
+  assert.equal(genericCards, 0);
+  assert.equal(pending.length, 1);
+  assert.ok(pending[0]!.node.find("Approve once"));
+  assert.match(pending[0]!.node.textContent, /private typed value/u);
+  assert.equal(pending[0]!.requestedAt, Date.parse(createdAt));
+
+  decision.state = "answered";
+  approval.status = "approved";
+  const completed = render();
+  assert.equal(genericCards, 1);
+  assert.equal(completed.length, 1);
+  assert.ok(completed[0]!.node.find("generic decision"));
+  assert.equal(completed[0]!.requestedAt, Date.parse(createdAt));
 });
 
 test("background Pack origin approval stays pending when no Pack is open and syncs when opened", async () => {
@@ -1598,13 +1801,26 @@ test("background Pack origin approval stays pending when no Pack is open and syn
   assert.equal(resolveCalls.length, 0);
   assert.equal(approvals.size, 0);
 
-  // Opening that Pack syncs still-pending requests for its scope.
+  // A different open Pack must not expose Pack A's scoped prompt as a modal.
+  context.packChatWorkspaceSnapshot = { workspaceId: "icon-workspace-y" };
+  invokeOriginListener(pendingFromMain[0]!);
+  assert.equal(resolveCalls.length, 0);
+  assert.equal(approvals.size, 0);
+  assert.equal(renderCount, 0);
+
+  // Opening Pack A syncs its still-pending request for that scope.
   context.packChatWorkspaceSnapshot = { workspaceId: "icon-workspace-x" };
   const sync = context.syncPendingInlineBrowserOriginApprovals as (scope: string | null) => void;
   sync("pack:icon-workspace-x");
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(approvals.has("approval-bg-1"), true);
   assert.equal(renderCount, 1);
+
+  // A live event racing the pending sync cannot present the same request twice.
+  invokeOriginListener(pendingFromMain[0]!);
+  assert.equal(approvals.size, 1);
+  assert.equal(renderCount, 1);
+  assert.equal(resolveCalls.length, 0);
 
   // Switching intake must not cancel Pack-scoped approvals in main.
   context.packChatWorkspaceSnapshot = null;

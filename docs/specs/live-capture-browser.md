@@ -1021,9 +1021,14 @@ Do not expose the port number or a raw CDP connection action in the toolbar.
    **You are browsing** and **Let the agent use this tab** during manual
    browsing. After Main grants the share, show **Agent is using this tab**
    on the brand tint, with **Take over** and current activity and progress
-   when available. Put the viewport menu beside the control action; show the
-   preset name, dimensions, and fit percentage. Keep the pending and error
-   states distinct from a granted share or restored manual control.
+   when available. Put a compact **SystemOne** read-only indicator in the same
+   bar. Show **Enabled** when Decision-1 is the effective browser driver and its
+   connection is ready. Show a dim but legible **Disabled** state otherwise,
+   with accessible text that names the model-selection and readiness state.
+   This indicator describes the driver; it does not replace sharing or control
+   feedback. Put the viewport menu beside the control action; show the preset
+   name, dimensions, and fit percentage. Keep the pending and error states
+   distinct from a granted share or restored manual control.
    When the user opens the viewport menu, the app captures a temporary still
    image of the active Project or Pack Browser through the dedicated
    `captureOverlaySnapshot` IPC (inter-process communication) call. The image
