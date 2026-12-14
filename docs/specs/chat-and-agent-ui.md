@@ -289,14 +289,15 @@ Microsoft Foundry decision model for short Browser steps and checks.
   show the reason. Decision-1 is not a chat model.
 - **CHAT-108 — Explore and check Pack pages.** Give Pack agents a goal-based
   Browser tool, proposed name `browser_explore`. On a tab already authorized
-  for the run, the tool uses the numbered snapshot to choose a Browser
-  operation and an observed target in one decision request. It returns
-  observations and a stop reason to the main model. Use Decision-1 to check
-  page readiness, whether the page matches the expected site, and whether an
-  action succeeded. It also ranks icon candidates and component states and
-  checks whether exploration has enough evidence to stop. The main model
-  still writes the Pack. The driver cannot approve Pack completion, grant
-  Browser access, or override a deterministic check.
+  for the run, Decision-1 uses the numbered snapshot to choose a Browser
+  operation and an observed target in one request. When **Allow all** is
+  off, that request also asks for the risk verdict described in CHAT-110.
+  The tool returns observations and a stop reason to the main model.
+  Decision-1 checks page readiness, whether the page matches the expected
+  site, and whether an action succeeded. It ranks icon candidates and
+  component states and checks whether exploration has enough evidence to
+  stop. The main model still writes the Pack. The driver cannot approve
+  Pack completion, grant Browser access, or override a deterministic check.
 - **CHAT-109 — Bound actions and recover safely.** Main checks tab ownership,
   access, snapshot freshness, target visibility, and hit testing before a
   model-selected action. Start with a two-second Decision request deadline,
@@ -306,49 +307,61 @@ Microsoft Foundry decision model for short Browser steps and checks.
   actions, and `TYPE_TEXT` generation against the total deadline. Time spent
   awaiting an explicit one-action author approval prompt pauses the 15-second
   deadline and does not auto-expire the prompt; the prompt stays pending until
-  the author responds or cancels/stops the run. On low
-  confidence, `BLOCKED`, endpoint error, invalid reply, timeout, or step
-  limit, return the latest authorized evidence
-  to the selected main model. Reobserve an uncertain result before another
-  action; do not repeat an action just because its result is unknown.
+  the author responds or cancels/stops the run. If the operation or target has
+  low confidence, or if the step ends with `BLOCKED`, an endpoint error, an
+  invalid operation or target reply, a timeout, or the step limit, return the
+  latest authorized evidence to the selected main model. Apply CHAT-110 when
+  the action suggestion is valid but the risk verdict is missing or uncertain.
+  Reobserve an uncertain result before another action. An unknown result is
+  not a reason to repeat the action.
   Cancel pending work on expiry or **Stop** and discard late results. Do not
   start another Browser action after expiry, cancellation, or step exhaustion.
   A safety denial or **Stop** does not grant another route to act.
   Show the driver, destination, and fallback reason in run diagnostics
-  without including credentials or raw
-  page content.
+  without including credentials or raw page content.
+
+  Direct Pack action tools have a five-second limit. Pause the timer during
+  the risk request and while the **Approve once** prompt is open. Stop
+  the timer when Main sends the input. The wait for navigation after input
+  has a separate limit. If the page navigates after the input, report success.
+  Send no input after a tool reports failure or timeout.
 - **CHAT-110 — Reduce turns with either driver.** Capture a numbered table
   of visible elements and related state in one Browser call. Reuse that
   snapshot for authorized reads while the tab, document, and state stay the
   same. Invalidate it on navigation, relevant page changes, control change,
   or permission loss. **Standard** remains the default driver. For the
-  author-requested opt-in trial, when the author selects **Foundry
-  Decision-1** with a configured endpoint and API key, `browser_explore` runs
+  opt-in trial, when the author selects **Foundry Decision-1** and the
+  connection is ready, `browser_explore` runs
   Decision-1 actions (`CLICK`, `TYPE_TEXT` with explicit quoted goal text,
-  `SELECT`, `SCROLL_UP`, `SCROLL_DOWN`, `WAIT`) under Main's ownership,
-  origin-approval, takeover, deadline/cancellation, execution-mode (`plan` is
-  read-only; `autopilot` alone does not authorize mutations), and
-  tool-permission gates. When the current run's tool-permission policy
-  (`Allow all`) is enabled, `browser_explore` and direct Pack action tools
-  (`browser_click`, `browser_type`, `browser_select`, `browser_press`) skip
-  the action risk check and per-action prompt and recheck `Allow all`, `plan`
-  mode, explicit site denials, credential blocking, ownership, takeover, and
-  cancellation immediately before acting (`Allow all` does not enforce
-  read-only DOM/network guarantees). When `Allow all` is off, Main queries the
-  configured Decision model with redacted live element context for a structured
-  `low_risk` or `needs_approval` verdict across both `browser_explore` and
-  direct Pack action tools. A validated `low_risk` verdict at or above the
-  confidence threshold proceeds on the already-approved site without prompting;
-  any missing, unavailable, invalid, uncertain, or `needs_approval` verdict
-  shows an explicit one-action approval prompt (`Approve once`) that explains
-  the uncertainty or risk and stays open until the author responds or
-  stops/cancels the run. Main pins and re-evaluates the exact resolved target
-  before acting, including after approval and after cursor positioning, and
-  rejects changed targets as stale. For general release—including
-  unattended Decision-1 actions or skipping main-model checks—tune thresholds
-  on labeled examples and pass the
+  `SELECT`, `SCROLL_UP`, `SCROLL_DOWN`, `WAIT`).
+
+  When **Allow all** is off, Main uses the Decision model's `low_risk` or
+  `needs_approval` verdict on an approved site. `browser_explore` uses the
+  verdict from the operation and target request in CHAT-108. Direct Pack
+  action tools (`browser_click`, `browser_type`, `browser_select`,
+  `browser_press`) send a separate risk request with redacted facts about the
+  resolved live element because the main model chose the action. A validated
+  `low_risk` verdict at or above the confidence threshold lets the action
+  proceed without a prompt. If the verdict is missing, invalid, below the
+  threshold, or `needs_approval`, Main shows **Approve once**. The prompt
+  shows the planned input and explains the risk or uncertainty. The prompt
+  stays open until the author responds, stops the run, or cancels the run.
+
+  When **Allow all** is on, Main skips the risk verdict and per-action prompt.
+  With either setting, Main rechecks tool permissions and applies the
+  independent gates before sending input: `plan` mode, site approval and
+  denials, credential blocking, owner and sharing checks, takeover, the
+  pinned target recheck, the deadline, cancellation, and **Stop**. These
+  gates override the verdict. `plan` is
+  read-only. `autopilot` alone grants no permission to send input. **Allow all**
+  actions can change page or network state. Main also rechecks the pinned
+  target after approval and after cursor positioning and rejects a changed
+  target as stale.
+
+  For general release of unattended Decision-1 actions or changes to
+  main-model checks, tune thresholds on labeled examples and pass the
   [evaluation gate](#decision-1-evaluation-gate) on separate Icon and
-  Component Pack tasks (status: **Planned**, not yet run).
+  Component Pack tasks (status: **Planned**).
 
 See [ADR 0047](../architecture/decisions/0047-add-custom-models-to-copilot-sessions.md)
 and [ADR 0048](../architecture/decisions/0048-use-decision-model-in-pack-browser-tool.md)

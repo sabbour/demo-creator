@@ -56,19 +56,23 @@ End the tool on permission loss or Stop. An ambiguous step returns control
 to the main model without granting new authority.
 
 When **Allow all** is off, both `browser_explore` and direct Pack action tools
-(`browser_click`, `browser_type`, `browser_select`, `browser_press`) route
-actions through Main's risk gate. On an already-approved site, Main collects
-redacted structural facts from the resolved live element and asks the configured
-Decision model for a structured `choice` verdict (`low_risk` or
-`needs_approval`). Main accepts only a validated `low_risk` verdict that meets
-the confidence threshold without prompting. Any missing, unavailable, failed,
-invalid, low-confidence, or `needs_approval` verdict asks the author with an
-explicit `Approve once` prompt that explains the risk or uncertainty. Before
-dispatching input (including after approval and after cursor positioning),
-Main pins and re-evaluates the live target element so a changed target fails as
-stale instead of executing. Main's independent gates—`plan` mode, site origin
-approval and denial checks, credential blocking, owner and sharing checks, and
-cancellation—run separately and override any Decision verdict.
+(`browser_click`, `browser_type`, `browser_select`, `browser_press`) use Main's
+risk gate on an approved site. For `browser_explore`, the same Decision request
+asks for the operation, target, and risk verdict. Direct tools send a separate
+risk request with redacted facts about the resolved live element because the
+main model chose the action. Both paths use a structured `choice` verdict
+(`low_risk` or `needs_approval`). A validated `low_risk` verdict at or above
+the confidence threshold lets the action proceed without a prompt. If the
+verdict is missing, invalid, below the threshold, or `needs_approval`, Main
+shows the planned input in **Approve once** and explains the risk or
+uncertainty.
+
+When **Allow all** is on, Main skips the risk verdict and prompt. In both
+modes, Main applies the independent gates before sending input: `plan` mode,
+site approval and denials, credential blocking, owner and sharing checks, the
+pinned target recheck, cancellation, and **Stop**. These gates override the
+verdict. Main rechecks the pinned live target after approval and after cursor
+positioning. A changed target fails as stale.
 
 ### Tool limits
 
@@ -83,6 +87,12 @@ awaiting an explicit one-action author approval prompt pauses the 15-second
 deadline and does not auto-expire the prompt; the prompt stays pending until
 the author responds or stops/cancels the run.
 
+Each direct Pack action tool has a five-second limit that pauses during the
+risk request and while the **Approve once** prompt is open. The timer
+stops when Main sends the input. The wait for navigation after input has a
+separate limit. If the page navigates after the input, the action succeeds.
+Main sends no input after a tool reports failure or timeout.
+
 Check the deadline and cancellation before starting each request and before
 each Browser action. On expiry, step exhaustion, or Stop, end the loop and
 cancel pending work. Discard late replies without changing the observation
@@ -95,19 +105,14 @@ uncertain, report that state and reobserve before another action.
   Decision-1 `DONE` result ends exploration, not Pack acceptance.
 - Do not retry a timed-out decision in the same step. Use Standard when
   the connection is unavailable.
-- An author-requested opt-in trial runs Decision-1 actions only when
-  the author selects **Foundry Decision-1**, while **Standard** remains the
-  default. When **Allow all** is off, `browser_explore` and direct Pack action
-  tools (`browser_click`, `browser_type`, `browser_select`, `browser_press`)
-  proceed without prompting only when the configured Decision model returns a
-  validated `low_risk` verdict on an already-approved site; missing, invalid,
-  uncertain, or `needs_approval` verdicts require explicit one-action author
-  approval (`Approve once`) with visible input before acting.
+- When the author selects **Foundry Decision-1** and the connection is ready,
+  `browser_explore` runs Decision-1 actions in the opt-in trial. **Standard**
+  remains the default.
 - General release (unattended Decision-1 actions without per-action author
   prompts for flagged or uncertain actions, or replacing main-model checks)
   still requires passing the
   [evaluation gate](../../specs/chat-and-agent-ui.md#decision-1-evaluation-gate)
-  against Standard batching (**Planned**, not yet run). A failure in safety,
+  against Standard batching (**Planned**). A failure in safety,
   evidence quality, task success, or latency keeps general release in
   comparison mode. No classifier result overrides a permission or quality gate.
 

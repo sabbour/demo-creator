@@ -205,6 +205,10 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(renderer, /statusBar\.append\(createViewportMenu\(props\)\)/);
   assert.match(styles, /\.reference-browser-status-bar\s*\{[^}]*height:\s*32px;[^}]*min-height:\s*32px/s);
   assert.match(styles, /\.reference-browser-status-bar\.is-agent-driving\s*\{[^}]*background:\s*var\(--colorBrandBackground2\)/s);
+  assert.match(styles, /\.reference-browser-status-bar\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+  assert.match(styles, /\.reference-browser-driver-label\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*180px;[^}]*flex:\s*1 1 180px;/s);
+  assert.match(styles, /\.reference-browser-systemone\s*\{[^}]*flex:\s*0 0 auto;[^}]*white-space:\s*nowrap;/s);
+  assert.match(styles, /@container browser-status \(max-width:\s*420px\)[\s\S]*?\.reference-browser-driver-icon\s*\{[^}]*display:\s*none;/s);
   assert.match(renderer, /\(props\.agentState\.tabs\?\.length \?\? 0\) > 1/);
   assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*display:\s*flex;[^}]*height:\s*24px/s);
   assert.match(styles, /html,\s*body\s*\{[^}]*overflow:\s*hidden/s);
@@ -971,6 +975,10 @@ test("the browser status bar exposes the driver and share action", async () => {
   assert.match(activityLabels.join(" "), /Agent is discovering icons/u);
   assert.doesNotMatch(activityLabels.join(" "), /Agent is using this tab/u);
   assert.equal(activityLabels.filter((label) => label === "Agent").length, 0);
+  const activity = renderState().statusBar?.children
+    .flatMap((child) => child.children)
+    .find((child) => child.label.startsWith("Agent is"));
+  assert.equal(activity?.title, "Agent is discovering icons");
   const progress = renderState().statusBar?.children
     .flatMap((child) => child.children)
     .find((child) => child.attributes.get("role") === "progressbar");

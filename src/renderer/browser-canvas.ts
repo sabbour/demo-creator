@@ -326,12 +326,14 @@ export function appendBrowserCanvasControls(
   const action = agentDriving && agentState.action
     ? browserAgentActionStatus(agentState.action.label)
     : null;
+  const statusText = browserDriverStatusText(state, agentDriving, action?.label ?? null);
   const activity = props.dependencies.textElement(
     "span",
-    browserDriverStatusText(state, agentDriving, action?.label ?? null),
+    statusText,
     "reference-browser-driver-label reference-browser-driver-label-full",
   );
   activity.setAttribute("aria-live", "polite");
+  activity.title = statusText;
   driver.append(activity);
   if (action && action.completed !== null && action.total !== null) {
     const progress = document.createElement("span");
