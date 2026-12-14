@@ -1620,4 +1620,122 @@ test("Active work row renders live site, thumbnail when available, Open browser,
   assert.match(source, /This browser session is no longer active\./);
 });
 
+test("layoutM1dReferenceBrowser ignores stale overlay epoch race and retries latest epoch while surfacing real errors", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const isVisible = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "isM1dBrowserVisible");
+  const layout = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "layoutM1dReferenceBrowser");
+  assert.ok(isVisible && layout);
+  const calls: Array<{ overlayEpoch: number }> = [];
+  let failMode: "stale-once" | "stale-always" | "transition-once" | "active-state-fail" | "real-error" | "none" = "stale-once";
+  let rafScheduled: (() => void) | null = null;
+  let activeStateMode: "none" | "fail" = "none";
+  const context = {
+    requestAnimationFrame: (cb: () => void) => { rafScheduled = cb; return 1; },
+    m1dReferenceBrowserState: { kind: "ready", browserId: "browser-1", overlayEpoch: 1, address: "https://example.test/" },
+    m1dLastHiddenBrowserLayoutKey: null as string | null,
+    m1dBrowserAgentState: {
+      viewport: { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 },
+    },
+    m1dLayoutSequence: 0,
+    m1dBrowserPaneOpen: true,
+    m1dBrowserTabActive: true,
+    m1dBrowserNotice: "",
+    packScreen: true,
+    canvasPanelCollapsed: false,
+    isHomeDestination: () => false,
+    browserHost: { hidden: false },
+    m1dBrowserViewportBounds: null as { x: number; y: number; width: number; height: number } | null,
+    fitBrowserViewport,
+    browserPageArea,
+    rendererErrorText: (err: unknown) => err instanceof Error ? err.message : String(err),
+    document: {
+      querySelector: (selector: string) => selector === "#m1d-reference-browser-viewport"
+        ? {
+            getClientRects: () => [1],
+            getBoundingClientRect: () => ({ x: 20, y: 20, width: 800, height: 600 }),
+            querySelector: () => null,
+          }
+        : null,
+    },
+    window: {
+      devicePixelRatio: 1,
+      demoCreator: {
+        referenceBrowser: {
+          activeState: async () => {
+            if (activeStateMode === "fail") {
+              throw new Error("activeState IPC failed");
+            }
+            return null;
+          },
+          layout: async (_id: string, value: { overlayEpoch: number }) => {
+            calls.push({ overlayEpoch: value.overlayEpoch });
+            if (failMode === "stale-once") {
+              failMode = "none";
+              context.m1dReferenceBrowserState = {
+                ...context.m1dReferenceBrowserState,
+                overlayEpoch: 2,
+              };
+              throw new Error("Error invoking remote method 'reference-browser:layout': Error: The browser layout overlay epoch is stale.");
+            }
+            if (failMode === "stale-always") {
+              context.m1dReferenceBrowserState = {
+                ...context.m1dReferenceBrowserState,
+                overlayEpoch: context.m1dReferenceBrowserState.overlayEpoch + 1,
+              };
+              throw new Error("The browser layout overlay epoch is stale.");
+            }
+            if (failMode === "transition-once") {
+              failMode = "none";
+              throw new Error("Error invoking remote method 'reference-browser:layout': Error: The browser overlay transition is in progress.");
+            }
+            if (failMode === "active-state-fail") {
+              throw new Error("The browser layout overlay epoch is stale.");
+            }
+            if (failMode === "real-error") {
+              throw new Error("Invalid layout bounds.");
+            }
+          },
+        },
+      },
+    },
+  };
+  const code = ts.transpileModule(`${isVisible.getText()}\n${layout.getText()}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const run = runInNewContext(`${code}; layoutM1dReferenceBrowser`, context) as () => Promise<void>;
+
+  await run();
+  assert.deepEqual(calls, [{ overlayEpoch: 1 }, { overlayEpoch: 2 }]);
+  assert.equal(context.m1dBrowserNotice, "");
+
+  // Transition in progress before local epoch advances schedules a retry without surfacing an error.
+  failMode = "transition-once";
+  await run();
+  assert.equal(context.m1dBrowserNotice, "");
+  assert.ok(rafScheduled);
+  (rafScheduled as () => void)();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(calls, [{ overlayEpoch: 1 }, { overlayEpoch: 2 }, { overlayEpoch: 2 }, { overlayEpoch: 2 }]);
+
+  failMode = "real-error";
+  await run();
+  assert.equal(context.m1dBrowserNotice, "Invalid layout bounds.");
+
+  // Exhausted retries surface the unresolved stale error instead of swallowing it.
+  context.m1dBrowserNotice = "";
+  failMode = "stale-always";
+  await run();
+  assert.match(context.m1dBrowserNotice, /overlay epoch is stale/u);
+
+  // activeState failure is surfaced in m1dBrowserNotice instead of propagating or being swallowed.
+  context.m1dBrowserNotice = "";
+  failMode = "active-state-fail";
+  activeStateMode = "fail";
+  await run();
+  assert.match(context.m1dBrowserNotice, /activeState IPC failed/u);
+});
+
 

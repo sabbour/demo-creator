@@ -16,8 +16,9 @@ export type BrowserComponentActionChoice = "approve-once" | "open-myself" | "ski
 export interface BrowserComponentActionApprovalPayload {
   site: string;
   controlLabel: string;
-  action: "hover" | "focus" | "open";
-  inputKind: "hover" | "focus" | "click";
+  action: "hover" | "focus" | "open" | "click" | "type" | "select";
+  inputKind: "hover" | "focus" | "click" | "type" | "select";
+  value?: string;
   reason: string;
 }
 

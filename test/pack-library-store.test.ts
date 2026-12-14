@@ -1071,6 +1071,105 @@ test("resolves exact icon dependency pins and bundles only used icons", async (t
     receipt.provenance?.kind === "accepted-pack");
   assert.equal(dependencyReceipt?.capturedAt, "2026-11-06T00:00:00Z");
   assert.deepEqual(await library.listDependents(iconRecord.packId), []);
+
+  // Format 3 Component Pack with a transformed dependency icon (icon.filePath !== icon.originalFilePath)
+  // must validate without failing assets.evidenceId, while unbundled transformed assets still fail.
+  const {
+    computePackIconCollectionValidationBindingV2,
+    validatePackManifestForFormat,
+  } = await import("../src/shared/pack-validation.js");
+  const { transformSafeSvgIds } = await import("../src/main/safe-media.js");
+  const originalSvg = Buffer.from("<svg viewBox=\"0 0 16 16\"><path id=\"shape\" d=\"M0 0\"/></svg>");
+  const svgAssetId = iconManifest.assets[0]!.assetId;
+  const transformedSvg = Buffer.from(transformSafeSvgIds(
+    originalSvg,
+    `icon-${sha256(new TextEncoder().encode(svgAssetId)).slice(0, 16)}`,
+  ));
+  const svgBase = {
+    ...iconManifest,
+    identity: { ...iconManifest.identity, packId: "azure-svg-icons", version: "1.0.0" },
+    files: [
+      { path: "icons/original.svg", role: "icon-original" as const, mime: "image/svg+xml" as const, byteCount: originalSvg.byteLength, sha256: sha256(originalSvg) },
+      { path: "icons/transformed.svg", role: "icon-transformed" as const, mime: "image/svg+xml" as const, byteCount: transformedSvg.byteLength, sha256: sha256(transformedSvg) },
+      { path: "validation/icons.txt", role: "test-evidence" as const, mime: "text/plain" as const, byteCount: validationBytes.byteLength, sha256: sha256(validationBytes) },
+    ],
+    references: [{
+      ...iconManifest.references[0]!,
+      evidenceId: "evidence-svg-icon-1",
+      filePath: "icons/original.svg",
+      byteCount: originalSvg.byteLength,
+      sha256: sha256(originalSvg),
+    }],
+    assets: [{
+      ...iconManifest.assets[0]!,
+      filePath: "icons/transformed.svg",
+      evidenceId: "evidence-svg-icon-1",
+    }],
+  };
+  const svgInput = computePackIconCollectionValidationBindingV2(svgBase, sha256);
+  const svgIconManifest = {
+    ...svgBase,
+    validation: svgBase.validation.map((record) => ({
+      ...record,
+      evidencePaths: record.evidencePaths.map((entry) =>
+        entry === "icons/original.png" ? "icons/original.svg" : entry),
+      input: svgInput,
+    })),
+  };
+  const svgIconPackage = {
+    manifest: svgIconManifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(svgIconManifest, sha256),
+    files: [
+      { path: "icons/original.svg", bytes: new Uint8Array(originalSvg) },
+      { path: "icons/transformed.svg", bytes: new Uint8Array(transformedSvg) },
+      { path: "validation/icons.txt", bytes: new Uint8Array(validationBytes) },
+    ],
+  };
+  const svgInspection = await import("../src/shared/pack-validation.js")
+    .then((module) => module.computePackContentHashV2IconCollection(
+      new TextEncoder().encode(svgIconPackage.manifestYaml), svgIconManifest.files, sha256));
+  const svgIconRecord = await library.acceptIconCollection(
+    svgIconPackage, svgInspection, "local-author", "2026-11-27T00:00:00.000Z");
+  const format3DraftManifest = {
+    ...executableDraft.manifest,
+    schemaVersion: 3 as const,
+    kind: "component-pack" as const,
+    status: "draft" as const,
+    blockedReasons: ["Resolve the pinned dependency inventory."],
+    files: executableDraft.manifest.files.filter((file) => file.role !== "capture"),
+    references: [],
+    dependencies: [{
+      packId: svgIconRecord.packId,
+      version: svgIconRecord.version,
+      contentHash: svgIconRecord.contentHash,
+    }],
+    components: [{
+      ...candidate,
+      evidenceIds: [],
+      dependencies: {
+        ...candidate.dependencies,
+        icons: [{ packId: svgIconRecord.packId, iconId: "icon-record" }],
+      },
+    }],
+  };
+  const format3Draft: PackDraftPackageV1 = {
+    manifest: format3DraftManifest as PackDraftPackageV1["manifest"],
+    manifestYaml: stringifyPackManifestYamlForFormat(format3DraftManifest as PackDraftPackageV1["manifest"], sha256),
+    files: executableDraft.files.filter((file) => !file.path.startsWith("evidence/")),
+  };
+  const bundledFormat3 = await library.materializeComponentPackDependencies(format3Draft);
+  assert.equal(bundledFormat3.manifest.bundledDependencyIcons.length, 1);
+  assert.notEqual(
+    bundledFormat3.manifest.bundledDependencyIcons[0]!.filePath,
+    bundledFormat3.manifest.bundledDependencyIcons[0]!.originalFilePath,
+  );
+  assert.throws(
+    () => validatePackManifestForFormat({
+      ...bundledFormat3.manifest,
+      bundledDependencyIcons: [],
+    }, sha256),
+    /assets\.evidenceId: An asset receipt is required\./u,
+  );
   await assert.rejects(
     library.resolveDependencyPins([{
       ...bundled.manifest.dependencies[0]!,

@@ -6,6 +6,8 @@ import ts from "typescript";
 import { chromium } from "playwright-core";
 import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
+import { PackPreviewHost } from "../src/main/pack-preview-host.js";
+import type { PackPreviewProcessLeaseV1 } from "../src/shared/pack-preview-process.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import {
@@ -390,6 +392,48 @@ test("builds generated consumer examples with the pinned offline Pack compiler",
   assert.ok(overviewBuild);
   assert.match(Buffer.from(overviewBuild.bytes).toString("utf8"), /consumerExamples/u);
   assert.ok(outcome.draftPackage.files.some((file) => file.path === "consumer/manifest.json"));
+  let previewOpened = false;
+  const previewHost = new PackPreviewHost({
+    isolation: {
+      async launch(request) {
+        previewOpened = true;
+        return {
+          binding: request.binding,
+          generation: request.generation,
+          identity: "actual-build-preview",
+          pipe: {
+            read: async () => new Promise<Uint8Array | null>(() => undefined),
+            write: async () => undefined,
+            close: async () => undefined,
+          },
+          terminateAndWait: async () => true,
+        } satisfies PackPreviewProcessLeaseV1;
+      },
+    },
+    isCurrent: () => true,
+    onEvent: () => undefined,
+    onClosed: () => undefined,
+    setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearInterval: () => undefined,
+  });
+  const previewService = new PackCreatorService({
+    ...generated,
+    build: outcome.result,
+  }, {
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async () => candidate,
+    },
+    evidenceReader: { read: async () => { throw new Error("No evidence read is expected."); } },
+    store: {} as PackStore,
+    previewHost,
+  }, outcome.draftPackage);
+  await previewService.requestPreview(
+    makeBinding({ ...generated, build: outcome.result }),
+    "overview",
+    "desktop-light",
+  );
+  assert.equal(previewOpened, true);
 
   const browser = await chromium.launch({ headless: true });
   try {

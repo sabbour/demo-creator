@@ -432,8 +432,11 @@ function buildDraftPackage(
   }
   for (const assetId of output.selectedAssetIds) {
     const receipt = references.find((item) => item.assetId === assetId);
-    if (!receipt) throw new PackCreatorError("required-evidence", "The candidate references an asset that was not selected for this request.");
-    assets.push({ assetId, filePath: evidenceFilePaths.get(receipt.evidenceId)!, evidenceId: receipt.evidenceId });
+    const filePath = receipt ? evidenceFilePaths.get(receipt.evidenceId) : undefined;
+    if (!receipt || !filePath) {
+      throw new PackCreatorError("required-evidence", "The candidate references an asset that was not selected for this request.");
+    }
+    assets.push({ assetId, filePath, evidenceId: receipt.evidenceId });
   }
 
   if (files.length > packLimitsV1.files) throw new PackCreatorError("limit-reached", "The Pack file-count limit was reached.");
@@ -1278,7 +1281,38 @@ export class PackCreatorService {
     const availableAssets = [...this.evidenceMaterials.values()]
       .filter((item) => item.receipt.assetId !== null && item.receipt.supplyPurposes.includes("pack-asset"))
       .map((item) => item.receipt.assetId!);
-    let output = validatePackCandidateOutput(value, {
+    const availableAssetSet = new Set(availableAssets);
+    const candidateInput = value && typeof value === "object" && !Array.isArray(value)
+      ? (() => {
+          const raw = value as Record<string, unknown>;
+          const rawAssetIds = Array.isArray(raw.selectedAssetIds) ? raw.selectedAssetIds : [];
+          const rawEvidenceIds = Array.isArray(raw.selectedEvidenceIds) ? raw.selectedEvidenceIds : [];
+          const rawComponents = Array.isArray(raw.components) ? raw.components : [];
+          const inferredAssets = new Set(rawAssetIds.filter((id): id is string => typeof id === "string"));
+          for (const comp of rawComponents) {
+            if (!comp || typeof comp !== "object") continue;
+            const compAssets = (comp as { assetIds?: unknown }).assetIds;
+            if (!Array.isArray(compAssets)) continue;
+            for (const assetId of compAssets) {
+              if (typeof assetId === "string" && availableAssetSet.has(assetId)) inferredAssets.add(assetId);
+            }
+          }
+          const inferredEvidence = new Set(rawEvidenceIds.filter((id): id is string => typeof id === "string"));
+          for (const item of this.evidenceMaterials.values()) {
+            if (item.receipt.assetId !== null &&
+                item.receipt.supplyPurposes.includes("pack-asset") &&
+                inferredAssets.has(item.receipt.assetId)) {
+              inferredEvidence.add(item.receipt.evidenceId);
+            }
+          }
+          return {
+            ...raw,
+            selectedAssetIds: [...inferredAssets],
+            selectedEvidenceIds: [...inferredEvidence],
+          };
+        })()
+      : value;
+    let output = validatePackCandidateOutput(candidateInput, {
       evidenceIds: availableEvidence,
       assetIds: availableAssets,
     });
@@ -1299,11 +1333,23 @@ export class PackCreatorService {
         : component;
     });
     const linkedEvidenceIds = new Set(linkedComponents.flatMap((component) => component.evidenceIds));
+    const linkedAssetIds = new Set([
+      ...output.selectedAssetIds,
+      ...linkedComponents.flatMap((component) => component.assetIds.filter((id) => availableAssetSet.has(id))),
+    ]);
+    for (const item of this.evidenceMaterials.values()) {
+      if (item.receipt.assetId !== null &&
+          item.receipt.supplyPurposes.includes("pack-asset") &&
+          linkedAssetIds.has(item.receipt.assetId)) {
+        linkedEvidenceIds.add(item.receipt.evidenceId);
+      }
+    }
     output = validatePackCandidateOutput({
       ...output,
       files: redactCandidateDesignFiles(output.files),
       components: linkedComponents,
       selectedEvidenceIds: [...new Set([...output.selectedEvidenceIds, ...linkedEvidenceIds])],
+      selectedAssetIds: [...linkedAssetIds],
       findings: output.findings.filter((item) => item.code !== "required-evidence" ||
         (item.componentId === null
           ? linkedComponents.some((component) => component.evidenceIds.length === 0)
@@ -2462,7 +2508,7 @@ export class PackCreatorService {
       const message = error instanceof PackPreviewIsolationError
         ? candidateMayHaveRun
           ? "The isolated preview stopped after the component load request. Pack code may have run."
-          : "The isolated preview stopped before the component load request."
+          : `The isolated preview stopped before the component load request: ${error.message.replace(/\s+/gu, " ").slice(0, 300)}`
         : "The Pack preview did not start. The component did not receive a load request.";
       return this.finishPreview(
         active,
@@ -2743,13 +2789,12 @@ export class PackCreatorService {
 
     const packageFilesByPath = new Map(draftPackage.files.map((file) => [file.path, file]));
     const recordsByPath = new Map(draftPackage.manifest.files.map((record) => [record.path, record]));
-    const componentPrefix = `build/${component.componentId}.`;
     const selectedOutputs = build.outputs.filter((output) =>
       (consumerExample
         ? output.path === consumerExample.entryPath ||
           output.path === consumerExample.entryPath.replace(/\.js$/u, ".css")
         : output.path === `build/${component.componentId}.js` ||
-          output.path.startsWith(componentPrefix)) ||
+          output.path === `build/${component.componentId}.css`) ||
       output.path.startsWith("build/chunk-"));
     const resources: PackPreviewResourceV1[] = selectedOutputs.map((output) => {
       const file = packageFilesByPath.get(output.path);

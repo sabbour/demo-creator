@@ -866,8 +866,14 @@ export function validatePackManifestV3ComponentPack(
   const receiptByEvidenceId = new Map(manifest.references.map((receipt) => [receipt.evidenceId, receipt]));
   for (const asset of manifest.assets) {
     const receipt = receiptByEvidenceId.get(asset.evidenceId);
+    const bundledIcon = bundledIcons.find((icon) =>
+      icon.assetId === asset.assetId &&
+      icon.filePath === asset.filePath &&
+      icon.sourceEvidenceId === asset.evidenceId);
     requireThat(receipt && "filePath" in receipt && receipt.assetId === asset.assetId &&
-      receipt.supplyPurposes.includes("pack-asset") && receipt.filePath === asset.filePath,
+      receipt.supplyPurposes.includes("pack-asset") &&
+      (receipt.filePath === asset.filePath ||
+        (bundledIcon !== undefined && receipt.filePath === bundledIcon.originalFilePath)),
     "assets.evidenceId", "An asset receipt is required.");
     requireThat(["font", "icon-original", "icon-transformed"].includes(inventory.get(asset.filePath)?.role ?? ""),
       "assets.filePath", "A declared reusable asset file is required.");

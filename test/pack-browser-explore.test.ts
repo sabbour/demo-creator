@@ -6,6 +6,7 @@ import {
   buildBrowserExploreTool,
   createPackBrowserQuickChecks,
   explorePackBrowser,
+  extractGoalText,
   packBrowserExploreLimits,
   summarizePackBrowserExplore,
   type PackBrowserExploreOptions,
@@ -440,10 +441,12 @@ test("quickChecks rankCandidates sends choice question with candidate criteria a
 test("exploration resolves one observed target locally instead of sending a one-option question", async () => {
   let questions: Record<string, Record<string, unknown>> | undefined;
   let acted = "";
+  let pageRev = 0;
   const result = await explorePackBrowser(baseOptions({
     control: {
       captureBrowserElementSnapshot: async () => ({
-        ...snapshot(),
+        ...snapshot(++pageRev),
+        documentKey: `doc-${pageRev}`,
         elements: [{ id: "1", role: "button", text: "Continue", targetType: "click" }],
       }),
       executeBrowserElementAction: async (_seen, action) => {
@@ -462,4 +465,376 @@ test("exploration resolves one observed target locally instead of sending a one-
   assert.equal(acted, "1");
   assert.equal(questions?.clickTarget, undefined);
   assert.equal("options" in (questions?.operation ?? {}), false);
+});
+
+test("buildBrowserExploreTool executes Decision-1 actions when resolveClient selects active mode", async () => {
+  let executed: { operation: string; targetId: string } | null = null;
+  let calls = 0;
+  const tool = buildBrowserExploreTool({
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(),
+      executeBrowserElementAction: async (_seen, action) => {
+        executed = { operation: action.operation, targetId: action.targetId };
+        return "clicked";
+      },
+    },
+    resolveClient: async () => ({
+      modelId: "decision-1-active",
+      mode: "active",
+      client: {
+        decide: async () => {
+          calls += 1;
+          return calls === 1 ? decision("CLICK") : decision("DONE");
+        },
+      },
+    }),
+    generateText: async () => {
+      throw new Error("not used");
+    },
+  });
+  const reply = await tool.handler!({ goal: "Click Continue" }, {
+    sessionId: "session",
+    toolCallId: "call-active",
+    toolName: "browser_explore",
+    arguments: {},
+  });
+  const parsed = JSON.parse((reply as { textResultForLlm: string }).textResultForLlm);
+  assert.equal(parsed.acted, true);
+  assert.equal(parsed.stopped, "done");
+  assert.deepEqual(executed, { operation: "CLICK", targetId: "1" });
+});
+
+test("extractGoalText extracts unambiguous quoted text and rejects missing or ambiguous text", () => {
+  assert.equal(extractGoalText('Type "virtual machines" into the search box'), "virtual machines");
+  assert.equal(extractGoalText("Search for 'storage'"), "storage");
+  assert.equal(extractGoalText("Open the navigation menu"), null);
+  assert.equal(extractGoalText('Enter "one" or "two"'), null);
+});
+
+test("FoundryDecisionClient integrates with buildBrowserExploreTool in active opt-in trial and sends zero requests in Standard", async () => {
+  const { FoundryDecisionClient } = await import("../src/main/foundry-decision-client.js");
+  const sentBodies: Array<{ url: string; apiKey: string | null; body: Record<string, unknown> }> = [];
+  let round = 0;
+  const client = new FoundryDecisionClient({
+    endpoint: "https://demo.services.ai.azure.com",
+    model: "decision-1-deploy",
+    apiKey: "test-key",
+    pinnedFetch: async (url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      sentBodies.push({
+        url: String(url),
+        apiKey: headers["api-key"] ?? null,
+        body: JSON.parse(String(init?.body ?? "{}")),
+      });
+      round += 1;
+      const payload = round === 1
+        ? {
+            model: "decision-1-deploy",
+            usage: { input_tokens: 10, output_tokens: 1 },
+            answers: {
+              operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" },
+            },
+          }
+        : {
+            model: "decision-1-deploy",
+            usage: { input_tokens: 8, output_tokens: 1 },
+            answers: {
+              operation: { probabilities: { DONE: 0.96 }, choice: "DONE" },
+            },
+          };
+      return {
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify(payload),
+        selectedAddress: "93.184.216.34",
+      };
+    },
+  });
+
+  const executed: Array<{ operation: string; targetId: string }> = [];
+  const activeTool = buildBrowserExploreTool({
+    mode: "shadow",
+    control: {
+      captureBrowserElementSnapshot: async () => ({
+        ...snapshot(),
+        elements: [{ id: "1", role: "button", text: "Continue", targetType: "click" }],
+      }),
+      executeBrowserElementAction: async (_seen, action) => {
+        executed.push({ operation: action.operation, targetId: action.targetId });
+        return "clicked";
+      },
+    },
+    resolveClient: async () => ({ modelId: "decision-1-deploy", mode: "active", client }),
+    generateText: async () => "unused",
+  });
+  const activeReply = await activeTool.handler!({ goal: "Click Continue" }, {
+    sessionId: "s",
+    toolCallId: "c1",
+    toolName: "browser_explore",
+    arguments: {},
+  });
+  const parsed = JSON.parse((activeReply as { textResultForLlm: string }).textResultForLlm);
+  assert.equal(parsed.acted, true);
+  assert.equal(parsed.stopped, "done");
+  assert.deepEqual(executed, [{ operation: "CLICK", targetId: "1" }]);
+  assert.equal(sentBodies.length, 2);
+  assert.equal(sentBodies[0]!.url, "https://demo.services.ai.azure.com/providers/microsoft/v1/systemone");
+  assert.equal(sentBodies[0]!.apiKey, "test-key");
+
+  // Standard driver (resolveClient returns null) sends zero Decision-1 requests.
+  const standardTool = buildBrowserExploreTool({
+    mode: "shadow",
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(),
+      executeBrowserElementAction: async () => "unexpected",
+    },
+    resolveClient: async () => null,
+    generateText: async () => "unused",
+  });
+  await standardTool.handler!({ goal: "Click Continue" }, {
+    sessionId: "s",
+    toolCallId: "c2",
+    toolName: "browser_explore",
+    arguments: {},
+  });
+  assert.equal(sentBodies.length, 2);
+});
+
+test("explorePackBrowser preserves acted=true when an action completes just as the 15s deadline expires", async () => {
+  let fakeNow = 1_000;
+  let actions = 0;
+  const result = await explorePackBrowser({
+    goal: "Click Continue",
+    mode: "active",
+    now: () => fakeNow,
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(),
+      executeBrowserElementAction: async () => {
+        actions += 1;
+        fakeNow = 20_000;
+        return "clicked";
+      },
+    },
+    client: { decide: async () => decision("CLICK") },
+    generateText: async () => "unused",
+  });
+  assert.equal(actions, 1);
+  assert.equal(result.acted, true);
+  assert.equal(result.stopped, "timeout");
+});
+
+test("explorePackBrowser passes element state and recentActions, blocks repeated already-selected click without prompting, and allows legitimate repeats", async () => {
+  // 1. Clicking Favorites selects it; a second CLICK on already-selected Favorites stops as blocked before acting.
+  let selected = false;
+  let actions = 0;
+  const seenStates: Array<Record<string, unknown>> = [];
+  const repeated = await explorePackBrowser({
+    goal: "Open Favorites",
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: async () => ({
+        ...snapshot(selected ? 2 : 1),
+        documentKey: selected ? "doc-selected" : "doc-initial",
+        elements: [
+          { id: "1", role: "tab", text: "Favorites", targetType: "click", ...(selected ? { selected: true } : {}) },
+          { id: "2", role: "tab", text: "All", targetType: "click" },
+        ],
+      }),
+      executeBrowserElementAction: async () => {
+        actions += 1;
+        selected = true;
+        return "click completed on element 1.";
+      },
+    },
+    client: {
+      decide: async (state) => {
+        seenStates.push(JSON.parse(state) as Record<string, unknown>);
+        return {
+          model: "decision-1",
+          usage: {},
+          answers: {
+            operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" },
+            clickTarget: { probabilities: { "1": 0.95 }, choice: "1" },
+          },
+        };
+      },
+    },
+    generateText: async () => "unused",
+  });
+  assert.equal(actions, 1);
+  assert.equal(repeated.stopped, "blocked");
+  assert.match(repeated.message, /already selected or active/u);
+  assert.equal((seenStates[1]?.elements as Array<{ selected?: boolean }>)[0]?.selected, true);
+  assert.equal((seenStates[1]?.recentActions as Array<{ targetText?: string }>)[0]?.targetText, "Favorites");
+
+  // 2. Legitimate repeats: multiple scrolls, entering different text, and clicking different same-labeled controls.
+  let scrolls = 0;
+  let step = 0;
+  const legitActions: string[] = [];
+  const legit = await explorePackBrowser({
+    goal: "Scroll and fill",
+    mode: "active",
+    scroll: async () => { scrolls += 1; },
+    control: {
+      captureBrowserElementSnapshot: async () => ({
+        ...snapshot(step + 1),
+        documentKey: "doc-static",
+        elements: [
+          { id: "1", role: "button", text: "Open", targetType: "click" },
+          { id: "2", role: "button", text: "Open", targetType: "click" },
+          { id: "3", role: "textbox", text: "Search", targetType: "text" },
+        ],
+      }),
+      executeBrowserElementAction: async (_seen, action) => {
+        legitActions.push(action.operation === "TYPE_TEXT" ? `${action.operation}:${action.text}` : `${action.operation}:${action.targetId}`);
+        return "ok";
+      },
+    },
+    generateText: async () => (step === 3 ? "first" : "second"),
+    client: {
+      decide: async () => {
+        step += 1;
+        if (step <= 2) return decision("SCROLL_DOWN");
+        if (step <= 4) return decision("TYPE_TEXT");
+        if (step === 5) return decision("CLICK", "1");
+        if (step === 6) return decision("CLICK", "2");
+        return decision("DONE");
+      },
+    },
+  });
+  assert.equal(scrolls, 2);
+  assert.deepEqual(legitActions, ["TYPE_TEXT:first", "TYPE_TEXT:second", "CLICK:1", "CLICK:2"]);
+  assert.equal(legit.stopped, "done");
+
+  // 3. Open menu -> close menu -> open menu (returns to earlier documentKey) is allowed.
+  let menuStep = 0;
+  let menuOpen = false;
+  const toggleActions: string[] = [];
+  const toggled = await explorePackBrowser({
+    goal: "Toggle menu",
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: async () => ({
+        ...snapshot(menuStep + 1),
+        documentKey: menuOpen ? "doc-open" : "doc-closed",
+        elements: [
+          {
+            id: "1",
+            role: "button",
+            text: menuOpen ? "Close menu" : "Open menu",
+            targetType: "click",
+            elementKey: "menu-toggle",
+            expanded: menuOpen,
+          },
+        ],
+      }),
+      executeBrowserElementAction: async (_seen, action) => {
+        menuOpen = !menuOpen;
+        toggleActions.push(`${action.operation}:${menuOpen ? "opened" : "closed"}`);
+        return "toggled";
+      },
+    },
+    generateText: async () => "unused",
+    client: {
+      decide: async () => {
+        menuStep += 1;
+        return menuStep <= 3 ? decision("CLICK") : decision("DONE");
+      },
+    },
+  });
+  assert.deepEqual(toggleActions, ["CLICK:opened", "CLICK:closed", "CLICK:opened"]);
+  assert.equal(toggled.stopped, "done");
+
+  // 4. Renumbered same-label control (positional id "1" reassigned to different elementKey) is not blocked.
+  let renumberStep = 0;
+  const renumberedActions: string[] = [];
+  const renumbered = await explorePackBrowser({
+    goal: "Click renumbered control",
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: async () => ({
+        ...snapshot(renumberStep + 1),
+        documentKey: `doc-renum-${renumberStep}`,
+        elements: [
+          {
+            id: "1",
+            role: "tab",
+            text: "Details",
+            targetType: "click",
+            elementKey: renumberStep === 0 ? "tab-a" : "tab-b",
+            ...(renumberStep === 1 ? { selected: true } : {}),
+          },
+        ],
+      }),
+      executeBrowserElementAction: async (seen) => {
+        renumberedActions.push(seen.elements[0]!.elementKey ?? "");
+        return "clicked";
+      },
+    },
+    generateText: async () => "unused",
+    client: {
+      decide: async () => {
+        renumberStep += 1;
+        return renumberStep <= 2 ? decision("CLICK") : decision("DONE");
+      },
+    },
+  });
+  assert.deepEqual(renumberedActions, ["tab-a", "tab-b"]);
+  assert.equal(renumbered.stopped, "done");
+
+  // 5. Consecutive clicks on aria-pressed toggle and checkbox (on -> off) are allowed.
+  let pressed = false;
+  let checked = false;
+  let toggleStep = 0;
+  const toggleAndCheckLog: string[] = [];
+  const toggleAndCheck = await explorePackBrowser({
+    goal: "Toggle mute and checkbox on then off",
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: async () => ({
+        ...snapshot(toggleStep + 1),
+        documentKey: `doc-tc-${pressed}-${checked}`,
+        elements: [
+          {
+            id: "1",
+            role: "button",
+            text: "Mute",
+            targetType: "click",
+            elementKey: "mute-btn",
+            pressed,
+          },
+          {
+            id: "2",
+            role: "checkbox",
+            text: "Remember",
+            targetType: "click",
+            elementKey: "remember-cb",
+            checked,
+          },
+        ],
+      }),
+      executeBrowserElementAction: async (_seen, action) => {
+        if (action.targetId === "1") {
+          pressed = !pressed;
+          toggleAndCheckLog.push(`mute:${pressed}`);
+        } else {
+          checked = !checked;
+          toggleAndCheckLog.push(`remember:${checked}`);
+        }
+        return "toggled";
+      },
+    },
+    generateText: async () => "unused",
+    client: {
+      decide: async () => {
+        toggleStep += 1;
+        if (toggleStep <= 2) return decision("CLICK", "1");
+        if (toggleStep <= 4) return decision("CLICK", "2");
+        return decision("DONE");
+      },
+    },
+  });
+  assert.deepEqual(toggleAndCheckLog, ["mute:true", "mute:false", "remember:true", "remember:false"]);
+  assert.equal(toggleAndCheck.stopped, "done");
 });

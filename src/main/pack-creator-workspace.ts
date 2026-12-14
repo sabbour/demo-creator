@@ -490,11 +490,25 @@ function withReferencedEvidence(
   snapshot: PackWorkspaceSnapshotV1,
 ): PackCandidateOutputV1 {
   const available = new Set(snapshot.selectedEvidence.map((receipt) => receipt.evidenceId));
+  const assetEvidenceById = new Map(
+    snapshot.selectedEvidence
+      .filter((receipt) => receipt.assetId !== null && receipt.supplyPurposes.includes("pack-asset"))
+      .map((receipt) => [receipt.assetId!, receipt.evidenceId]),
+  );
   const ids = new Set(output.selectedEvidenceIds);
+  const assetIds = new Set(output.selectedAssetIds);
   const add = (value: unknown) => {
     if (typeof value === "string" && available.has(value)) ids.add(value);
   };
-  for (const component of output.components) component.evidenceIds.forEach(add);
+  for (const component of output.components) {
+    component.evidenceIds.forEach(add);
+    for (const assetId of component.assetIds) {
+      if (assetEvidenceById.has(assetId)) assetIds.add(assetId);
+    }
+  }
+  for (const assetId of assetIds) {
+    add(assetEvidenceById.get(assetId));
+  }
   const visit = (value: unknown, depth: number): void => {
     if (depth > 32 || !value || typeof value !== "object") return;
     if (Array.isArray(value)) {
@@ -515,9 +529,14 @@ function withReferencedEvidence(
       // Schema validation reports malformed design records.
     }
   }
-  return ids.size === output.selectedEvidenceIds.length
+  return ids.size === output.selectedEvidenceIds.length &&
+      assetIds.size === output.selectedAssetIds.length
     ? output
-    : { ...output, selectedEvidenceIds: [...ids] };
+    : {
+        ...output,
+        selectedEvidenceIds: [...ids],
+        selectedAssetIds: [...assetIds],
+      };
 }
 
 interface CaptureMasking {
@@ -1718,7 +1737,7 @@ export class PackCreatorWorkspaceService {
     ) => Promise<void>)(fromScopeKey, toScopeKey);
   }
 
-  private isPlanModeRequestActive(window: ReferenceBrowserWindow): boolean {
+  isPlanModeRequestActive(window: ReferenceBrowserWindow): boolean {
     return this.activePackChatRequests.get(window)?.mode === "plan" ||
       this.activePackIntakeRequests.get(window)?.mode === "plan";
   }

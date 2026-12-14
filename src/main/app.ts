@@ -206,7 +206,7 @@ import {
   ModelEndpointSecretStore,
 } from "./model-endpoint-secret-store.js";
 import { FoundryDecisionClient } from "./foundry-decision-client.js";
-import { buildBrowserExploreTool } from "./pack-browser-explore.js";
+import { buildBrowserExploreTool, extractGoalText } from "./pack-browser-explore.js";
 import { ModelEndpointRelay } from "./model-endpoint-relay.js";
 import {
   createProjectWithLifecycle,
@@ -711,11 +711,29 @@ copilot.setBrowserToolsProvider((taskName) => {
   if (taskName?.startsWith("pack-")) {
     const control = mainWindow ? browserAgentControls.get(mainWindow.id) : undefined;
     const exploreTool = control ? buildBrowserExploreTool({
-      control,
+      control: {
+        captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(owner),
+        executeBrowserElementAction: (snapshot, action, _expectedOwner, options) =>
+          control.executeBrowserElementAction(snapshot, action, owner, {
+            requireActionApproval: true,
+            isPlanMode: () => packWorkspaces.isPlanModeRequestActive(referenceWindow),
+            isAutoApproveEnabled: () => appSettingsStore.isPackBrowserAllSitesEnabledSync(),
+            ...(options?.signal ? { signal: options.signal } : {}),
+            ...(options?.isExpired ? { isExpired: options.isExpired } : {}),
+            ...(options?.onApprovalWait ? { onApprovalWait: options.onApprovalWait } : {}),
+          }),
+      },
       signal: () => copilot.currentRequestSignal(),
       mode: "shadow",
-      generateText: async () => {
-        throw new Error("TYPE_TEXT generation is not available while Browser Decision-1 is in shadow mode.");
+      scroll: async (direction) => {
+        await control.scrollBrowserPage(direction, owner);
+      },
+      generateText: async (goal) => {
+        const text = extractGoalText(goal);
+        if (!text) {
+          throw new Error("TYPE_TEXT requires explicit quoted text in the goal or main-model input.");
+        }
+        return text;
       },
       resolveClient: async () => {
         const [defaults, legacyDriver] = await Promise.all([
@@ -735,6 +753,7 @@ copilot.setBrowserToolsProvider((taskName) => {
         if (!configured.connection || !key) return null;
         return {
           modelId: configured.connection.deployment,
+          mode: "active",
           client: new FoundryDecisionClient({
             endpoint: configured.connection.endpoint,
             model: configured.connection.deployment,
@@ -2027,6 +2046,7 @@ function createWindow(): void {
       componentAction,
       ownerKind,
       packScopeKey,
+      timeoutMs,
       signal,
     }) =>
       browserOriginApprovals.requestComponentActionApproval(
@@ -2036,7 +2056,7 @@ function createWindow(): void {
         signal,
         ownerKind,
         packScopeKey,
-        120_000,
+        timeoutMs ?? 0,
         owner ?? undefined,
       ),
     onOriginApprovalOutcome: ({ origin, outcome }) => {

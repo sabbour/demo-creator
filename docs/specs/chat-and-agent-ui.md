@@ -300,9 +300,13 @@ Microsoft Foundry decision model for short Browser steps and checks.
 - **CHAT-109 — Bound actions and recover safely.** Main checks tab ownership,
   access, snapshot freshness, target visibility, and hit testing before a
   model-selected action. Start with a two-second Decision request deadline,
-  a 15-second deadline for the whole tool call, eight decision steps, and
+  a 15-second deadline for automated model and browser work in the tool call,
+  eight decision steps, and
   a 500-millisecond cap per `WAIT`. Count capture, checks, `WAIT`, Browser
-  actions, and `TYPE_TEXT` generation against the total deadline. On low
+  actions, and `TYPE_TEXT` generation against the total deadline. Time spent
+  awaiting an explicit one-action author approval prompt pauses the 15-second
+  deadline and does not auto-expire the prompt; the prompt stays pending until
+  the author responds or cancels/stops the run. On low
   confidence, `BLOCKED`, endpoint error, invalid reply, timeout, or step
   limit, return the latest authorized evidence
   to the selected main model. Reobserve an uncertain result before another
@@ -317,11 +321,25 @@ Microsoft Foundry decision model for short Browser steps and checks.
   of visible elements and related state in one Browser call. Reuse that
   snapshot for authorized reads while the tab, document, and state stay the
   same. Invalidate it on navigation, relevant page changes, control change,
-  or permission loss. Before enabling Decision-1 actions or skipping
-  main-model checks, tune thresholds on labeled examples and pass the
+  or permission loss. **Standard** remains the default driver. For the
+  author-requested opt-in trial, when the author selects **Foundry
+  Decision-1** with a configured endpoint and API key, `browser_explore` runs
+  Decision-1 actions (`CLICK`, `TYPE_TEXT` with explicit quoted goal text,
+  `SELECT`, `SCROLL_UP`, `SCROLL_DOWN`, `WAIT`) under Main's ownership,
+  origin-approval, takeover, deadline/cancellation, execution-mode (`plan` is
+  read-only; `autopilot` alone does not authorize mutations), and
+  tool-permission gates. When the current run's tool-permission policy
+  (`Allow all`) is enabled, `browser_explore` skips the per-action prompt and
+  rechecks `Allow all`, `plan` mode, explicit site denials, credential blocking,
+  ownership, takeover, and cancellation immediately before acting (`Allow all`
+  does not enforce read-only DOM/network guarantees). When `Allow all` is off,
+  each `CLICK`, `TYPE_TEXT`, and `SELECT` shows an explicit one-action approval
+  prompt (`Approve once`) that stays open until the author responds or
+  stops/cancels the run. For general release—including
+  unattended Decision-1 actions or skipping main-model checks—tune thresholds
+  on labeled examples and pass the
   [evaluation gate](#decision-1-evaluation-gate) on separate Icon and
-  Component Pack tasks. Until then, the main model decides and Decision-1
-  results are for comparison only.
+  Component Pack tasks (status: **Planned**, not yet run).
 
 See [ADR 0047](../architecture/decisions/0047-add-custom-models-to-copilot-sessions.md)
 and [ADR 0048](../architecture/decisions/0048-use-decision-model-in-pack-browser-tool.md)

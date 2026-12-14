@@ -3876,9 +3876,14 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   description.id = descriptionId;
   if (isComponentAction && request.componentAction) {
     const action = request.componentAction;
+    const actionLabel = action.inputKind === action.action
+      ? action.inputKind
+      : `${action.inputKind} (${action.action})`;
     description.textContent =
       `Site: ${action.site}. Control: ${action.controlLabel}. ` +
-      `Action: ${action.inputKind} (${action.action}). ${action.reason}`;
+      `Action: ${actionLabel}. ` +
+      (action.value !== undefined ? `Value: "${action.value}". ` : "") +
+      action.reason;
   } else {
     description.textContent =
       `The Pack agent wants to open ${request.origin} in the browser. ` +
@@ -4007,7 +4012,11 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
       ? `Allow ${approval.request.componentAction.inputKind} on ${approval.request.componentAction.controlLabel}?`
       : `Allow access to ${host}?`;
     const contextText = isComponentAction && approval.request.componentAction
-      ? `Site: ${approval.request.componentAction.site} · Control: ${approval.request.componentAction.controlLabel} · Action: ${approval.request.componentAction.inputKind} (${approval.request.componentAction.action}). ${approval.request.componentAction.reason}`
+      ? `Site: ${approval.request.componentAction.site} · Control: ${approval.request.componentAction.controlLabel} · Action: ${
+          approval.request.componentAction.inputKind === approval.request.componentAction.action
+            ? approval.request.componentAction.inputKind
+            : `${approval.request.componentAction.inputKind} (${approval.request.componentAction.action})`
+        }${approval.request.componentAction.value !== undefined ? ` · Value: "${approval.request.componentAction.value}"` : ""}. ${approval.request.componentAction.reason}`
       : `Allow Demo Creator to open ${approval.request.origin}, load its assets, and download files for this Pack.`;
     const headingId = `origin-approval-${approval.request.requestId}`;
     card.setAttribute("aria-labelledby", headingId);
@@ -22300,7 +22309,49 @@ function updateM1dReferenceBrowserPanel(): void {
   }
 }
 
-async function layoutM1dReferenceBrowser(): Promise<void> {
+async function layoutM1dReferenceBrowser(retryCount = 0): Promise<void> {
+  const handleStaleLayoutRace = async (error: unknown, browserId: string, overlayEpoch: number): Promise<boolean> => {
+    const raw = error instanceof Error
+      ? error.message
+      : error && typeof error === "object" && "message" in error && typeof error.message === "string"
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "";
+    if (!/The browser (?:layout overlay epoch is stale|overlay transition is in progress|layout sequence is stale)\./u.test(raw)) {
+      return false;
+    }
+    if (retryCount < 2) {
+      if (m1dReferenceBrowserState?.browserId === browserId &&
+          m1dReferenceBrowserState.overlayEpoch !== overlayEpoch) {
+        await layoutM1dReferenceBrowser(retryCount + 1);
+        return true;
+      }
+      if (typeof window.demoCreator.referenceBrowser.activeState === "function") {
+        let fresh: Awaited<ReturnType<typeof window.demoCreator.referenceBrowser.activeState>>;
+        try {
+          fresh = await window.demoCreator.referenceBrowser.activeState();
+        } catch (activeStateError) {
+          m1dBrowserNotice = rendererErrorText(activeStateError, "", { silentBrowserUnavailable: true });
+          if (typeof updateM1dReferenceBrowserPanel === "function") updateM1dReferenceBrowserPanel();
+          return true;
+        }
+        if (fresh && "overlayEpoch" in fresh && fresh.browserId === browserId &&
+            fresh.overlayEpoch !== overlayEpoch) {
+          if (fresh.kind === "ready" && "protocolVersion" in fresh && fresh.protocolVersion === 3) {
+            m1dReferenceBrowserState = fresh;
+          }
+          await layoutM1dReferenceBrowser(retryCount + 1);
+          return true;
+        }
+      }
+      if (/overlay transition is in progress/u.test(raw) && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => { void layoutM1dReferenceBrowser(retryCount + 1); });
+        return true;
+      }
+    }
+    return false;
+  };
   const state = m1dReferenceBrowserState;
   const viewport = document.querySelector<HTMLElement>("#m1d-reference-browser-viewport");
   const frame = viewport?.querySelector?.<HTMLElement>(".reference-browser-page-frame") ?? null;
@@ -22322,6 +22373,9 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
       } catch (error) {
         if (m1dLastHiddenBrowserLayoutKey === hiddenLayoutKey) {
           m1dLastHiddenBrowserLayoutKey = null;
+        }
+        if (await handleStaleLayoutRace(error, state.browserId, state.overlayEpoch)) {
+          return;
         }
         m1dBrowserNotice = rendererErrorText(error, "", { silentBrowserUnavailable: true });
       }
@@ -22390,6 +22444,9 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
     if (bounds.width === 0 && bounds.height === 0 &&
         m1dLastHiddenBrowserLayoutKey === hiddenLayoutKey) {
       m1dLastHiddenBrowserLayoutKey = null;
+    }
+    if (await handleStaleLayoutRace(error, state.browserId, state.overlayEpoch)) {
+      return;
     }
     m1dBrowserNotice = rendererErrorText(error, "", { silentBrowserUnavailable: true });
   }

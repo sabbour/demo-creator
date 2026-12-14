@@ -57,13 +57,16 @@ to the main model without granting new authority.
 
 ### Tool limits
 
-Start each tool call with a 15-second monotonic deadline and eight decision
-steps. Each provider round uses one step, including a round that selects
-`WAIT` or ends in fallback. Use the smaller of two seconds and the remaining
-tool time for each Decision request. Use the smaller of 500 milliseconds
+Start each tool call with a 15-second monotonic deadline for automated work
+and eight decision steps. Each provider round uses one step, including a round
+that selects `WAIT` or ends in fallback. Use the smaller of two seconds and the
+remaining tool time for each Decision request. Use the smaller of 500 milliseconds
 and the remaining tool time for `WAIT`. Count all Browser observations and
 actions, validation, waits, and helper generation for `TYPE_TEXT` against
-the same deadline. Never reset the deadline for a new step.
+the same deadline. Never reset the deadline for a new step. Time spent
+awaiting an explicit one-action author approval prompt pauses the 15-second
+deadline and does not auto-expire the prompt; the prompt stays pending until
+the author responds or stops/cancels the run.
 
 Check the deadline and cancellation before starting each request and before
 each Browser action. On expiry, step exhaustion, or Stop, end the loop and
@@ -77,11 +80,16 @@ uncertain, report that state and reobserve before another action.
   Decision-1 `DONE` result ends exploration, not Pack acceptance.
 - Do not retry a timed-out decision in the same step. Use Standard when
   the connection is unavailable.
-- Pass the [evaluation gate](../../specs/chat-and-agent-ui.md#decision-1-evaluation-gate)
-  against Standard batching before allowing Decision-1 actions or replacing
-  main-model checks. A failure in safety, evidence quality, task success,
-  or latency keeps Decision-1 in comparison mode. No classifier result
-  overrides a permission or quality gate.
+- An author-requested opt-in trial may execute Decision-1 actions only when
+  the author selects **Foundry Decision-1**, **Standard** remains the default,
+  and every `CLICK`, `TYPE_TEXT`, and `SELECT` requires explicit one-action
+  author approval (`Approve once`) with full visible input before acting.
+- General release (unattended Decision-1 actions without per-action author
+  prompts, or replacing main-model checks) still requires passing the
+  [evaluation gate](../../specs/chat-and-agent-ui.md#decision-1-evaluation-gate)
+  against Standard batching (**Planned**, not yet run). A failure in safety,
+  evidence quality, task success, or latency keeps general release in
+  comparison mode. No classifier result overrides a permission or quality gate.
 
 ## Related decisions
 

@@ -982,7 +982,13 @@ export class PackStore {
       if (!manifest.assets.some((asset) =>
         asset.assetId === assetId && manifest.references.some((receipt) =>
           receipt.evidenceId === asset.evidenceId && receipt.assetId === assetId &&
-          "filePath" in receipt && receipt.filePath === asset.filePath))) {
+          "filePath" in receipt && (
+            receipt.filePath === asset.filePath ||
+            manifest.bundledDependencyIcons.some((icon) =>
+              icon.assetId === asset.assetId &&
+              icon.filePath === asset.filePath &&
+              icon.sourceEvidenceId === asset.evidenceId &&
+              receipt.filePath === icon.originalFilePath))))) {
         throw new Error("A Pack asset is not backed by its selected receipt.");
       }
     }

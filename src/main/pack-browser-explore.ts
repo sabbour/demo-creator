@@ -109,8 +109,22 @@ export interface PackBrowserExploreMetrics {
 
 export interface PackBrowserExploreOptions {
   goal: string;
-  control: Pick<BrowserAgentControl,
-    "captureBrowserElementSnapshot" | "executeBrowserElementAction">;
+  control: {
+    captureBrowserElementSnapshot: BrowserAgentControl["captureBrowserElementSnapshot"];
+    executeBrowserElementAction: (
+      snapshot: BrowserElementSnapshot,
+      action:
+        | { operation: "CLICK"; targetId: string }
+        | { operation: "TYPE_TEXT"; targetId: string; text: string }
+        | { operation: "SELECT"; targetId: string },
+      expectedOwner?: Parameters<BrowserAgentControl["executeBrowserElementAction"]>[2],
+      options?: {
+        signal?: AbortSignal;
+        isExpired?: () => boolean;
+        onApprovalWait?: { start(): void; end(): void };
+      },
+    ) => Promise<string>;
+  };
   client: Pick<FoundryDecisionClient, "decide">;
   generateText(goal: string, snapshot: BrowserElementSnapshot, signal: AbortSignal): Promise<string>;
   signal?: AbortSignal;
@@ -154,12 +168,28 @@ function choice(answer: DecisionAnswer | undefined): { value: string; confidence
     : { value: selected, confidence };
 }
 
-function snapshotState(goal: string, snapshot: BrowserElementSnapshot): string {
+interface ExploreActionHistoryEntry {
+  step: number;
+  operation: PackBrowserOperation;
+  targetId?: string;
+  targetKey?: string;
+  targetText?: string;
+  value?: string;
+  documentKey: string;
+  outcome: string;
+}
+
+function snapshotState(
+  goal: string,
+  snapshot: BrowserElementSnapshot,
+  history: readonly ExploreActionHistoryEntry[] = [],
+): string {
   return JSON.stringify({
     goal,
     address: snapshot.address,
     title: snapshot.title,
     pageReady: snapshot.pageReady,
+    ...(history.length ? { recentActions: history.slice(-5) } : {}),
     elements: snapshot.elements.map((element) => ({
       id: element.id,
       role: element.role,
@@ -167,6 +197,11 @@ function snapshotState(goal: string, snapshot: BrowserElementSnapshot): string {
       type: element.targetType,
       ...(element.selectId ? { selectId: element.selectId } : {}),
       ...(element.optionValue !== undefined ? { value: element.optionValue } : {}),
+      ...(element.selected ? { selected: true } : {}),
+      ...(element.current ? { current: element.current } : {}),
+      ...(element.pressed ? { pressed: true } : {}),
+      ...(element.checked ? { checked: true } : {}),
+      ...(element.expanded !== undefined ? { expanded: element.expanded } : {}),
     })),
   });
 }
@@ -263,11 +298,41 @@ export async function explorePackBrowser(
   options: PackBrowserExploreOptions,
 ): Promise<PackBrowserExploreResult> {
   const now = options.now ?? Date.now;
-  const deadline = now() + packBrowserExploreLimits.totalMs;
+  let deadline = now() + packBrowserExploreLimits.totalMs;
   const controller = new AbortController();
   const signals = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let pausedAt: number | null = null;
+  const scheduleDeadlineTimer = () => {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+    deadlineTimer = undefined;
+    const ms = remaining(deadline, now);
+    if (ms <= 0) {
+      controller.abort(new Error("Browser exploration reached its 15-second deadline."));
+      return;
+    }
+    deadlineTimer = setTimeout(() => {
+      controller.abort(new Error("Browser exploration reached its 15-second deadline."));
+    }, ms);
+  };
+  const onApprovalWait = {
+    start: () => {
+      if (pausedAt !== null) return;
+      pausedAt = now();
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      deadlineTimer = undefined;
+    },
+    end: () => {
+      if (pausedAt === null) return;
+      deadline += Math.max(0, now() - pausedAt);
+      pausedAt = null;
+      scheduleDeadlineTimer();
+    },
+  };
+  scheduleDeadlineTimer();
   const observations: BrowserElementSnapshot[] = [];
   const decisions: DecisionResponse[] = [];
+  const history: ExploreActionHistoryEntry[] = [];
   let acted = false;
   let recoveredStateErrors = 0;
 
@@ -289,7 +354,7 @@ export async function explorePackBrowser(
       const decisionBudget = Math.min(packBrowserExploreLimits.decisionMs, remaining(deadline, now));
       const beforeDecision = now();
       const decision = await options.client.decide(
-        snapshotState(options.goal, snapshot),
+        snapshotState(options.goal, snapshot, history),
         stepQuestions(snapshot),
         { signal: signals, timeoutMs: decisionBudget },
       );
@@ -320,6 +385,12 @@ export async function explorePackBrowser(
         const waitMs = Math.min(packBrowserExploreLimits.waitMs, remaining(deadline, now));
         if (options.sleep) await options.sleep(waitMs, signals);
         else await boundedSleep(waitMs, signals);
+        history.push({
+          step: step + 1,
+          operation: "WAIT",
+          documentKey: snapshot.documentKey,
+          outcome: "waited",
+        });
         acted = true;
         continue;
       }
@@ -328,6 +399,12 @@ export async function explorePackBrowser(
           return stop(observations, decisions, step + 1, acted, "error", "Scrolling is unavailable; the main model resumes.");
         }
         await options.scroll(operation.value === "SCROLL_UP" ? "up" : "down", signals);
+        history.push({
+          step: step + 1,
+          operation: operation.value,
+          documentKey: snapshot.documentKey,
+          outcome: "scrolled",
+        });
         acted = true;
         continue;
       }
@@ -364,18 +441,82 @@ export async function explorePackBrowser(
       if (signals.aborted || remaining(deadline, now) <= 0) {
         return stop(observations, decisions, step + 1, acted, "timeout", "Browser exploration expired before acting.");
       }
+      const targetElement = snapshot.elements.find((element) => element.id === target.value);
+      const lastAction = history.at(-1);
+      const repeatedSameState = Boolean(
+        lastAction &&
+        lastAction.operation === operation.value &&
+        lastAction.targetId === target.value &&
+        lastAction.value === text &&
+        lastAction.documentKey === snapshot.documentKey,
+      );
+      if (repeatedSameState) {
+        return stop(
+          observations,
+          decisions,
+          step + 1,
+          acted,
+          "blocked",
+          "Browser exploration made no progress because the page state did not change after the previous action; the main model resumes.",
+        );
+      }
+      const targetAlreadySelected = Boolean(
+        targetElement?.selected ||
+        targetElement?.current,
+      );
+      const currentTargetKey = targetElement?.elementKey ?? target.value;
+      if (operation.value === "CLICK" && targetAlreadySelected && lastAction &&
+          lastAction.operation === "CLICK" &&
+          lastAction.targetKey === currentTargetKey &&
+          lastAction.targetText === (targetElement?.text ?? "")) {
+        return stop(
+          observations,
+          decisions,
+          step + 1,
+          acted,
+          "blocked",
+          "Browser exploration stopped because the target is already selected or active; the main model resumes.",
+        );
+      }
+      let actionOutcome: string;
       try {
-        await options.control.executeBrowserElementAction(snapshot,
+        actionOutcome = await options.control.executeBrowserElementAction(
+          snapshot,
           operation.value === "TYPE_TEXT"
             ? { operation: "TYPE_TEXT", targetId: target.value, text: text! }
             : operation.value === "SELECT"
               ? { operation: "SELECT", targetId: target.value }
-              : { operation: "CLICK", targetId: target.value });
+              : { operation: "CLICK", targetId: target.value },
+          undefined,
+          { signal: signals, isExpired: () => remaining(deadline, now) <= 0, onApprovalWait },
+        );
       } catch (error) {
+        if (options.signal?.aborted) {
+          return stop(observations, decisions, step + 1, acted, "cancelled", "The browser request was stopped.");
+        }
+        if (signals.aborted || remaining(deadline, now) <= 0) {
+          return stop(observations, decisions, step + 1, acted, "timeout", "Browser exploration reached its 15-second deadline.");
+        }
         if (!isRecoverableBrowserActionError(error) || recoveredStateErrors++ > 0) throw error;
         continue;
       }
+      history.push({
+        step: step + 1,
+        operation: operation.value as PackBrowserOperation,
+        targetId: target.value,
+        targetKey: currentTargetKey,
+        ...(targetElement?.text ? { targetText: targetElement.text } : {}),
+        ...(text !== undefined ? { value: text } : {}),
+        documentKey: snapshot.documentKey,
+        outcome: actionOutcome,
+      });
       acted = true;
+      if (options.signal?.aborted) {
+        return stop(observations, decisions, step + 1, acted, "cancelled", "The browser request was stopped.");
+      }
+      if (signals.aborted || remaining(deadline, now) <= 0) {
+        return stop(observations, decisions, step + 1, acted, "timeout", "Browser exploration reached its 15-second deadline.");
+      }
     }
     return stop(observations, decisions, packBrowserExploreLimits.steps, acted, "step-limit", "Browser exploration reached its eight-step limit.");
   } catch (error) {
@@ -391,6 +532,7 @@ export async function explorePackBrowser(
       error instanceof Error ? error.message : "Browser exploration failed.",
     );
   } finally {
+    clearTimeout(deadlineTimer);
     controller.abort();
   }
 }
@@ -453,12 +595,20 @@ export function createPackBrowserQuickChecks(
   };
 }
 
+export function extractGoalText(goal: string): string | null {
+  const matches = [...goal.matchAll(/(?:"([^"\r\n]{1,400})"|'([^'\r\n]{1,400})')/gu)]
+    .map((match) => (match[1] ?? match[2] ?? "").trim())
+    .filter(Boolean);
+  return matches.length === 1 ? matches[0]! : null;
+}
+
 export function buildBrowserExploreTool(
   options: Omit<PackBrowserExploreOptions, "goal" | "signal" | "client"> & {
     client?: Pick<FoundryDecisionClient, "decide">;
     resolveClient?: () => Promise<{
       client: Pick<FoundryDecisionClient, "decide">;
       modelId: string;
+      mode?: "shadow" | "active";
     } | null>;
     signal?: () => AbortSignal | undefined;
     recordMetrics?: (metrics: PackBrowserExploreMetrics) => void | Promise<void>;
@@ -549,6 +699,7 @@ export function buildBrowserExploreTool(
       } = options;
       const result = await explorePackBrowser({
         ...baseOptions,
+        mode: resolved?.mode ?? baseOptions.mode ?? "shadow",
         client,
         goal,
         ...(signal ? { signal } : {}),

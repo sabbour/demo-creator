@@ -86,8 +86,11 @@ function sanitizeBrowserOrigin(origin: string): string {
 function browserApprovalActions(tracked: TrackedBrowserApproval): DirectorDecisionAction[] {
   if (tracked.state !== "pending") return [];
   if (tracked.kind === "component-action") {
+    const canApproveInInbox = tracked.componentAction?.value === undefined;
     return [
-      { id: "approve-once", label: "Approve once", tone: "positive", requiresConfirmation: true },
+      ...(canApproveInInbox
+        ? [{ id: "approve-once", label: "Approve once", tone: "positive" as const, requiresConfirmation: true }]
+        : []),
       { id: "open-myself", label: "Open it myself", tone: "neutral" },
       { id: "skip", label: "Skip", tone: "negative" },
     ];
@@ -118,7 +121,11 @@ function toBrowserDecisionRecord(tracked: TrackedBrowserApproval): DirectorDecis
     ? `Allow ${tracked.componentAction.inputKind} on ${tracked.componentAction.controlLabel}?`
     : `Allow access to ${originHost}?`;
   const reason = tracked.kind === "component-action" && tracked.componentAction
-    ? `Site: ${tracked.componentAction.site} · Control: ${tracked.componentAction.controlLabel} · Action: ${tracked.componentAction.inputKind} (${tracked.componentAction.action}). ${tracked.componentAction.reason}`
+    ? `Site: ${tracked.componentAction.site} · Control: ${tracked.componentAction.controlLabel} · Action: ${
+        tracked.componentAction.inputKind === tracked.componentAction.action
+          ? tracked.componentAction.inputKind
+          : `${tracked.componentAction.inputKind} (${tracked.componentAction.action})`
+      }. ${tracked.componentAction.reason}`
     : tracked.isPackScoped
       ? `Allow Demo Creator to open ${tracked.origin}, load its assets, and download files for this Pack.`
       : `The agent wants to open ${tracked.origin} in the browser for this session.`;
@@ -193,7 +200,7 @@ export class BrowserOriginApprovalManager {
       isPackScoped,
       ...(ownerKind ? { requestOwnerKind: ownerKind } : {}),
       ...(packScopeKey ? { packScopeKey } : {}),
-      ...(componentAction ? { componentAction } : {}),
+      ...(componentAction ? { componentAction: { ...componentAction } } : {}),
       state: "pending",
       revision: 1,
       createdAt: timestamp,
@@ -225,6 +232,7 @@ export class BrowserOriginApprovalManager {
     tracked.updatedAt = new Date().toISOString();
     tracked.redactedOutcome = redactedOutcome;
     if (selectedActionId) tracked.selectedActionId = selectedActionId;
+    if (tracked.componentAction) delete tracked.componentAction.value;
     const record = toBrowserDecisionRecord(tracked);
     this.onChangedListener?.(record);
     return record;
@@ -305,6 +313,9 @@ export class BrowserOriginApprovalManager {
 
     let resolution: BrowserOriginApprovalResolution;
     if (tracked.kind === "component-action") {
+      if (actionId === "approve-once" && tracked.componentAction?.value !== undefined) {
+        throw new Error("This browser input must be approved from the browser prompt where its value is shown.");
+      }
       if (actionId !== "approve-once" && actionId !== "open-myself" && actionId !== "skip") {
         throw new Error("The selected action is not valid for this browser approval.");
       }
@@ -400,7 +411,7 @@ export class BrowserOriginApprovalManager {
     signal?: AbortSignal,
     ownerKind?: "pack" | "resource" | "reference",
     packScopeKey?: string,
-    timeoutMs = 120_000,
+    timeoutMs = 0,
     owner?: BrowserOwnerToken,
   ): Promise<BrowserComponentActionApprovalResult> {
     if (signal?.aborted) {

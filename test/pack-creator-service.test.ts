@@ -726,3 +726,56 @@ test("a blocked preview does not turn a saved draft into unsaved changes", async
   assert.equal((saved.at(-1)!.expected as { workspaceRevision: number }).workspaceRevision, generated.revision,
     "the next save expects the revision that is on disk");
 });
+
+test("replaceCandidate infers selectedAssetIds and pack-asset receipt references from component.assetIds while rejecting unknown assets", async () => {
+  const workspace = makeWorkspace();
+  const assetReceipt = {
+    ...workspace.selectedEvidence[0]!,
+    evidenceId: "evidence-asset-1",
+    assetId: "asset-icon-1",
+    representation: "icon" as const,
+    filePath: "references/icon-1.png",
+    byteCount: 8,
+    sha256: sha256(new Uint8Array(8)),
+    renderProfile: null,
+    supplyPurposes: ["local-review", "pack-asset"] as ("local-review" | "pack-asset")[],
+  };
+  const { service, saved } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  const withAsset = service.attachDraftEvidence(
+    assetReceipt,
+    { bytes: new Uint8Array(8), mimeType: "image/png" },
+    makeBinding(generated),
+  );
+  const candidate = withAsset.candidate!.output;
+  const updated = service.replaceCandidate({
+    ...candidate,
+    selectedAssetIds: [],
+    selectedEvidenceIds: [workspace.selectedEvidence[0]!.evidenceId],
+    components: candidate.components.map((component, index) =>
+      index === 0 ? { ...component, assetIds: ["asset-icon-1"] } : component),
+  }, makeBinding(withAsset));
+  assert.deepEqual(updated.candidate!.output.selectedAssetIds, ["asset-icon-1"]);
+  assert.ok(updated.candidate!.output.selectedEvidenceIds.includes("evidence-asset-1"));
+
+  await service.saveDraft(makeBinding(updated));
+  const savedDraft = saved.at(-1)!.draft as {
+    manifest: { assets: Array<{ assetId: string; evidenceId: string }> };
+  };
+  assert.equal(savedDraft.manifest.assets.length, 1);
+  assert.equal(savedDraft.manifest.assets[0]!.assetId, "asset-icon-1");
+  assert.equal(savedDraft.manifest.assets[0]!.evidenceId, "evidence-asset-1");
+
+  assert.throws(
+    () => service.replaceCandidate({
+      ...updated.candidate!.output,
+      components: updated.candidate!.output.components.map((component, index) =>
+        index === 0 ? { ...component, assetIds: ["fabricated-asset"] } : component),
+    }, makeBinding(updated)),
+    /Unknown link "fabricated-asset"/u,
+  );
+});

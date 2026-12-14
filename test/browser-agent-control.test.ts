@@ -276,6 +276,579 @@ test("direct browser actions accept current element IDs and keep selector compat
   }
 });
 
+test("executeBrowserElementAction preserves direct execution and enforces one-action approval for Decision-1", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><html><body><h1>Example</h1></body></html>",
+    }));
+    await page.goto("https://example.test/");
+    await page.setContent(`<!doctype html>
+      <a id="get-delete-link" href="/delete?id=1" onclick="window.__getDeleteClicked = true">Delete Item</a>
+      <a id="js-post-link" href="/overview" aria-current="page" onclick="window.__jsPostClicked = true; fetch('/api/mutate', { method: 'POST' })">Overview</a>
+      <button id="fav-tab" role="tab" aria-selected="true">Favorites</button>
+      <button id="deploy" onclick="window.__deployClicked = true">Deploy</button>
+      <button id="icon-delete" onclick="window.__iconDeleteClicked = true"><svg width="16" height="16"></svg></button>
+      <input id="autosave-input" aria-label="Name" oninput="window.__inputFired = true">
+      <select id="autosave-select" aria-label="Tier" onchange="window.__selectChanged = true">
+        <option value="free">Free</option>
+        <option value="pro">Pro</option>
+      </select>`);
+    let currentOwner: { kind: "pack"; id: string; generation: number; packScopeKey: string } = {
+      kind: "pack",
+      id: "decision-safety",
+      generation: 1,
+      packScopeKey: "pack:decision-safety",
+    };
+    let nextApproval: "approve-once" | "skip" = "skip";
+    let pendingApproval: {
+      signal?: AbortSignal | undefined;
+      onRequested?: (() => void) | undefined;
+      resolve: (decision: { decision: "approve-once" | "skip" }) => void;
+    } | null = null;
+    const approvalRequests: Array<{
+      controlLabel: string;
+      action: string;
+      inputKind: string;
+      value?: string;
+    }> = [];
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => currentOwner,
+      onStateChanged: () => {},
+      connect: async () => ({
+        contexts: () => realBrowser.contexts(),
+        isConnected: () => realBrowser.isConnected(),
+        close: async () => {},
+        on: realBrowser.on.bind(realBrowser),
+        off: realBrowser.off.bind(realBrowser),
+      }) as unknown as Browser,
+      requestOriginApproval: async ({ origin }) => origin === "https://example.test",
+      requestComponentActionApproval: async (request) => {
+        approvalRequests.push({
+          controlLabel: request.componentAction.controlLabel,
+          action: request.componentAction.action,
+          inputKind: request.componentAction.inputKind,
+          ...(request.componentAction.value !== undefined ? { value: request.componentAction.value } : {}),
+        });
+        if (pendingApproval) {
+          const waiter = pendingApproval;
+          waiter.signal = request.signal;
+          return new Promise((resolve) => {
+            waiter.resolve = resolve;
+            waiter.onRequested?.();
+          });
+        }
+        return { decision: nextApproval };
+      },
+    });
+    await control.approvePackOrigin("https://example.test", currentOwner.packScopeKey);
+    await control.share(browserId, true);
+
+    const seen = await control.captureBrowserElementSnapshot(currentOwner);
+    const getDeleteLink = seen.elements.find((e) => e.text.includes("Delete Item"))!;
+    const jsPostLink = seen.elements.find((e) => e.text.includes("Overview"))!;
+    const favTab = seen.elements.find((e) => e.text.includes("Favorites"))!;
+    assert.equal(favTab.selected, true);
+    assert.equal(jsPostLink.current, "page");
+    const deploy = seen.elements.find((e) => e.text.includes("Deploy"))!;
+    const iconBtn = seen.elements.find((e) => e.role === "button" && !e.text.includes("Deploy"))!;
+    const inputEl = seen.elements.find((e) => e.targetType === "text")!;
+    const optionEl = seen.elements.find((e) => e.targetType === "option" && e.optionValue === "pro")!;
+
+    // When requireActionApproval is true and author skips, none of the actions run
+    // AND sharing is revoked so a follow-up browser_click cannot retry the denied action.
+    const clickTool = getTool(control, "browser_click");
+    nextApproval = "skip";
+    await assert.rejects(
+      control.executeBrowserElementAction(
+        seen,
+        { operation: "CLICK" as const, targetId: deploy.id },
+        currentOwner,
+        { requireActionApproval: true },
+      ),
+      /author skipped/u,
+    );
+    const directClickResult = await clickTool({ target: "#deploy" }) as {
+      resultType?: string;
+      textResultForLlm?: string;
+    };
+    assert.equal(directClickResult.resultType, "failure");
+    assert.match(directClickResult.textResultForLlm ?? "", /not sharing (?:a|this) browser page/u);
+
+    // Author can later explicitly re-share to authorize a new run.
+    await control.share(browserId, true);
+    const reSharedSeen = await control.captureBrowserElementSnapshot(currentOwner);
+    const getDeleteLink2 = reSharedSeen.elements.find((e) => e.text.includes("Delete Item"))!;
+    const jsPostLink2 = reSharedSeen.elements.find((e) => e.text.includes("Overview"))!;
+    const deploy2 = reSharedSeen.elements.find((e) => e.text.includes("Deploy"))!;
+    const iconBtn2 = reSharedSeen.elements.find((e) => e.role === "button" && !e.text.includes("Deploy"))!;
+    const inputEl2 = reSharedSeen.elements.find((e) => e.targetType === "text")!;
+    const optionEl2 = reSharedSeen.elements.find((e) => e.targetType === "option" && e.optionValue === "pro")!;
+
+    for (const action of [
+      { operation: "CLICK" as const, targetId: getDeleteLink2.id },
+      { operation: "CLICK" as const, targetId: jsPostLink2.id },
+      { operation: "CLICK" as const, targetId: deploy2.id },
+      { operation: "CLICK" as const, targetId: iconBtn2.id },
+      { operation: "TYPE_TEXT" as const, targetId: inputEl2.id, text: "prod" },
+      { operation: "SELECT" as const, targetId: optionEl2.id },
+    ]) {
+      await control.share(browserId, true);
+      const freshSeen = await control.captureBrowserElementSnapshot(currentOwner);
+      const freshTarget = action.operation === "TYPE_TEXT"
+        ? freshSeen.elements.find((e) => e.targetType === "text")!
+        : action.operation === "SELECT"
+          ? freshSeen.elements.find((e) => e.targetType === "option" && e.optionValue === "pro")!
+          : freshSeen.elements.find((e) => e.id === action.targetId)!;
+      await assert.rejects(
+        control.executeBrowserElementAction(
+          freshSeen,
+          { ...action, targetId: freshTarget.id },
+          currentOwner,
+          { requireActionApproval: true },
+        ),
+        /author skipped/u,
+      );
+    }
+    await control.share(browserId, true);
+    const finalSeen = await control.captureBrowserElementSnapshot(currentOwner);
+    const finalInput = finalSeen.elements.find((e) => e.targetType === "text")!;
+    assert.equal(approvalRequests.length, 7);
+    assert.equal(approvalRequests[5]!.action, "type");
+    assert.equal(approvalRequests[5]!.inputKind, "type");
+    assert.equal(approvalRequests[5]!.value, "prod");
+    assert.equal(approvalRequests[6]!.action, "select");
+    assert.equal(approvalRequests[6]!.inputKind, "select");
+    assert.equal(approvalRequests[6]!.value, "pro");
+
+    // Overlong TYPE_TEXT (>400 chars) is denied before prompting.
+    await assert.rejects(
+      control.executeBrowserElementAction(
+        finalSeen,
+        { operation: "TYPE_TEXT", targetId: finalInput.id, text: "x".repeat(401) },
+        currentOwner,
+        { requireActionApproval: true },
+      ),
+      /too long to display/u,
+    );
+    assert.equal(approvalRequests.length, 7);
+
+    const flagsBeforeApproval = await page.evaluate(() => {
+      const w = window as unknown as Record<string, boolean | undefined>;
+      return {
+        getDelete: Boolean(w.__getDeleteClicked),
+        jsPost: Boolean(w.__jsPostClicked),
+        deploy: Boolean(w.__deployClicked),
+        iconDelete: Boolean(w.__iconDeleteClicked),
+        input: Boolean(w.__inputFired),
+        select: Boolean(w.__selectChanged),
+      };
+    });
+    assert.deepEqual(flagsBeforeApproval, {
+      getDelete: false,
+      jsPost: false,
+      deploy: false,
+      iconDelete: false,
+      input: false,
+      select: false,
+    });
+
+    // When author approves once through requestComponentActionApproval, explorePackBrowser executes it.
+    nextApproval = "approve-once";
+    const { explorePackBrowser } = await import("../src/main/pack-browser-explore.js");
+    let exploreCalls = 0;
+    const approvedExplore = await explorePackBrowser({
+      goal: 'Enter "prod" in Name',
+      mode: "active",
+      control: {
+        captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(currentOwner),
+        executeBrowserElementAction: (s, a) =>
+          control.executeBrowserElementAction(s, a, currentOwner, { requireActionApproval: true }),
+      },
+      generateText: async () => "prod",
+      client: {
+        decide: async () => {
+          exploreCalls += 1;
+          return exploreCalls === 1
+            ? {
+                model: "decision-1",
+                usage: {},
+                answers: {
+                  operation: { probabilities: { TYPE_TEXT: 0.95 }, choice: "TYPE_TEXT" },
+                  typeTarget: { probabilities: { [inputEl.id]: 0.95 }, choice: inputEl.id },
+                },
+              }
+            : {
+                model: "decision-1",
+                usage: {},
+                answers: { operation: { probabilities: { DONE: 0.95 }, choice: "DONE" } },
+              };
+        },
+      },
+    });
+    assert.equal(approvedExplore.acted, true);
+    assert.equal(approvedExplore.stopped, "done");
+    assert.equal(await page.evaluate(() => Boolean((window as unknown as { __inputFired?: boolean }).__inputFired)), true);
+
+    // Approval after >15s of user wait time still works because the 15s deadline pauses during approval.
+    let pausedClock = 1_000;
+    const seenBeforePause = await control.captureBrowserElementSnapshot(currentOwner);
+    const overviewLink = seenBeforePause.elements.find((e) => e.text.includes("Overview"))!;
+    let markPausedRequested!: () => void;
+    const pausedRequested = new Promise<void>((r) => { markPausedRequested = r; });
+    pendingApproval = { resolve: () => {}, onRequested: markPausedRequested };
+    let pauseStep = 0;
+    const pausedExplorePromise = explorePackBrowser({
+      goal: "Click Overview",
+      mode: "active",
+      now: () => pausedClock,
+      control: {
+        captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(currentOwner),
+        executeBrowserElementAction: (s, a, _owner, opts) =>
+          control.executeBrowserElementAction(s, a, currentOwner, {
+            requireActionApproval: true,
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+            ...(opts?.isExpired ? { isExpired: opts.isExpired } : {}),
+            ...(opts?.onApprovalWait ? { onApprovalWait: opts.onApprovalWait } : {}),
+          }),
+      },
+      generateText: async () => "unused",
+      client: {
+        decide: async () => {
+          pauseStep += 1;
+          return pauseStep === 1
+            ? {
+                model: "decision-1",
+                usage: {},
+                answers: {
+                  operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" },
+                  clickTarget: { probabilities: { [overviewLink.id]: 0.95 }, choice: overviewLink.id },
+                },
+              }
+            : {
+                model: "decision-1",
+                usage: {},
+                answers: { operation: { probabilities: { DONE: 0.95 }, choice: "DONE" } },
+              };
+        },
+      },
+    });
+    await pausedRequested;
+    pausedClock += 60_000;
+    pendingApproval.resolve({ decision: "approve-once" });
+    const pausedResult = await pausedExplorePromise;
+    assert.equal(pausedResult.acted, true, `pausedResult: ${JSON.stringify(pausedResult)}`);
+    assert.equal(pausedResult.stopped, "done");
+    pendingApproval = null;
+
+    // Automated work outside approval wait still respects the 15-second deadline.
+    let autoClock = 1_000;
+    const autoTimeoutResult = await explorePackBrowser({
+      goal: "Click Overview",
+      mode: "active",
+      now: () => autoClock,
+      control: {
+        captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(currentOwner),
+        executeBrowserElementAction: (s, a, _owner, opts) =>
+          control.executeBrowserElementAction(s, a, currentOwner, {
+            requireActionApproval: true,
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+            ...(opts?.isExpired ? { isExpired: opts.isExpired } : {}),
+            ...(opts?.onApprovalWait ? { onApprovalWait: opts.onApprovalWait } : {}),
+          }),
+      },
+      generateText: async () => "unused",
+      client: {
+        decide: async () => {
+          autoClock += 20_000;
+          return {
+            model: "decision-1",
+            usage: {},
+            answers: { operation: { probabilities: { DONE: 0.95 }, choice: "DONE" } },
+          };
+        },
+      },
+    });
+    assert.equal(autoTimeoutResult.stopped, "timeout");
+    assert.equal(autoTimeoutResult.acted, false);
+
+    // Authorized Allow-all skips prompt, rejects in Plan mode, and rejects if Allow-all is revoked before mutation.
+    await page.goto("https://example.test/");
+    await page.setContent(`<!doctype html>
+      <button id="safe-next" onclick="window.__safeNext = true">Next</button>
+      <button id="icon-only" onclick="window.__iconOnly = true"><svg width="16" height="16"></svg></button>`);
+    const policySeen = await control.captureBrowserElementSnapshot(currentOwner);
+    const safeNext = policySeen.elements.find((e) => e.text.includes("Next"))!;
+    const iconOnly = policySeen.elements.find((e) => e.role === "button" && !e.text.includes("Next"))!;
+    const promptsBeforePolicy = approvalRequests.length;
+    let allowAll = true;
+    let planMode = true;
+    await assert.rejects(
+      control.executeBrowserElementAction(
+        policySeen,
+        { operation: "CLICK", targetId: safeNext.id },
+        currentOwner,
+        { requireActionApproval: true, isPlanMode: () => planMode, isAutoApproveEnabled: () => allowAll },
+      ),
+      /Plan mode is active/u,
+    );
+    planMode = false;
+    await control.executeBrowserElementAction(
+      policySeen,
+      { operation: "CLICK", targetId: safeNext.id },
+      currentOwner,
+      { requireActionApproval: true, isPlanMode: () => planMode, isAutoApproveEnabled: () => allowAll },
+    );
+    assert.equal(approvalRequests.length, promptsBeforePolicy);
+    assert.equal(await page.evaluate(() => Boolean((window as unknown as { __safeNext?: boolean }).__safeNext)), true);
+
+    // Ask mode (Allow-all off) prompts on unlabeled/icon-only controls too.
+    const policySeen2 = await control.captureBrowserElementSnapshot(currentOwner);
+    const iconOnly2 = policySeen2.elements.find((e) => e.role === "button" && !e.text.includes("Next"))!;
+    nextApproval = "skip";
+    await assert.rejects(
+      control.executeBrowserElementAction(
+        policySeen2,
+        { operation: "CLICK", targetId: iconOnly2.id },
+        currentOwner,
+        { requireActionApproval: true, isPlanMode: () => false, isAutoApproveEnabled: () => false },
+      ),
+      /author skipped/u,
+    );
+    assert.equal(approvalRequests.length, promptsBeforePolicy + 1);
+    assert.equal(await page.evaluate(() => Boolean((window as unknown as { __iconOnly?: boolean }).__iconOnly)), false);
+    await control.share(browserId, true);
+
+    // Revoking Allow-all before mutation aborts execution.
+    const policySeen3 = await control.captureBrowserElementSnapshot(currentOwner);
+    const safeNext3 = policySeen3.elements.find((e) => e.text.includes("Next"))!;
+    let allowAllRevoked = true;
+    await assert.rejects(
+      control.executeBrowserElementAction(
+        policySeen3,
+        { operation: "CLICK", targetId: safeNext3.id },
+        currentOwner,
+        {
+          requireActionApproval: true,
+          isPlanMode: () => false,
+          isAutoApproveEnabled: () => {
+            const current = allowAllRevoked;
+            allowAllRevoked = false;
+            return current;
+          },
+        },
+      ),
+      /Allow all was turned off/u,
+    );
+
+    // Deferred approval resolving after Stop (abort) causes zero mutations.
+    const seenAfterPolicy = await control.captureBrowserElementSnapshot(currentOwner);
+    const iconStop = seenAfterPolicy.elements.find((e) => e.role === "button" && !e.text.includes("Next"))!;
+    const stopController = new AbortController();
+    let markStopRequested!: () => void;
+    const stopRequested = new Promise<void>((r) => { markStopRequested = r; });
+    pendingApproval = { resolve: () => {}, onRequested: markStopRequested };
+    const stopPromise = explorePackBrowser({
+      goal: "Click icon",
+      mode: "active",
+      signal: stopController.signal,
+      control: {
+        captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(currentOwner),
+        executeBrowserElementAction: (s, a, _owner, opts) =>
+          control.executeBrowserElementAction(s, a, currentOwner, {
+            requireActionApproval: true,
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+            ...(opts?.isExpired ? { isExpired: opts.isExpired } : {}),
+            ...(opts?.onApprovalWait ? { onApprovalWait: opts.onApprovalWait } : {}),
+          }),
+      },
+      generateText: async () => "unused",
+      client: {
+        decide: async () => ({
+          model: "decision-1",
+          usage: {},
+          answers: {
+            operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" },
+            clickTarget: { probabilities: { [iconStop.id]: 0.95 }, choice: iconStop.id },
+          },
+        }),
+      },
+    });
+    await stopRequested;
+    stopController.abort();
+    assert.equal(pendingApproval.signal?.aborted, true);
+    pendingApproval.resolve({ decision: "approve-once" });
+    const stoppedResult = await stopPromise;
+    assert.equal(stoppedResult.stopped, "cancelled");
+    assert.equal(stoppedResult.acted, false);
+    assert.equal(await page.evaluate(() => Boolean((window as unknown as { __iconOnly?: boolean }).__iconOnly)), false);
+    pendingApproval = null;
+
+    // Owner change stops further exploration through real BrowserAgentControl.
+    currentOwner = { ...currentOwner, generation: 2 };
+    const afterOwnerChange = await explorePackBrowser({
+      goal: "Observe after owner change",
+      mode: "active",
+      control: {
+        captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot({ ...currentOwner, generation: 1 }),
+        executeBrowserElementAction: (s, a) =>
+          control.executeBrowserElementAction(s, a, { ...currentOwner, generation: 1 }, { requireActionApproval: true }),
+      },
+      generateText: async () => "unused",
+      client: { decide: async () => ({ model: "decision-1", usage: {}, answers: { operation: { probabilities: { DONE: 0.95 }, choice: "DONE" } } }) },
+    });
+    assert.equal(afterOwnerChange.stopped, "error");
+    assert.match(afterOwnerChange.message, /owner changed/u);
+
+    // Takeover (stop sharing) stops exploration and scrolling through real BrowserAgentControl.
+    await control.stop();
+    await assert.rejects(control.scrollBrowserPage("up", currentOwner), /not sharing a browser page/u);
+    const afterTakeover = await explorePackBrowser({
+      goal: "Continue after takeover",
+      mode: "active",
+      control: {
+        captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(currentOwner),
+        executeBrowserElementAction: (s, a) =>
+          control.executeBrowserElementAction(s, a, currentOwner, { requireActionApproval: true }),
+      },
+      generateText: async () => "unused",
+      client: { decide: async () => ({ model: "decision-1", usage: {}, answers: { operation: { probabilities: { DONE: 0.95 }, choice: "DONE" } } }) },
+    });
+    assert.equal(afterTakeover.stopped, "error");
+    assert.match(afterTakeover.message, /not sharing a browser page/u);
+  } finally {
+    await realBrowser.close();
+  }
+});
+
+test("executeBrowserElementAction rechecks abort after showCursorAt for CLICK, TYPE_TEXT, and SELECT", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><html><body><h1>Cursor Test</h1></body></html>",
+    }));
+    await page.goto("https://example.test/");
+    await page.setContent(`<!doctype html>
+      <button id="btn" onclick="window.__btnClicked = true">Continue</button>
+      <input id="inp" aria-label="Name" oninput="window.__inpFired = true">
+      <select id="sel" aria-label="Tier" onchange="window.__selChanged = true">
+        <option value="free">Free</option>
+        <option value="pro">Pro</option>
+      </select>`);
+    const owner = {
+      kind: "pack" as const,
+      id: "cursor-abort",
+      generation: 1,
+      packScopeKey: "pack:cursor-abort",
+    };
+    let activeAbort: AbortController | null = null;
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      onCursorEvent: () => {
+        activeAbort?.abort();
+      },
+      connect: async () => realBrowser,
+      requestOriginApproval: async ({ origin }) => origin === "https://example.test",
+    });
+    await control.approvePackOrigin("https://example.test", owner.packScopeKey);
+    await control.share(browserId, true);
+
+    const seen = await control.captureBrowserElementSnapshot(owner);
+    const btn = seen.elements.find((e) => e.text.includes("Continue"))!;
+    const inp = seen.elements.find((e) => e.targetType === "text")!;
+    const selOpt = seen.elements.find((e) => e.targetType === "option" && e.optionValue === "pro")!;
+
+    for (const action of [
+      { operation: "CLICK" as const, targetId: btn.id },
+      { operation: "TYPE_TEXT" as const, targetId: inp.id, text: "hello" },
+      { operation: "SELECT" as const, targetId: selOpt.id },
+    ]) {
+      activeAbort = new AbortController();
+      await assert.rejects(
+        control.executeBrowserElementAction(seen, action, owner, { signal: activeAbort.signal }),
+        /request was stopped/u,
+      );
+    }
+
+    const mutated = await page.evaluate(() => {
+      const w = window as unknown as Record<string, boolean | undefined>;
+      return Boolean(w.__btnClicked || w.__inpFired || w.__selChanged);
+    });
+    assert.equal(mutated, false);
+  } finally {
+    await realBrowser.close();
+  }
+});
+
+test("BrowserOriginApprovalManager keeps componentAction.value in transient pending UI only and omits it from durable decision records", async () => {
+  const manager = new BrowserOriginApprovalManager();
+  const fakeWindow = Object.assign(new EventEmitter(), {
+    id: 1,
+    isDestroyed: () => false,
+    webContents: { isDestroyed: () => false, send: () => {} },
+  }) as unknown as Parameters<BrowserOriginApprovalManager["requestComponentActionApproval"]>[0];
+  const recorded: Array<{ reason: string; state: string }> = [];
+  manager.setOnChanged((record) => {
+    if (record) recorded.push({ reason: record.reason, state: record.state });
+  });
+
+  const pending = manager.requestComponentActionApproval(
+    fakeWindow,
+    "https://example.test",
+    {
+      site: "https://example.test",
+      controlLabel: "Tenant Input",
+      action: "type",
+      inputKind: "type",
+      value: "sensitive-user-input",
+      reason: "Decision-1 proposed TYPE_TEXT on observed element 2.",
+    },
+    undefined,
+    "pack",
+    "pack:test",
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(manager.listPendingRequests(fakeWindow).length, 1);
+
+  const pendingUi = manager.listPendingRequests(fakeWindow);
+  assert.equal(pendingUi.length, 1);
+  assert.equal(pendingUi[0]!.componentAction?.value, "sensitive-user-input");
+
+  const pendingRecords = manager.listDecisions(fakeWindow);
+  assert.equal(pendingRecords.length, 1);
+  assert.equal(pendingRecords[0]!.reason.includes("sensitive-user-input"), false);
+  assert.equal(
+    pendingRecords[0]!.actions.some((action) => action.id === "approve-once"),
+    false,
+  );
+  assert.throws(
+    () => manager.resolveFromDecision(
+      fakeWindow,
+      pendingUi[0]!.requestId,
+      "pack:test",
+      1,
+      "approve-once",
+    ),
+    /where its value is shown/u,
+  );
+
+  manager.resolve(fakeWindow, pendingUi[0]!.requestId, { choice: "approve-once" });
+  assert.deepEqual(await pending, { decision: "approve-once" });
+
+  assert.equal(manager.listPendingRequests(fakeWindow).length, 0);
+  const settledRecords = manager.listDecisions(fakeWindow);
+  assert.equal(settledRecords.length, 1);
+  assert.equal(settledRecords[0]!.reason.includes("sensitive-user-input"), false);
+  assert.equal(recorded.some((entry) => entry.reason.includes("sensitive-user-input")), false);
+});
+
 test("capture element boxes support visible CSS selectors in readable frames", async () => {
   const realBrowser = await chromium.launch({ headless: true });
   try {
