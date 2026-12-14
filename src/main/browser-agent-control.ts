@@ -132,6 +132,13 @@ export interface BrowserAgentControlOptions {
     failureText?: string;
     message?: string;
   }): void;
+  onPackActionRiskAssessed?(details: {
+    action: "click" | "type" | "select" | "press";
+    verdict: PackBrowserActionRiskVerdict["verdict"];
+    diagnosticReason: string;
+    durationMs: number;
+    confidence?: number;
+  }): void;
   onViewportChanged?(browserId: string, viewport?: { width: number; height: number }): Promise<void>;
   isSessionBackgroundEligible?(browserId: string): boolean;
   onActivityChanged?(): void;
@@ -1688,7 +1695,7 @@ export class BrowserAgentControl {
         tabId,
         address: safePageAddress(address),
         origin: new URL(address).origin,
-        title: scrubSnapshotText(captured.title, { isAccountControl: true }).value,
+        title: scrubSnapshotText(captured.title, { preserveNumericIds: true }).value.slice(0, 160),
         documentKey: createHash("sha256").update(JSON.stringify([
           address,
           captured.title,
@@ -1807,7 +1814,14 @@ export class BrowserAgentControl {
       }
       if (hasTarget) {
         const target = requireText(args.target, "target");
-        return { locator: browserLocator(page, target), label: target };
+        const locator = browserLocator(page, target);
+        if (typeof locator.count === "function") {
+          const matchCount = await locator.count();
+          if (matchCount === 0) {
+            throw new Error("No element matches. Read browser_snapshot again.");
+          }
+        }
+        return { locator, label: target };
       }
       const elementId = requireText(args.elementId, "elementId");
       const resolved = await this.resolveBrowserElementSnapshotTarget(
@@ -2472,11 +2486,22 @@ export class BrowserAgentControl {
       context: PackBrowserActionRiskContext,
       signal: AbortSignal | undefined,
     ): Promise<PackBrowserActionRiskVerdict> {
+      const startedAt = Date.now();
+      const recordVerdict = (result: PackBrowserActionRiskVerdict): PackBrowserActionRiskVerdict => {
+        this.options.onPackActionRiskAssessed?.({
+          action: context.action,
+          verdict: result.verdict,
+          diagnosticReason: result.verdict === "low_risk" ? "low_risk" : result.diagnosticReason,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          ...(result.verdict === "low_risk" ? { confidence: result.confidence } : {}),
+        });
+        return result;
+      };
       if (signal?.aborted) {
         throw new Error("The browser request was stopped.");
       }
       if (!this.options.resolveDecisionClient) {
-        return { verdict: "ask", reason: packRiskUnavailablePromptReason, diagnosticReason: "client-unconfigured" };
+        return recordVerdict({ verdict: "ask", reason: packRiskUnavailablePromptReason, diagnosticReason: "client-unconfigured" });
       }
       let resolved:
         | Pick<FoundryDecisionClient, "decide">
@@ -2486,7 +2511,7 @@ export class BrowserAgentControl {
         resolved = await this.options.resolveDecisionClient();
       } catch {
         if (signal?.aborted) throw new Error("The browser request was stopped.");
-        return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "client-resolve-failed" };
+        return recordVerdict({ verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "client-resolve-failed" });
       }
       if (signal?.aborted) {
         throw new Error("The browser request was stopped.");
@@ -2495,7 +2520,7 @@ export class BrowserAgentControl {
         ? resolved
         : resolved?.client ?? null;
       if (!client) {
-        return { verdict: "ask", reason: packRiskUnavailablePromptReason, diagnosticReason: "client-unavailable" };
+        return recordVerdict({ verdict: "ask", reason: packRiskUnavailablePromptReason, diagnosticReason: "client-unavailable" });
       }
       const state = JSON.stringify({
         action: context.action,
@@ -2510,12 +2535,12 @@ export class BrowserAgentControl {
         if (signal?.aborted) {
           throw new Error("The browser request was stopped.");
         }
-        return validatePackActionRiskResponse(response);
+        return recordVerdict(validatePackActionRiskResponse(response));
       } catch (error) {
         if (signal?.aborted) {
           throw error instanceof Error ? error : new Error("The browser request was stopped.");
         }
-        return { verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "request-failed" };
+        return recordVerdict({ verdict: "ask", reason: packRiskUncertainPromptReason, diagnosticReason: "request-failed" });
       }
     }
 
@@ -2595,6 +2620,7 @@ export class BrowserAgentControl {
       isExpired?: (() => boolean) | undefined;
       onApprovalWait?: { start(): void; end(): void } | undefined;
       extraContext?: { inputLength?: number };
+      riskVerdict?: PackBrowserActionRiskVerdict | undefined;
       execute: (assertReadyBeforeMutation: () => { page: Page; address: string }) => Promise<void>;
     }): Promise<void> {
       const {
@@ -2614,6 +2640,7 @@ export class BrowserAgentControl {
         isExpired,
         onApprovalWait,
         extraContext,
+        riskVerdict,
         execute,
       } = input;
 
@@ -2655,7 +2682,24 @@ export class BrowserAgentControl {
         if (requireActionApproval) {
           autoApproved = Boolean(isAutoApproveEnabled?.() ?? this.isPackAllSitesActive());
           if (!autoApproved) {
-            const risk = await this.assessPackActionRisk(beforeContext, signal);
+            let risk: PackBrowserActionRiskVerdict;
+            if (riskVerdict) {
+              risk = riskVerdict;
+              this.options.onPackActionRiskAssessed?.({
+                action,
+                verdict: risk.verdict,
+                diagnosticReason: risk.verdict === "low_risk" ? "low_risk" : risk.diagnosticReason,
+                durationMs: 0,
+                ...(risk.verdict === "low_risk" ? { confidence: risk.confidence } : {}),
+              });
+            } else {
+              onApprovalWait?.start();
+              try {
+                risk = await this.assessPackActionRisk(beforeContext, signal);
+              } finally {
+                onApprovalWait?.end();
+              }
+            }
             assertReadyBeforeMutation();
             if (risk.verdict !== "low_risk") {
               await this.requestAndCheckPackApproval({
@@ -2722,6 +2766,7 @@ export class BrowserAgentControl {
         signal?: AbortSignal;
         isExpired?: () => boolean;
         onApprovalWait?: { start(): void; end(): void };
+        riskVerdict?: PackBrowserActionRiskVerdict;
       },
     ): Promise<string> {
       const actionSignal = options?.signal
@@ -2810,6 +2855,7 @@ export class BrowserAgentControl {
         signal: actionSignal,
         isExpired: options?.isExpired,
         onApprovalWait: options?.onApprovalWait,
+        riskVerdict: options?.riskVerdict,
         ...(extraContext ? { extraContext } : {}),
         execute: async (assertReadyBeforeMutation) => {
           if (action.operation === "CLICK") {
@@ -7000,7 +7046,7 @@ export class BrowserAgentControl {
       invocation: ToolInvocation,
       action: "click" | "type" | "select",
       locator: Locator,
-      execute: () => Promise<void>,
+      execute: (assertReadyBeforeMutation: () => { page: Page; address: string }) => Promise<void>,
       options?: { value?: string; extraContext?: { inputLength?: number } },
     ) => {
       const cachedSnapshot = typeof args.elementId === "string"
@@ -7026,7 +7072,7 @@ export class BrowserAgentControl {
         signal: mergeAbortSignals(this.options.getRequestSignal?.(), invocation?.signal),
         ...(onApprovalWait ? { onApprovalWait } : {}),
         ...(options?.extraContext ? { extraContext: options.extraContext } : {}),
-        execute: async () => execute(),
+        execute: async (assertReadyBeforeMutation) => execute(assertReadyBeforeMutation),
       });
       this.invalidateBrowserElementSnapshot(page);
     };
@@ -7591,14 +7637,21 @@ export class BrowserAgentControl {
           const previousAddress = page.url();
           const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
           const locator = resolved.locator;
+          const stopDeadline = invocation && typeof invocation === "object"
+            ? toolDeadlineStopHooks.get(invocation)
+            : undefined;
           if (expectedOwner?.kind === "pack") {
-            await runPackToolElementAction(page, args, invocation, "click", locator, () =>
-              this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, () =>
-                locator.click({ timeout: actionTimeoutMs }), assertOwner));
+            await runPackToolElementAction(page, args, invocation, "click", locator, (assertReadyBeforeMutation) =>
+              this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
+                assertReadyBeforeMutation();
+                await locator.click({ timeout: actionTimeoutMs });
+                stopDeadline?.();
+              }, assertOwner));
           } else {
             await this.showCursorAt(locator, "click");
             await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
               await locator.click({ timeout: actionTimeoutMs });
+              stopDeadline?.();
             }, assertOwner);
           }
           assertOwner();
@@ -7615,10 +7668,17 @@ export class BrowserAgentControl {
           const textValue = requireString(args.text, "text");
           const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
           const locator = resolved.locator;
+          const stopDeadline = invocation && typeof invocation === "object"
+            ? toolDeadlineStopHooks.get(invocation)
+            : undefined;
           if (expectedOwner?.kind === "pack") {
             await runPackToolElementAction(
               page, args, invocation, "type", locator,
-              () => locator.fill(textValue, { timeout: actionTimeoutMs }),
+              async (assertReadyBeforeMutation) => {
+                assertReadyBeforeMutation();
+                await locator.fill(textValue, { timeout: actionTimeoutMs });
+                stopDeadline?.();
+              },
               { value: textValue, extraContext: { inputLength: textValue.length } },
             );
           } else {
@@ -7632,6 +7692,7 @@ export class BrowserAgentControl {
             }
             await this.showCursorAt(locator, "type");
             await locator.fill(textValue, { timeout: actionTimeoutMs });
+            stopDeadline?.();
           }
           this.currentPage(this.generation, this.browserId!);
           return `Entered text in ${resolved.label}.`;
@@ -7654,15 +7715,23 @@ export class BrowserAgentControl {
           const optionValue = requireText(args.value, "value");
           const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
           const locator = resolved.locator;
+          const stopDeadline = invocation && typeof invocation === "object"
+            ? toolDeadlineStopHooks.get(invocation)
+            : undefined;
           if (expectedOwner?.kind === "pack") {
             await runPackToolElementAction(
               page, args, invocation, "select", locator,
-              () => locator.selectOption(optionValue, { timeout: actionTimeoutMs }).then(() => undefined),
+              async (assertReadyBeforeMutation) => {
+                assertReadyBeforeMutation();
+                await locator.selectOption(optionValue, { timeout: actionTimeoutMs });
+                stopDeadline?.();
+              },
               { value: optionValue },
             );
           } else {
             await this.showCursorAt(locator, "select");
             await locator.selectOption(optionValue, { timeout: actionTimeoutMs });
+            stopDeadline?.();
           }
           return `Selected ${args.value} in ${resolved.label}.`;
         }, this.generation, this.browserId!, ownerGuard, ["value"], expectedOwner),
@@ -7681,6 +7750,9 @@ export class BrowserAgentControl {
         async (page, args, invocation) => {
           const key = requireText(args.key, "key");
           const previousAddress = page.url();
+          const stopDeadline = invocation && typeof invocation === "object"
+            ? toolDeadlineStopHooks.get(invocation)
+            : undefined;
           if (expectedOwner?.kind === "pack") {
             const actionSignal = mergeAbortSignals(
               this.options.getRequestSignal?.(),
@@ -7720,7 +7792,13 @@ export class BrowserAgentControl {
               }
               autoApproved = this.isPackAllSitesActive();
               if (!autoApproved) {
-                const risk = await this.assessPackActionRisk(beforeContext, actionSignal);
+                onApprovalWait?.start();
+                let risk: PackBrowserActionRiskVerdict;
+                try {
+                  risk = await this.assessPackActionRisk(beforeContext, actionSignal);
+                } finally {
+                  onApprovalWait?.end();
+                }
                 assertReadyBeforePress();
                 if (risk.verdict !== "low_risk") {
                   const label = beforeContext.target.label
@@ -7742,6 +7820,7 @@ export class BrowserAgentControl {
               await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
                 assertReadyBeforePress();
                 await page.keyboard.press(key);
+                stopDeadline?.();
               }, assertOwner);
               this.invalidateBrowserElementSnapshot(page);
             } finally {
@@ -7750,6 +7829,7 @@ export class BrowserAgentControl {
           } else {
             await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
               await page.keyboard.press(key);
+              stopDeadline?.();
             }, assertOwner);
           }
           assertOwner();
@@ -8029,10 +8109,12 @@ export class BrowserAgentControl {
               const operation = async (
                 signal: AbortSignal | undefined,
                 onApprovalWait?: { start(): void; end(): void },
+                stopDeadline?: () => void,
               ) => {
                   this.activeToolInvocationSignal = signal;
                   const toolInvocation = withInvocationSignal(invocation, signal);
                   if (onApprovalWait) toolApprovalWaitHooks.set(toolInvocation, onApprovalWait);
+                  if (stopDeadline) toolDeadlineStopHooks.set(toolInvocation, stopDeadline);
                   const execute = () => run(
                     page,
                     args,
@@ -10743,6 +10825,7 @@ function mergeAbortSignals(
 }
 
 const toolApprovalWaitHooks = new WeakMap<object, { start(): void; end(): void }>();
+const toolDeadlineStopHooks = new WeakMap<object, () => void>();
 
 function withInvocationSignal(
   invocation: ToolInvocation,
@@ -10775,12 +10858,14 @@ async function runToolWithDeadline<T>(
   run: (
     signal: AbortSignal | undefined,
     onApprovalWait: { start(): void; end(): void },
+    stopDeadline: () => void,
   ) => Promise<T>,
 ): Promise<T> {
   throwIfAborted(signal, "The browser action was cancelled.");
   const deadlineController = new AbortController();
   const effectiveSignal = mergeAbortSignals(signal, deadlineController.signal);
   let timedOut = false;
+  let deadlineStopped = false;
   let remainingMs = timeoutMs;
   let startedAt = Date.now();
   let pausedAt: number | null = null;
@@ -10802,7 +10887,7 @@ async function runToolWithDeadline<T>(
   const scheduleTimer = () => {
     if (timer) clearTimeout(timer);
     timer = undefined;
-    if (timedOut || effectiveSignal?.aborted) return;
+    if (deadlineStopped || timedOut || effectiveSignal?.aborted) return;
     if (remainingMs <= 0) {
       timedOut = true;
       deadlineController.abort();
@@ -10815,7 +10900,7 @@ async function runToolWithDeadline<T>(
   };
   const onApprovalWait = {
     start: () => {
-      if (pausedAt !== null || timedOut || effectiveSignal?.aborted) return;
+      if (deadlineStopped || pausedAt !== null || timedOut || effectiveSignal?.aborted) return;
       pausedAt = Date.now();
       remainingMs = Math.max(0, remainingMs - Math.max(0, pausedAt - startedAt));
       if (timer) {
@@ -10824,15 +10909,24 @@ async function runToolWithDeadline<T>(
       }
     },
     end: () => {
-      if (pausedAt === null || timedOut || effectiveSignal?.aborted) return;
+      if (deadlineStopped || pausedAt === null || timedOut || effectiveSignal?.aborted) return;
       pausedAt = null;
       startedAt = Date.now();
       scheduleTimer();
     },
   };
+  const stopDeadline = () => {
+    if (deadlineStopped || timedOut || effectiveSignal?.aborted) return;
+    deadlineStopped = true;
+    pausedAt = null;
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
   try {
     scheduleTimer();
-    const operation = Promise.resolve().then(() => run(effectiveSignal, onApprovalWait));
+    const operation = Promise.resolve().then(() => run(effectiveSignal, onApprovalWait, stopDeadline));
     return await Promise.race([operation, cancel]);
   } finally {
     if (timer) clearTimeout(timer);

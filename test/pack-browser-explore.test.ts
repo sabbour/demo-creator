@@ -534,6 +534,7 @@ test("FoundryDecisionClient integrates with buildBrowserExploreTool in active op
             usage: { input_tokens: 10, output_tokens: 1 },
             answers: {
               operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" },
+              risk: { probabilities: { low_risk: 0.95, needs_approval: 0.05 }, choice: "low_risk" },
             },
           }
         : {
@@ -541,6 +542,7 @@ test("FoundryDecisionClient integrates with buildBrowserExploreTool in active op
             usage: { input_tokens: 8, output_tokens: 1 },
             answers: {
               operation: { probabilities: { DONE: 0.96 }, choice: "DONE" },
+              risk: { probabilities: { low_risk: 0.95, needs_approval: 0.05 }, choice: "low_risk" },
             },
           };
       return {
@@ -838,3 +840,49 @@ test("explorePackBrowser passes element state and recentActions, blocks repeated
   assert.deepEqual(toggleAndCheckLog, ["mute:true", "mute:false", "remember:true", "remember:false"]);
   assert.equal(toggleAndCheck.stopped, "done");
 });
+
+test("stepQuestions includes risk question tied to the chosen operation and target and forwards riskVerdict", async () => {
+  let seenQuestions: Record<string, { type: string; instructions: string; criteria?: Record<string, string> }> | undefined;
+  const forwardedVerdicts: Array<unknown> = [];
+  const result = await explorePackBrowser(baseOptions({
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(),
+      executeBrowserElementAction: async (_seen, _action, _owner, opts) => {
+        forwardedVerdicts.push(opts?.riskVerdict);
+        return "acted";
+      },
+    },
+    client: {
+      decide: async (_state, questions) => {
+        if (!seenQuestions) {
+          seenQuestions = questions as unknown as typeof seenQuestions;
+          return {
+            model: "Decision-1",
+            answers: {
+              operation: { probabilities: { CLICK: 0.96 }, choice: "CLICK" },
+              clickTarget: { probabilities: { "1": 0.96 }, choice: "1" },
+              risk: { probabilities: { low_risk: 0.91, needs_approval: 0.09 }, choice: "low_risk" },
+            },
+            usage: {},
+          };
+        }
+        return {
+          model: "Decision-1",
+          answers: {
+            operation: { probabilities: { DONE: 0.98 }, choice: "DONE" },
+            risk: { probabilities: { low_risk: 0.98, needs_approval: 0.02 }, choice: "low_risk" },
+          },
+          usage: {},
+        };
+      },
+    },
+  }));
+  assert.equal(result.stopped, "done");
+  assert.equal(result.acted, true);
+  assert.equal(seenQuestions?.risk?.type, "choice");
+  assert.match(seenQuestions?.risk?.instructions ?? "", /operation and target you choose in this same response/iu);
+  assert.deepEqual(Object.keys(seenQuestions?.risk?.criteria ?? {}), ["low_risk", "needs_approval"]);
+  assert.deepEqual(forwardedVerdicts, [{ verdict: "low_risk", confidence: 0.91 }]);
+});
+

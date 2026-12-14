@@ -9568,9 +9568,16 @@ test("Pack Ask-mode action gate uses Decision-model risk assessment across explo
   cursorHook = null;
   assert.equal(new URL(page.url()).pathname, "/");
 
-  // 8. Full explorePackBrowser + BrowserAgentControl loop proceeds on low_risk and prompts on needs_approval.
+  // 8. Full explorePackBrowser + BrowserAgentControl loop proceeds on low_risk and prompts on needs_approval with one Decision call per step.
   const { explorePackBrowser } = await import("../src/main/pack-browser-explore.js");
   let loopRound = 0;
+  let riskCallsBeforeExplore = 0;
+  const origResolve = nextDecision;
+  let extraRiskCalls = 0;
+  nextDecision = async () => {
+    extraRiskCalls += 1;
+    return origResolve();
+  };
   const exploreLoopResult = await explorePackBrowser({
     goal: "Open Browse equipment",
     mode: "active",
@@ -9582,6 +9589,7 @@ test("Pack Ask-mode action gate uses Decision-model risk assessment across explo
           ...(opts?.signal ? { signal: opts.signal } : {}),
           ...(opts?.isExpired ? { isExpired: opts.isExpired } : {}),
           ...(opts?.onApprovalWait ? { onApprovalWait: opts.onApprovalWait } : {}),
+          ...(opts?.riskVerdict ? { riskVerdict: opts.riskVerdict } : {}),
         }),
     },
     generateText: async () => "unused",
@@ -9591,17 +9599,25 @@ test("Pack Ask-mode action gate uses Decision-model risk assessment across explo
         return loopRound === 1
           ? {
               model: "Decision-1",
-              answers: { operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" } },
+              answers: {
+                operation: { probabilities: { CLICK: 0.95 }, choice: "CLICK" },
+                risk: { probabilities: { low_risk: 0.95, needs_approval: 0.05 }, choice: "low_risk" },
+              },
               usage: {},
             }
           : {
               model: "Decision-1",
-              answers: { operation: { probabilities: { DONE: 0.95 }, choice: "DONE" } },
+              answers: {
+                operation: { probabilities: { DONE: 0.95 }, choice: "DONE" },
+                risk: { probabilities: { low_risk: 0.95, needs_approval: 0.05 }, choice: "low_risk" },
+              },
               usage: {},
             };
       },
     },
   });
+  nextDecision = origResolve;
+  assert.equal(extraRiskCalls, riskCallsBeforeExplore);
   assert.equal(exploreLoopResult.acted, true);
   assert.equal(exploreLoopResult.stopped, "done");
   assert.equal(new URL(page.url()).pathname, "/equipment");
@@ -9963,4 +9979,328 @@ test("browser_press pins actual focused element and rejects identical-looking re
 
   assert.equal(await page.evaluate(() => Number((window as unknown as { __pressCount?: number }).__pressCount ?? 0)), 0);
 });
+
+test("browser_click pauses 5s limit during Decision risk check, stops it once sent, and logs verdict without page content", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+  await page.route("https://workshop.test/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/items/bench") {
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><html><head><title>Workbench</title></head><body><h1>Bench</h1></body></html>",
+      });
+    }
+    return route.fulfill({
+      contentType: "text/html",
+      body: '<!doctype html><html><head><title>Workshop catalog</title></head><body><a id="bench" href="/items/bench">Bench</a></body></html>',
+    });
+  });
+  await page.goto("https://workshop.test/");
+
+  const riskLogs: Array<{
+    action: string;
+    verdict: string;
+    diagnosticReason: string;
+    durationMs: number;
+    confidence?: number;
+  }> = [];
+  const owner = { kind: "pack" as const, id: "issue-38-slow", generation: 1, packScopeKey: "pack:issue-38-slow" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    onPackActionRiskAssessed: (details) => riskLogs.push(details),
+    resolveDecisionClient: () => ({
+      decide: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1_900));
+        return {
+          model: "Decision-1",
+          answers: { risk: { probabilities: { low_risk: 0.92, needs_approval: 0.08 }, choice: "low_risk" } },
+          usage: {},
+        };
+      },
+    }),
+  });
+  await control.approvePackOrigin("https://workshop.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const clickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const result = await (clickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "#bench",
+  });
+  assert.match(String(result), /Clicked #bench/u);
+  assert.equal(new URL(page.url()).pathname, "/items/bench");
+  assert.equal(riskLogs.length, 1);
+  assert.equal(riskLogs[0]?.verdict, "low_risk");
+  assert.equal(riskLogs[0]?.diagnosticReason, "low_risk");
+  assert.ok((riskLogs[0]?.durationMs ?? 0) >= 1_800);
+  assert.equal("page" in (riskLogs[0] as Record<string, unknown>), false);
+  assert.equal("target" in (riskLogs[0] as Record<string, unknown>), false);
+
+  // Target with 0 matches fails fast with clear error in less than 5 seconds.
+  const startedNoMatch = Date.now();
+  const missing = await (clickTool.handler as (args: unknown) => Promise<unknown>)({
+    target: "text=Add equipment",
+  }) as { resultType?: string; textResultForLlm?: string };
+  const elapsedMs = Date.now() - startedNoMatch;
+  assert.equal(missing.resultType, "failure");
+  assert.equal(missing.textResultForLlm, "No element matches. Read browser_snapshot again.");
+  assert.ok(elapsedMs < 5_000);
+  await control.stop();
+});
+
+test("5-second limit ending during element check prevents locator.click from running", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const page = makePage("https://catalog.test/");
+  let clickCount = 0;
+  let evaluateDelayResolve: (() => void) | undefined;
+  let evaluateStarted = false;
+  Object.assign(page.page, {
+    locator: () => ({
+      count: async () => 1,
+      evaluate: async () => {
+        evaluateStarted = true;
+        await new Promise<void>((resolve) => { evaluateDelayResolve = resolve; });
+        return {
+          hasElement: true,
+          tagName: "button",
+          role: "button",
+          rawLabel: "Save",
+          inputType: "",
+          autocomplete: "",
+          hasHref: false,
+          rawHref: "",
+          hrefScheme: "",
+          resolvedOrigin: "",
+          resolvedPathname: "",
+          sameOrigin: false,
+          hasQuery: false,
+          hasFragment: false,
+          insideForm: false,
+          hasInlineHandler: false,
+          disabled: false,
+        };
+      },
+      elementHandle: async () => null,
+      getAttribute: async () => null,
+      boundingBox: async () => ({ x: 10, y: 10, width: 40, height: 20 }),
+      hover: async () => {},
+      click: async () => { clickCount += 1; },
+    }),
+  });
+  const owner = { kind: "pack" as const, id: "issue-38-abort-check", generation: 1, packScopeKey: "pack:issue-38-abort-check" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+    isPackBrowserAllSitesEnabled: () => true,
+  });
+  await control.approvePackOrigin("https://catalog.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const clickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const pending = (clickTool.handler as (args: unknown) => Promise<unknown>)({ target: "#save" }) as Promise<{
+    resultType?: string;
+    textResultForLlm?: string;
+  }>;
+  for (let i = 0; i < 5 && !evaluateStarted; i++) {
+    await Promise.resolve();
+  }
+  t.mock.timers.tick(5_050);
+  evaluateDelayResolve?.();
+  const result = await pending;
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm ?? "", /timed out after 5 seconds/u);
+  assert.equal(clickCount, 0);
+  await control.stop();
+});
+
+test("active browser_explore uses single-call risk across low_risk, needs_approval, low-confidence, Allow all, and Standard fallback", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+  await page.route("https://explore.test/**", (route) => {
+    const url = new URL(route.request().url());
+    return route.fulfill({
+      contentType: "text/html",
+      body: url.pathname === "/next"
+        ? "<!doctype html><html><head><title>Next Page</title></head><body><h1>Next</h1></body></html>"
+        : '<!doctype html><html><head><title>Workshop catalog</title></head><body><a id="go" href="/next">Browse items</a><button id="save">Save</button></body></html>',
+    });
+  });
+  await page.goto("https://explore.test/");
+
+  const prompts: string[] = [];
+  let approvalDecision: "approve-once" | "skip" = "approve-once";
+  let allowAll = false;
+  let fallbackRiskCalls = 0;
+  let driverMode: "decision-1" | "standard" = "decision-1";
+
+  const owner = { kind: "pack" as const, id: "active-explore", generation: 1, packScopeKey: "pack:active-explore" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    isPackBrowserAllSitesEnabled: () => allowAll,
+    resolveDecisionClient: () => {
+      fallbackRiskCalls += 1;
+      return null;
+    },
+    requestComponentActionApproval: async ({ componentAction }) => {
+      prompts.push(componentAction.controlLabel);
+      return { decision: approvalDecision };
+    },
+  });
+  await control.approvePackOrigin("https://explore.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const { buildBrowserExploreTool } = await import("../src/main/pack-browser-explore.js");
+  let nextAnswers: Record<string, unknown> = {};
+  let decisionCalls = 0;
+  const exploreTool = buildBrowserExploreTool({
+    mode: "active",
+    control: {
+      captureBrowserElementSnapshot: () => control.captureBrowserElementSnapshot(owner),
+      executeBrowserElementAction: (snap, act, _o, opts) =>
+        control.executeBrowserElementAction(snap, act, owner, {
+          requireActionApproval: true,
+          isAutoApproveEnabled: () => allowAll,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+          ...(opts?.isExpired ? { isExpired: opts.isExpired } : {}),
+          ...(opts?.onApprovalWait ? { onApprovalWait: opts.onApprovalWait } : {}),
+          ...(opts?.riskVerdict ? { riskVerdict: opts.riskVerdict } : {}),
+        }),
+    },
+    resolveClient: async () => driverMode === "decision-1"
+      ? {
+          modelId: "decision-1",
+          mode: "active",
+          client: {
+            decide: async () => {
+              decisionCalls += 1;
+              if (decisionCalls % 2 === 1) {
+                return { model: "decision-1", answers: nextAnswers as never, usage: {} };
+              }
+              return {
+                model: "decision-1",
+                answers: {
+                  operation: { probabilities: { DONE: 0.99 }, choice: "DONE" },
+                  risk: { probabilities: { low_risk: 0.99, needs_approval: 0.01 }, choice: "low_risk" },
+                },
+                usage: {},
+              };
+            },
+          },
+        }
+      : null,
+    generateText: async () => "unused",
+  });
+
+  // 1. low_risk acts without prompting and makes 0 second risk calls.
+  nextAnswers = {
+    operation: { probabilities: { CLICK: 0.96 }, choice: "CLICK" },
+    clickTarget: { probabilities: { "1": 0.96 }, choice: "1" },
+    risk: { probabilities: { low_risk: 0.90, needs_approval: 0.10 }, choice: "low_risk" },
+  };
+  const lowRiskReply = JSON.parse((await exploreTool.handler!({ goal: "Browse items" }, {
+    sessionId: "s", toolCallId: "t1", toolName: "browser_explore", arguments: {},
+  }) as { textResultForLlm: string }).textResultForLlm);
+  assert.equal(lowRiskReply.acted, true);
+  assert.equal(new URL(page.url()).pathname, "/next");
+  assert.equal(prompts.length, 0);
+  assert.equal(fallbackRiskCalls, 0);
+
+  // Return to start page for next cases.
+  await page.goto("https://explore.test/");
+  decisionCalls = 0;
+
+  // 2. needs_approval shows Approve once prompt.
+  nextAnswers = {
+    operation: { probabilities: { CLICK: 0.96 }, choice: "CLICK" },
+    clickTarget: { probabilities: { "2": 0.96 }, choice: "2" },
+    risk: { probabilities: { low_risk: 0.10, needs_approval: 0.90 }, choice: "needs_approval" },
+  };
+  await exploreTool.handler!({ goal: "Click Save" }, {
+    sessionId: "s", toolCallId: "t2", toolName: "browser_explore", arguments: {},
+  });
+  assert.equal(prompts.length, 1);
+  assert.equal(fallbackRiskCalls, 0);
+
+  // 3. Low-confidence risk verdict also shows Approve once prompt.
+  decisionCalls = 0;
+  nextAnswers = {
+    operation: { probabilities: { CLICK: 0.96 }, choice: "CLICK" },
+    clickTarget: { probabilities: { "2": 0.96 }, choice: "2" },
+    risk: { probabilities: { low_risk: 0.55, needs_approval: 0.45 }, choice: "low_risk" },
+  };
+  await exploreTool.handler!({ goal: "Click Save" }, {
+    sessionId: "s", toolCallId: "t3", toolName: "browser_explore", arguments: {},
+  });
+  assert.equal(prompts.length, 2);
+  assert.equal(fallbackRiskCalls, 0);
+
+  // 4. Allow all skips risk check and prompts.
+  allowAll = true;
+  decisionCalls = 0;
+  nextAnswers = {
+    operation: { probabilities: { CLICK: 0.96 }, choice: "CLICK" },
+    clickTarget: { probabilities: { "2": 0.96 }, choice: "2" },
+    risk: { probabilities: { low_risk: 0.05, needs_approval: 0.95 }, choice: "needs_approval" },
+  };
+  await exploreTool.handler!({ goal: "Click Save" }, {
+    sessionId: "s", toolCallId: "t4", toolName: "browser_explore", arguments: {},
+  });
+  assert.equal(prompts.length, 2);
+  assert.equal(fallbackRiskCalls, 0);
+
+  // 5. Standard driver (Decision-1 not selected) returns Standard fallback without acting.
+  allowAll = false;
+  driverMode = "standard";
+  const standardReply = JSON.parse((await exploreTool.handler!({ goal: "Browse items" }, {
+    sessionId: "s", toolCallId: "t5", toolName: "browser_explore", arguments: {},
+  }) as { textResultForLlm: string }).textResultForLlm);
+  assert.equal(standardReply.acted, false);
+  assert.equal(standardReply.stopped, "blocked");
+  await control.stop();
+});
+
+test("captureBrowserElementSnapshot preserves ordinary page titles and masks sign-in names and emails", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+  let currentTitle = "Workshop catalog";
+  await page.route("https://titles.test/**", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html><html><head><title>${currentTitle}</title></head><body><button>Open</button></body></html>`,
+    }));
+
+  const owner = { kind: "pack" as const, id: "issue-41-titles", generation: 1, packScopeKey: "pack:issue-41-titles" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.approvePackOrigin("https://titles.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  await page.goto("https://titles.test/1");
+  const catalogSnap = await control.captureBrowserElementSnapshot(owner);
+  assert.equal(catalogSnap.title, "Workshop catalog");
+
+  currentTitle = "Signed in as Jane Smith - alice@contoso.com";
+  await page.goto("https://titles.test/2");
+  const maskedSnap = await control.captureBrowserElementSnapshot(owner);
+  assert.doesNotMatch(maskedSnap.title, /Jane Smith/u);
+  assert.doesNotMatch(maskedSnap.title, /alice@contoso\.com/u);
+  await control.stop();
+});
+
 

@@ -1160,13 +1160,23 @@ export class PackCreatorService {
   ): Promise<PackWorkspaceSnapshotV1> {
     this.assertNoOperation("Wait for the current Pack operation before saving a reference.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before saving a reference.");
-    if (this.savingReference || this.snapshot.candidate) {
-      throw new PackCreatorError("stale-identity", "Save references before creating a Pack candidate.");
+    if (this.savingReference) {
+      throw new PackCreatorError("stale-identity", "Wait for the current reference save to finish.");
     }
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack workspace changed before saving the reference.");
     }
     if (this.snapshot.brief.sourceIds.includes(referenceId)) return this.currentSnapshot();
+    const candidate = this.snapshot.candidate;
+    const nextDraftPackage = candidate && this.draftPackage && this.draftPackage.manifest.build.status !== "not-run"
+      ? buildDraftPackage(
+        candidate.output,
+        candidate.candidateId,
+        candidate.revision,
+        this.evidenceMaterials,
+        this.sha256,
+      )
+      : this.draftPackage;
     const savedSnapshot = validatePackWorkspaceSnapshot({
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
@@ -1174,15 +1184,35 @@ export class PackCreatorService {
         ...this.snapshot.brief,
         sourceIds: [...this.snapshot.brief.sourceIds, referenceId],
       }),
+      ...(candidate ? {
+        request: null,
+        plan: null,
+        progress: [],
+        build: null,
+        preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+        findings: [],
+        browser: null,
+        fidelity: [],
+        patternFidelity: [],
+        consumerCheck: null,
+      } : {}),
     }, this.sha256);
     const expected = this.persisted;
     let evidence: Array<PreparedPackEvidenceV1 & { receipt: PackEvidenceReceiptV1 }> = [];
     this.savingReference = true;
     try {
-      evidence = await Promise.all(savedSnapshot.selectedEvidence.map(async (receipt) => ({
-        receipt,
-        ...await this.dependencies.evidenceReader.read(receipt),
-      })));
+      const skipExistingDraftEvidence = Boolean(
+        candidate &&
+        nextDraftPackage?.manifest.schemaVersion === 3 &&
+        this.workspaceSaved &&
+        this.persisted.candidateHash === candidate.contentHash,
+      );
+      evidence = skipExistingDraftEvidence
+        ? []
+        : await Promise.all(savedSnapshot.selectedEvidence.map(async (receipt) => ({
+          receipt,
+          ...await this.dependencies.evidenceReader.read(receipt),
+        })));
       if (!same(binding, this.currentBinding())) {
         throw new PackCreatorError("stale-identity", "The Pack workspace changed before saving the reference.");
       }
@@ -1194,14 +1224,16 @@ export class PackCreatorService {
         expected,
         assertOwnerCurrent,
         evidence,
+        nextDraftPackage,
       );
       this.workspaceSaved = true;
       assertOwnerCurrent?.();
+      if (candidate && nextDraftPackage) this.draftPackage = nextDraftPackage;
       this.persisted = {
         workspaceRevision: savedSnapshot.revision,
-        candidateId: null,
-        candidateRevision: null,
-        candidateHash: null,
+        candidateId: candidate?.candidateId ?? null,
+        candidateRevision: candidate?.revision ?? null,
+        candidateHash: candidate?.contentHash ?? null,
       };
       this.setSnapshot(savedSnapshot);
       this.notifyPersisted();

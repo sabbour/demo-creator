@@ -842,6 +842,45 @@ test("contract errors name the offending field", () => {
     error instanceof PackContractError && error.field === "value.query");
 });
 
+test("references.locator accepts HTTPS and loopback HTTP without credentials, query, or fragment", () => {
+  const receipt: PackEvidenceReceiptV1 = {
+    schemaVersion: 1, evidenceId: "receipt-locator", sourceId: "source-test", assetId: null,
+    representation: "screenshot", filePath: "references/test.png", byteCount: 10, sha256: hash,
+    sourceRevision: 1, captureRevision: 1, locator: { kind: "public-url", value: "http://127.0.0.1:55997/items" },
+    capturedAt: "2026-11-06T00:00:00Z", productBuild: "labelled-offline-test-build", renderProfile: null,
+    redaction: "not-required", review: "reviewed",
+    supplyPurposes: ["local-review"],
+  };
+  const review = {
+    schemaVersion: 1, binding: { workspaceId: "workspace-test", expectedWorkspaceRevision: 1, requestId: "request-test",
+      candidateId: null, expectedCandidateRevision: null, candidateHash: null, browserEpoch: null },
+    briefHash: hash, evidence: [{ evidenceId: receipt.evidenceId, sha256: hash, purpose: "model-context" as const }],
+    modelId: "offline-model-placeholder",
+  };
+  for (const valid of [
+    "http://127.0.0.1:55997/items",
+    "http://localhost:3000/items/bench",
+    "https://example.test/items",
+  ]) {
+    assert.equal(
+      validatePackSendReview(review, [{ ...receipt, review: "reviewed", supplyPurposes: ["model-context"], locator: { kind: "public-url", value: valid } }]).evidence[0]!.evidenceId,
+      receipt.evidenceId,
+    );
+  }
+  for (const invalid of [
+    "http://example.test/items",
+    "http://127.0.0.2:55997/items",
+    "http://user:pass@127.0.0.1:55997/items",
+    "http://127.0.0.1:55997/items?q=1",
+    "http://127.0.0.1:55997/items#top",
+  ]) {
+    assert.throws(
+      () => validatePackSendReview(review, [{ ...receipt, review: "reviewed", supplyPurposes: ["model-context"], locator: { kind: "public-url", value: invalid } }]),
+      (error: unknown) => error instanceof PackContractError && error.field === "references.locator",
+    );
+  }
+});
+
 test("workspace edit/build/save/library requests retain exact expected revisions but grant no authority", () => {
   const workspace = createPackWorkspaceFixtureV1();
   const binding = {

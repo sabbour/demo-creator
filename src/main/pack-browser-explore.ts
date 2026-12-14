@@ -1,5 +1,11 @@
 import type { Tool } from "@microsoft/copilot-sdk";
-import type { BrowserAgentControl, BrowserElementObservation, BrowserElementSnapshot } from "./browser-agent-control.js";
+import {
+  validatePackActionRiskResponse,
+  type BrowserAgentControl,
+  type BrowserElementObservation,
+  type BrowserElementSnapshot,
+  type PackBrowserActionRiskVerdict,
+} from "./browser-agent-control.js";
 import type {
   DecisionAnswer,
   DecisionQuestion,
@@ -122,6 +128,7 @@ export interface PackBrowserExploreOptions {
         signal?: AbortSignal;
         isExpired?: () => boolean;
         onApprovalWait?: { start(): void; end(): void };
+        riskVerdict?: PackBrowserActionRiskVerdict;
       },
     ) => Promise<string>;
   };
@@ -248,6 +255,17 @@ function stepQuestions(snapshot: BrowserElementSnapshot): Record<string, Decisio
     type: "choice",
     instructions: "If the operation is SELECT, choose the observed option id.",
     criteria: targetCriteria(selectTargets, "Observed option"),
+  };
+  questions.risk = {
+    type: "choice",
+    instructions:
+      "Classify whether the operation and target you choose in this same response on the already-approved site are low-risk read-only navigation or require explicit author approval.",
+    criteria: {
+      low_risk:
+        "The chosen operation and target perform ordinary read-only navigation or inspection on the approved site without submitting forms, modifying or selecting data, downloading files, leaving the site, or risking unintended changes.",
+      needs_approval:
+        "The chosen operation and target submit or modify form, input, or selection state, run scripts or side-effect controls, download files, leave the site, perform sensitive or destructive operations, or have uncertain consequences.",
+    },
   };
   return questions;
 }
@@ -492,6 +510,7 @@ export async function explorePackBrowser(
         );
       }
       let actionOutcome: string;
+      const riskVerdict = validatePackActionRiskResponse(decision);
       try {
         actionOutcome = await options.control.executeBrowserElementAction(
           snapshot,
@@ -501,7 +520,7 @@ export async function explorePackBrowser(
               ? { operation: "SELECT", targetId: target.value }
               : { operation: "CLICK", targetId: target.value },
           undefined,
-          { signal: signals, isExpired: () => remaining(deadline, now) <= 0, onApprovalWait },
+          { signal: signals, isExpired: () => remaining(deadline, now) <= 0, onApprovalWait, riskVerdict },
         );
       } catch (error) {
         if (options.signal?.aborted) {

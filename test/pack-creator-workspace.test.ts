@@ -214,6 +214,13 @@ function createHarness(
     saveReference: async (workspaceId: string, referenceId: string, address: string) => {
       references.set(`${workspaceId}:${referenceId}`, address);
     },
+    saveReferenceAndBrief: async (
+      snapshot: PackWorkspaceSnapshotV1,
+      referenceId: string,
+      address: string,
+    ) => {
+      references.set(`${snapshot.workspaceId}:${referenceId}`, address);
+    },
     listReferences: async (workspaceId: string) => [...references]
       .filter(([key]) => key.startsWith(`${workspaceId}:`))
       .map(([key, url]) => ({ referenceId: key.slice(workspaceId.length + 1), url })),
@@ -7916,7 +7923,7 @@ test("browser capture rejects a different owner generation and clears its bytes"
   await harness.store.saveReference(created.workspaceId, "source-main", "https://example.test/");
   await assert.rejects(
     harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
-    /capture changed or is not from an allowed source/i,
+    /browser owner changed/i,
   );
   assert.deepEqual(captured.png, new Uint8Array(captured.png.length));
   assert.deepEqual(harness.service.listEvidence(harness.window), []);
@@ -7948,12 +7955,204 @@ test("browser capture matches a saved reference by origin and path across hash r
   url = "https://example.test/other#view/resources";
   await assert.rejects(
     harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
-    /capture changed or is not from an allowed source/i,
+    /site is not approved/i,
   );
   url = "https://other.example.test/#view/resources";
   await assert.rejects(
     harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
-    /capture changed or is not from an allowed source/i,
+    /site is not approved/i,
+  );
+});
+
+test("browser capture binds same-origin navigation on an approved site to each path's own reference", async () => {
+  const browserId = "11111111-1111-4111-8111-111111111111";
+  let url = "http://127.0.0.1:55997/items";
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => ({
+      ...makeBrowserCapture(browserId),
+      origin: { kind: "public-web" as const, url },
+    }),
+    realpathSync("."),
+    () => ({ width: 1, height: 1 }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      isOriginApprovedForPack: (_window, targetUrl, _packScopeKey) =>
+        new URL(targetUrl).origin === "http://127.0.0.1:55997",
+    },
+  );
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(created.workspaceId, "source-main", "http://127.0.0.1:55997/");
+
+  const capturedReceipts = [];
+  for (const target of [
+    { url: "http://127.0.0.1:55997/items?view=grid#top", locator: "http://127.0.0.1:55997/items" },
+    { url: "http://127.0.0.1:55997/items/bench", locator: "http://127.0.0.1:55997/items/bench" },
+    { url: "http://127.0.0.1:55997/items/new", locator: "http://127.0.0.1:55997/items/new" },
+  ]) {
+    url = target.url;
+    const current = harness.service.currentSnapshot(harness.window)!;
+    const preview = await harness.service.captureBrowserEvidence(
+      harness.window,
+      makeCaptureRequest(current, browserId),
+    );
+    assert.notEqual(preview.referenceId, "source-main");
+    assert.equal((preview.provenance as { url?: string }).url, target.url);
+    const reviewed = harness.service.reviewBrowserEvidence(harness.window, {
+      schemaVersion: 1,
+      binding: preview.binding,
+      captureId: preview.captureId,
+      sha256: preview.sha256,
+      contentReviewed: true,
+      redaction: "reviewed",
+      redactedBytes: new Uint8Array(preview.bytes),
+      allowModelContext: false,
+    });
+    assert.equal(reviewed.receipt.sourceId, preview.referenceId);
+    assert.deepEqual(reviewed.receipt.locator, { kind: "public-url", value: target.locator });
+    capturedReceipts.push(reviewed.receipt);
+  }
+
+  assert.equal(new Set(capturedReceipts.map((receipt) => receipt.sourceId)).size, 3);
+  const afterSnapshot = harness.service.currentSnapshot(harness.window)!;
+  assert.equal(afterSnapshot.brief.sourceIds.length, 4);
+
+  // Re-capturing /items reuses the existing /items reference instead of adding a duplicate.
+  url = "http://127.0.0.1:55997/items";
+  const repeat = await harness.service.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(afterSnapshot, browserId),
+  );
+  assert.equal(repeat.referenceId, capturedReceipts[0]!.sourceId);
+  assert.equal(harness.service.currentSnapshot(harness.window)!.brief.sourceIds.length, 4);
+});
+
+test("browser capture rejects unapproved site and tampered image with specific check errors", async () => {
+  const browserId = "11111111-1111-4111-8111-111111111111";
+  let captureOverride: Partial<ReferenceBrowserCapture> = {
+    origin: { kind: "public-web", url: "http://127.0.0.1:55997/items" },
+  };
+  let approved = false;
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => ({ ...makeBrowserCapture(browserId), ...captureOverride }),
+    realpathSync("."),
+    () => ({ width: 1, height: 1 }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { isOriginApprovedForPack: () => approved },
+  );
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(created.workspaceId, "source-main", "http://127.0.0.1:55997/");
+
+  await assert.rejects(
+    harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
+    /site is not approved/i,
+  );
+
+  approved = true;
+  captureOverride = {
+    origin: { kind: "public-web", url: "http://127.0.0.1:55997/" },
+    sha256: "0".repeat(64),
+  };
+  await assert.rejects(
+    harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
+    /image integrity/i,
+  );
+});
+
+test("browser capture with an existing candidate binds a new same-origin reference and marks the build stale", async () => {
+  const browserId = "11111111-1111-4111-8111-111111111111";
+  let captureOverride: Partial<ReferenceBrowserCapture> = {
+    origin: { kind: "public-web", url: "http://127.0.0.1:55997/" },
+  };
+  let approved = true;
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => ({ ...makeBrowserCapture(browserId), ...captureOverride }),
+    realpathSync("."),
+    () => ({ width: 1, height: 1 }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { isOriginApprovedForPack: (_window, targetUrl, _scopeKey) => approved && new URL(targetUrl).origin === "http://127.0.0.1:55997" },
+  );
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(created.workspaceId, "source-main", "http://127.0.0.1:55997/");
+  const homePreview = await harness.service.captureBrowserEvidence(
+    harness.window, makeCaptureRequest(created, browserId));
+  const homeEvidence = harness.service.reviewBrowserEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: homePreview.binding,
+    captureId: homePreview.captureId,
+    sha256: homePreview.sha256,
+    contentReviewed: true,
+    redaction: "reviewed",
+    redactedBytes: new Uint8Array(homePreview.bytes),
+    allowModelContext: false,
+  });
+  const withEvidence = harness.service["openWorkspaces"].get(harness.window)!.service.attachDraftEvidence(
+    homeEvidence.receipt,
+    { bytes: new Uint8Array(homePreview.bytes), mimeType: "image/png" },
+    makeBinding(harness.service.currentSnapshot(harness.window)!),
+  );
+  const baseCandidate = makeCandidate(withEvidence);
+  const candidate = {
+    ...baseCandidate,
+    selectedEvidenceIds: [homeEvidence.receipt.evidenceId],
+    components: baseCandidate.components.map((component, index) =>
+      index === 0 ? { ...component, evidenceIds: [homeEvidence.receipt.evidenceId] } : component),
+  };
+  const withCandidate = harness.service["openWorkspaces"].get(harness.window)!.service.replaceCandidate(
+    candidate, makeBinding(withEvidence));
+  const originalOutputJson = JSON.stringify(withCandidate.candidate!.output);
+
+  captureOverride = { origin: { kind: "public-web", url: "http://127.0.0.1:55997/items" } };
+  const itemsPreview = await harness.service.captureBrowserEvidence(
+    harness.window, makeCaptureRequest(withCandidate, browserId));
+  assert.notEqual(itemsPreview.referenceId, "source-main");
+
+  const updated = harness.service.currentSnapshot(harness.window)!;
+  assert.ok(updated.brief.sourceIds.includes(itemsPreview.referenceId));
+  assert.equal(updated.build, null);
+  assert.equal(updated.preview.status, "not-run");
+  assert.equal(JSON.stringify(updated.candidate!.output), originalOutputJson);
+
+  captureOverride = {
+    origin: { kind: "public-web", url: "http://127.0.0.1:55997/items/new" },
+    ownerGeneration: 2,
+  };
+  await assert.rejects(
+    harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(updated, browserId)),
+    /browser owner changed/i,
+  );
+
+  approved = false;
+  captureOverride = { origin: { kind: "public-web", url: "http://127.0.0.1:55997/items/new" } };
+  await assert.rejects(
+    harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(updated, browserId)),
+    /site is not approved/i,
   );
 });
 

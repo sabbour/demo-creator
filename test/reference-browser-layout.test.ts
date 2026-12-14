@@ -3,6 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { chromium } from "playwright-core";
 import {
   browserPageArea,
   browserStatusRowHeight,
@@ -205,10 +206,6 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(renderer, /statusBar\.append\(createViewportMenu\(props\)\)/);
   assert.match(styles, /\.reference-browser-status-bar\s*\{[^}]*height:\s*32px;[^}]*min-height:\s*32px/s);
   assert.match(styles, /\.reference-browser-status-bar\.is-agent-driving\s*\{[^}]*background:\s*var\(--colorBrandBackground2\)/s);
-  assert.match(styles, /\.reference-browser-status-bar\s*\{[^}]*flex-wrap:\s*nowrap;/s);
-  assert.match(styles, /\.reference-browser-driver-label\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*180px;[^}]*flex:\s*1 1 180px;/s);
-  assert.match(styles, /\.reference-browser-systemone\s*\{[^}]*flex:\s*0 0 auto;[^}]*white-space:\s*nowrap;/s);
-  assert.match(styles, /@container browser-status \(max-width:\s*420px\)[\s\S]*?\.reference-browser-driver-icon\s*\{[^}]*display:\s*none;/s);
   assert.match(renderer, /\(props\.agentState\.tabs\?\.length \?\? 0\) > 1/);
   assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*display:\s*flex;[^}]*height:\s*24px/s);
   assert.match(styles, /html,\s*body\s*\{[^}]*overflow:\s*hidden/s);
@@ -856,6 +853,85 @@ test("the shared pane opens under the active Project or Pack owner", async () =>
   assert.equal(context.m1dReferenceBrowserState?.browserId, "browser-2");
 });
 
+test("the Pack browser footer keeps status and SystemOne visible at wide and narrow widths", async () => {
+  const styles = await readFile("src/renderer/styles.css", "utf8");
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent(`<!doctype html><html><head><style>${styles}</style></head>
+      <body>
+        <div id="status" class="reference-browser-status-bar is-agent-driving" style="width:640px">
+          <div class="reference-browser-driver">
+            <span class="reference-browser-driver-icon"></span>
+            <span id="label" class="reference-browser-driver-label">Agent is selecting on the page</span>
+          </div>
+          <span id="systemone" class="reference-browser-systemone is-enabled">SystemOne · Enabled</span>
+          <button id="takeover" class="button button-quiet reference-browser-driver-action">Take over</button>
+        </div>
+      </body></html>`);
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+
+    const measure = async () => page.evaluate(() => {
+      const status = document.querySelector<HTMLElement>("#status")!;
+      const label = document.querySelector<HTMLElement>("#label")!;
+      const systemOne = document.querySelector<HTMLElement>("#systemone")!;
+      const takeOver = document.querySelector<HTMLElement>("#takeover")!;
+      const rect = (element: HTMLElement) => element.getBoundingClientRect();
+      const statusRect = rect(status);
+      const systemRect = rect(systemOne);
+      const takeOverRect = rect(takeOver);
+      const labelRect = rect(label);
+      const systemStyle = getComputedStyle(systemOne);
+      const labelStyle = getComputedStyle(label);
+      return {
+        statusHeight: statusRect.height,
+        statusScrollHeight: status.scrollHeight,
+        statusClientHeight: status.clientHeight,
+        labelText: label.textContent,
+        labelWidth: labelRect.width,
+        labelClientWidth: label.clientWidth,
+        labelScrollWidth: label.scrollWidth,
+        labelTextOverflow: labelStyle.textOverflow,
+        labelWhiteSpace: labelStyle.whiteSpace,
+        labelFullyVisible: labelRect.left >= statusRect.left &&
+          labelRect.right <= statusRect.right &&
+          label.scrollWidth <= label.clientWidth,
+        systemOneFullyVisible: systemRect.left >= statusRect.left &&
+          systemRect.right <= statusRect.right &&
+          systemOne.scrollWidth <= systemOne.clientWidth,
+        takeOverFullyVisible: takeOverRect.left >= statusRect.left &&
+          takeOverRect.right <= statusRect.right &&
+          takeOver.scrollWidth <= takeOver.clientWidth,
+        systemOneWhiteSpace: systemStyle.whiteSpace,
+      };
+    });
+
+    const wide = await measure();
+    assert.equal(wide.statusHeight, 32);
+    assert.equal(wide.statusScrollHeight <= wide.statusClientHeight, true);
+    assert.equal(wide.labelText, "Agent is selecting on the page");
+    assert.equal(wide.labelFullyVisible, true);
+    assert.equal(wide.systemOneFullyVisible, true);
+    assert.equal(wide.takeOverFullyVisible, true);
+    assert.equal(wide.labelTextOverflow, "ellipsis");
+    assert.equal(wide.labelWhiteSpace, "nowrap");
+    assert.equal(wide.systemOneWhiteSpace, "nowrap");
+
+    await page.locator("#status").evaluate((element) => {
+      (element as HTMLElement).style.width = "360px";
+    });
+    const narrow = await measure();
+    assert.equal(narrow.statusHeight, 32);
+    assert.equal(narrow.statusScrollHeight <= narrow.statusClientHeight, true);
+    assert.equal(narrow.labelScrollWidth > narrow.labelClientWidth, true);
+    assert.equal(narrow.labelTextOverflow, "ellipsis");
+    assert.equal(narrow.systemOneFullyVisible, true);
+    assert.equal(narrow.takeOverFullyVisible, true);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("the browser status bar exposes the driver and share action", async () => {
   const source = await readFile("src/renderer/browser-canvas.ts", "utf8");
   const file = ts.createSourceFile("browser-canvas.ts", source, ts.ScriptTarget.Latest, true);
@@ -871,6 +947,7 @@ test("the browser status bar exposes the driver and share action", async () => {
     attributes = new Map<string, string>();
     className = "";
     label = "";
+    title = "";
     disabled = false;
     hidden = false;
     id = "";

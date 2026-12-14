@@ -78,6 +78,17 @@ function createService(options: {
     async saveDraft(next: PackWorkspaceSnapshotV1, draft: unknown, expected: unknown) {
       saved.push({ snapshot: next, draft, expected });
     },
+    async saveReferenceAndBrief(
+      next: PackWorkspaceSnapshotV1,
+      _referenceId: string,
+      _address: string,
+      expected: unknown,
+      _assertOwnerCurrent?: () => void,
+      _evidence?: unknown,
+      draft?: unknown,
+    ) {
+      saved.push({ snapshot: next, draft, expected });
+    },
   } as unknown as PackStore);
   const service = new PackCreatorService(snapshot, {
     model,
@@ -778,4 +789,26 @@ test("replaceCandidate infers selectedAssetIds and pack-asset receipt references
     }, makeBinding(updated)),
     /Unknown link "fabricated-asset"/u,
   );
+});
+
+test("saveReference with an existing candidate adds the reference, clears stale build state, and preserves candidate output", async () => {
+  const workspace = makeWorkspace();
+  const { service, saved } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  const originalOutput = JSON.stringify(generated.candidate!.output);
+
+  const updated = await service.saveReference(
+    "reference-items",
+    "http://127.0.0.1:55997/items",
+    makeBinding(generated),
+  );
+  assert.ok(updated.brief.sourceIds.includes("reference-items"));
+  assert.equal(updated.build, null);
+  assert.equal(updated.preview.status, "not-run");
+  assert.equal(JSON.stringify(updated.candidate!.output), originalOutput);
+  assert.ok(saved.at(-1)?.draft, "saving a reference with a candidate persists through the draft path");
 });

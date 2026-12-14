@@ -161,8 +161,11 @@ function validateReceiptMetadata(
   if (receipt.locator.kind === "public-url") {
     let url: URL;
     try { url = new URL(receipt.locator.value); } catch { throw new PackContractError("references.locator", "Invalid public URL."); }
-    requireThat(url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash,
-      "references.locator", "Use a sanitized HTTPS locator without credentials, query, or fragment.");
+    const isLocalHttpOrigin = url.protocol === "http:" &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1");
+    requireThat((url.protocol === "https:" || isLocalHttpOrigin) &&
+      !url.username && !url.password && !url.search && !url.hash,
+      "references.locator", "Use a sanitized HTTPS or loopback HTTP locator without credentials, query, or fragment.");
   }
   unique(receipt.supplyPurposes, "references.supplyPurposes");
   if (receipt.assetId !== null) requireThat(hasAssetPurpose(receipt, draftLocalReview),

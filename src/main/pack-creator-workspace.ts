@@ -5469,7 +5469,7 @@ export class PackCreatorWorkspaceService {
                 ...(input.stateId ? { stateId: input.stateId } : {}),
               });
               attemptedCapture = {
-                binding: workspaceBinding(snapshot),
+                binding: image.binding,
                 captureId: image.captureId,
               };
               assertNotStopped();
@@ -10668,35 +10668,91 @@ export class PackCreatorWorkspaceService {
       const current = this.requireWorkspace(window);
       const currentSnapshot = current.service.currentSnapshot();
       const currentOwner = this.requireBrowserOwner(window, currentSnapshot.workspaceId, currentSnapshot.revision);
+      if (current !== workspace || !sameBinding(request.binding, workspaceBinding(currentSnapshot))) {
+        throw new Error("The Pack workspace binding changed during browser capture.");
+      }
+      if (currentOwner.ownerGeneration !== owner.ownerGeneration ||
+          captured.ownerGeneration !== owner.ownerGeneration) {
+        throw new Error("The Pack browser owner changed during capture.");
+      }
+      if (captured.browserId !== request.browserId) {
+        throw new Error("The Pack browser tab binding changed during capture.");
+      }
+      if (!Number.isSafeInteger(captured.pixelWidth) || !Number.isSafeInteger(captured.pixelHeight) ||
+          !(captured.png instanceof Uint8Array) || captured.png.byteLength === 0 ||
+          captured.png.byteLength > 8 * 1024 * 1024 || sha256(captured.png) !== captured.sha256) {
+        throw new Error("The Pack browser capture failed image integrity checks.");
+      }
       const savedReferenceUrl = await this.options.store.resolveReference(snapshot.workspaceId, request.referenceId);
+      if (!savedReferenceUrl) {
+        throw new Error("The Pack reference binding could not be resolved.");
+      }
       const validOrigin = captured.origin.kind === "synthetic-fixture"
         ? captured.origin.fixtureId === "synthetic-reference"
         : captured.origin.kind === "public-web" && isAllowedPublicReferenceUrl(captured.origin.url);
-      if (current !== workspace || !sameBinding(request.binding, workspaceBinding(currentSnapshot)) ||
-          currentOwner.ownerGeneration !== owner.ownerGeneration ||
-          captured.ownerGeneration !== owner.ownerGeneration ||
-          captured.browserId !== request.browserId ||
-          !savedReferenceUrl ||
-          (captured.origin.kind === "public-web" &&
-            !this.isSameReferencePage(window, savedReferenceUrl, captured.origin.url)) ||
-          !validOrigin ||
-          !Number.isSafeInteger(captured.pixelWidth) || !Number.isSafeInteger(captured.pixelHeight) ||
-          !(captured.png instanceof Uint8Array) || captured.png.byteLength === 0 ||
-          captured.png.byteLength > 8 * 1024 * 1024 || sha256(captured.png) !== captured.sha256) {
-        throw new Error("The Pack browser capture changed or is not from an allowed source.");
+      if (!validOrigin) {
+        throw new Error("The Pack browser capture is not from an allowed source.");
+      }
+      let resolvedReferenceId = request.referenceId;
+      let effectiveBinding = request.binding;
+      if (captured.origin.kind === "public-web" &&
+          !this.isSameReferencePage(window, savedReferenceUrl, captured.origin.url)) {
+        let saved: URL;
+        let currentUrl: URL;
+        try {
+          saved = new URL(savedReferenceUrl);
+          currentUrl = new URL(captured.origin.url);
+        } catch {
+          throw new Error("The Pack browser capture is not from an allowed source.");
+        }
+        if (saved.origin !== currentUrl.origin) {
+          throw new Error("The Pack browser capture site is not approved for this reference.");
+        }
+        const scopeKey = owner.packScopeKey ??
+          (owner.kind === "pack-workspace" ? `pack:${owner.workspaceId}` : undefined);
+        if (!this.isPackOriginApproved(window, currentUrl.origin, scopeKey)) {
+          throw new Error("The Pack browser capture site is not approved for this page.");
+        }
+        const trimPath = (value: string) => value.replace(/\/+$/u, "") || "/";
+        const targetPath = trimPath(currentUrl.pathname);
+        const existingReferences = await this.options.store.listReferences(currentSnapshot.workspaceId);
+        const matchingReference = existingReferences.find((reference) => {
+          if (!currentSnapshot.brief.sourceIds.includes(reference.referenceId)) return false;
+          try {
+            const parsed = new URL(reference.url);
+            return parsed.origin === currentUrl.origin && trimPath(parsed.pathname) === targetPath;
+          } catch {
+            return false;
+          }
+        });
+        if (matchingReference) {
+          resolvedReferenceId = matchingReference.referenceId;
+        } else {
+          const newReferenceId = `reference-${randomUUID()}`;
+          const locatorUrl = referenceLocatorUrl(captured.origin.url);
+          const preSaveBinding = workspaceBinding(currentSnapshot);
+          const updatedSnapshot = await workspace.service.saveReference(
+            newReferenceId,
+            locatorUrl,
+            preSaveBinding,
+            () => this.assertSaveOwnerCurrent(window, workspace, preSaveBinding),
+          );
+          resolvedReferenceId = newReferenceId;
+          effectiveBinding = workspaceBinding(updatedSnapshot);
+        }
       }
       const provenance = {
         kind: captured.origin.kind === "synthetic-fixture"
           ? "synthetic-browser-fixture"
           : "public-web",
         workspaceId: snapshot.workspaceId,
-        workspaceRevision: snapshot.revision,
+        workspaceRevision: effectiveBinding.expectedWorkspaceRevision,
         workspaceGeneration: owner.ownerGeneration,
         browserId: captured.browserId,
         browserOwnerGeneration: captured.ownerGeneration,
         navigationGeneration: captured.navigationGeneration,
         captureContext: {
-          referenceId: request.referenceId,
+          referenceId: resolvedReferenceId,
           surfaceId: request.surfaceId,
           profileId: request.profileId,
           stateDescription: request.stateDescription,
@@ -10708,9 +10764,9 @@ export class PackCreatorWorkspaceService {
       };
       const capture = packBrowserCapturePreviewSchemaV1.parse({
         schemaVersion: 1,
-        binding: request.binding,
+        binding: effectiveBinding,
         captureId: `capture-${randomUUID()}`,
-        referenceId: request.referenceId,
+        referenceId: resolvedReferenceId,
         surfaceId: request.surfaceId,
         profileId: request.profileId,
         stateDescription: request.stateDescription,
@@ -10732,9 +10788,10 @@ export class PackCreatorWorkspaceService {
         capture.bytes.fill(0);
         throw new Error("The Pack workspace has too much unreviewed browser capture data.");
       }
-      pending.set(capture.captureId, { binding: request.binding, capture });
+      pending.set(capture.captureId, { binding: effectiveBinding, capture });
       for (const [priorCaptureId, prior] of pending) {
-        if (priorCaptureId !== capture.captureId && sameBinding(prior.binding, request.binding)) {
+        if (priorCaptureId !== capture.captureId &&
+            prior.binding.workspaceId === effectiveBinding.workspaceId) {
           void this.markCaptureChoiceStale(
             window, priorCaptureId, "The capture was replaced.").catch(() => undefined);
         }

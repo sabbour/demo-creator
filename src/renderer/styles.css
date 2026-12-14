@@ -6527,8 +6527,7 @@ summary:focus-visible {
 
 .reference-browser-driver-label {
   min-width: 0;
-  max-width: 180px;
-  flex: 1 1 180px;
+  flex: 1 1 auto;
   font-weight: var(--fontWeightSemibold);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -10023,10 +10022,6 @@ svg.empty-state-icon {
     display: none;
   }
 
-  .reference-browser-driver-label {
-    max-width: 110px;
-  }
-
   .reference-browser-progress {
     width: 40px;
     flex-basis: 40px;
@@ -10040,10 +10035,6 @@ svg.empty-state-icon {
 
   .reference-browser-viewport-scale {
     display: none;
-  }
-
-  .reference-browser-driver-label {
-    max-width: 52px;
   }
 
   .reference-browser-progress {

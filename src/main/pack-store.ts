@@ -478,14 +478,22 @@ export class PackStore {
     expected: PackStoreExpectedV1,
     assertOwnerCurrent?: () => void,
     evidenceValue: readonly PackStoredEvidenceV1[] = [],
+    draftPackage?: PackDraftPackageV1 | null,
   ): Promise<void> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
-    if (snapshot.candidate || !snapshot.brief.sourceIds.includes(referenceId)) {
+    if (!snapshot.brief.sourceIds.includes(referenceId)) {
       throw new Error("The new Pack reference is not part of the saved brief.");
+    }
+    if (snapshot.candidate) {
+      if (!draftPackage) throw new Error("A current Pack draft package is required.");
+      this.validateDraft(snapshot, draftPackage);
     }
     packIdSchema.parse(referenceId);
     const url = parseReferenceAddress(address);
-    const evidence = this.serializeEvidence(evidenceValue, snapshot.selectedEvidence);
+    const shouldSerializeNonStrict = Boolean(snapshot.candidate && draftPackage?.manifest.schemaVersion === 3);
+    const evidence = snapshot.candidate && draftPackage?.manifest.schemaVersion === 3 && !evidenceValue.length
+      ? []
+      : this.serializeEvidence(evidenceValue, snapshot.selectedEvidence, !shouldSerializeNonStrict);
     if (this.savingWorkspaces.has(snapshot.workspaceId)) {
       throw new Error("Another Pack save is in progress. Try again after it completes.");
     }
@@ -499,7 +507,11 @@ export class PackStore {
       await this.ensureDirectory(directory);
       await this.atomicWrite(referencePath, Buffer.from(JSON.stringify({ referenceId, url }), "utf8"), false, assertOwnerCurrent);
       referenceCreated = true;
-      await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent);
+      if (snapshot.candidate && draftPackage) {
+        await this.commitDraft(snapshot, draftPackage, expected, evidence, assertOwnerCurrent);
+      } else {
+        await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent);
+      }
     } catch (error) {
       if (referenceCreated) await this.fileSystem.unlink(referencePath).catch(() => undefined);
       throw error;

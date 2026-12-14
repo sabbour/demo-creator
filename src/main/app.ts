@@ -747,10 +747,11 @@ copilot.setBrowserToolsProvider((taskName) => {
             ...(options?.signal ? { signal: options.signal } : {}),
             ...(options?.isExpired ? { isExpired: options.isExpired } : {}),
             ...(options?.onApprovalWait ? { onApprovalWait: options.onApprovalWait } : {}),
+            ...(options?.riskVerdict ? { riskVerdict: options.riskVerdict } : {}),
           }),
       },
       signal: () => copilot.currentRequestSignal(),
-      mode: "shadow",
+      mode: "active",
       scroll: async (direction) => {
         await control.scrollBrowserPage(direction, owner);
       },
@@ -2020,6 +2021,9 @@ function createWindow(): void {
     },
     onPageDiagnostic: ({ event, ...details }) => {
       void copilot.recordLifecycle(`browser-page-${event}`, details).catch(() => undefined);
+    },
+    onPackActionRiskAssessed: (details) => {
+      void copilot.recordLifecycle("pack-browser-action-risk", details).catch(() => undefined);
     },
     inventoryDirectory: (owner) =>
       owner.id.startsWith("icon-workspace-")
