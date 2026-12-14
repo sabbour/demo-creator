@@ -7,6 +7,7 @@ import { packIdSchema } from "./packs.js";
 import {
   packChoiceCardSchemaV1,
   packChoiceSpecSchemaV1,
+  packChatPackReferenceSchemaV1,
   packIconAcquisitionChangeSchemaV2,
 } from "./pack-chat.js";
 
@@ -49,6 +50,7 @@ const packIntakeMessageSchemaV1 = z.strictObject({
   a2uiSurface: packIntakeA2UISurfaceSchemaV1.optional(),
   a2uiUnavailable: z.boolean().optional(),
   choice: packChoiceCardSchemaV1.optional(),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional(),
 });
 export type PackIntakeMessageV1 = z.infer<typeof packIntakeMessageSchemaV1>;
 
@@ -58,6 +60,7 @@ export const packIntakeStateSchemaV1 = z.strictObject({
   kind: z.enum(["components", "icons"]),
   revision: z.number().int().nonnegative(),
   draft: z.string().max(16_384),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional().default([]),
   scope: packIntakeScopeSchemaV1,
   confirmedScopeFields: z.array(
     z.enum(["productName", "surfaces", "references", "version", "intendedContents"]),
@@ -114,6 +117,7 @@ export const packIntakePrepareRequestSchemaV1 = z.strictObject({
   modelId: packIdSchema,
   preserveDraft: z.boolean().optional(),
   mode: packChatExecutionModeSchema.optional(),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional(),
 });
 export type PackIntakePrepareRequestV1 = z.infer<typeof packIntakePrepareRequestSchemaV1>;
 
@@ -126,6 +130,7 @@ export const packIntakeReviewSchemaV1 = z.strictObject({
   modelId: packIdSchema,
   contextSummary: z.string().min(1).max(2048),
   prompt: z.string().min(1).max(128 * 1024),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional().default([]),
 });
 export type PackIntakeReviewV1 = z.infer<typeof packIntakeReviewSchemaV1>;
 
@@ -187,6 +192,7 @@ export function createPackIntakeState(
     kind,
     revision: 0,
     draft: "",
+    packReferences: [],
     scope: {
       productName: "",
       surfaces: [],

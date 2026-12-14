@@ -283,6 +283,8 @@ function intakeSaveHarness(options: {
     chatMessageInput: { value: "" },
     packScreen: true,
     packChatNotice: "",
+    packChatComposerTarget: null,
+    packChatComposerTargetKey: () => "intake",
     renderChatPanel: () => {},
   };
   const actions = runInNewContext(`${code}; ({queuePackChatDraftSave, flushPackChatDraft, savePackIntakeForReturn})`,
@@ -2295,6 +2297,77 @@ test("Pack intake Send uses the scope revision saved by the Canvas flush", async
     modelId: "model-live",
   }]);
   assert.equal(context.chatMessageInput.value, "");
+});
+
+test("Pack intake Send retains selected Pack references through draft and prepare", async () => {
+  const hash = "a".repeat(64);
+  const mention = {
+    kind: "pack" as const,
+    packId: "selected-icons",
+    version: "1.0.0",
+    contentHash: hash,
+    packName: "Selected Icons",
+    label: "Selected Icons @ 1.0.0",
+    packKind: "icon-collection" as const,
+    start: 4,
+    end: 28,
+  };
+  const sentDrafts: unknown[][] = [];
+  const prepared: unknown[] = [];
+  const intake = { intakeId: "intake", revision: 1, draft: "Use @Selected Icons @ 1.0.0" };
+  const context = {
+    window: {
+      clearTimeout: () => {},
+      demoCreator: {
+        savePackIntakeDraft: async (...args: unknown[]) => {
+          sentDrafts.push(args);
+          return { ...intake, draft: args[1], packReferences: args[2] };
+        },
+        preparePackIntake: async (request: unknown) => {
+          prepared.push(request);
+          return { reviewId: "review", intakeId: "intake", revision: 2,
+            message: (request as { message: string }).message, modelId: "model-live" };
+        },
+        getPackIntake: async () => intake,
+        sendPackIntake: async () => intake,
+      },
+    },
+    packIntakeState: intake,
+    packChatWorkspaceSnapshot: null,
+    packChatBusy: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    packChatDraftSaveTimer: null,
+    packIntakeReview: null,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    packChatNotice: "",
+    chatMessageInput: { value: intake.draft },
+    chatMentions: [mention],
+    composerValueBeforeInput: intake.draft,
+    resizeChatComposer: () => {},
+    renderChatPanel: () => {},
+    disposePackCreator: { flushCanvasEdits: async () => true, refresh: () => {} },
+    getPackBrowserMessageError: () => null,
+    packMessageBrowserContext: () => "",
+    currentPackReferences: () => [{
+      packId: mention.packId, version: mention.version, contentHash: hash,
+      name: mention.packName, label: mention.label, kind: mention.packKind,
+      start: mention.start, end: mention.end,
+    }],
+    rendererErrorText,
+    queueChatHistoryBottom: () => {},
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
+  };
+  const actions = runInNewContext(`${code}; ({preparePackIntakeMessage, queuePackChatDraftSave})`, context) as {
+    preparePackIntakeMessage(): Promise<void>;
+    queuePackChatDraftSave(): void;
+  };
+  await actions.preparePackIntakeMessage();
+  assert.equal(prepared.length, 1);
+  assert.equal((prepared[0] as { packReferences: unknown[] }).packReferences.length, 1);
 });
 
 test("one shared-tab intake Send serializes context and retains the icon continuation", async () => {

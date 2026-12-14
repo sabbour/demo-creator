@@ -5,6 +5,7 @@ import {
   packIdSchema,
   packPathSchema,
   packLimitsDependencyV1,
+  packJsonValueSchema,
 } from "./packs.js";
 import {
   packPreviewBindingSchemaV1,
@@ -27,6 +28,12 @@ export const packPreviewProcessLimitsV1 = Object.freeze({
 
 const envelope = { schemaVersion: z.literal(1), binding: packPreviewBindingSchemaV1 };
 const resourceIdSchema = packIdSchema;
+export const packPreviewConsumerExampleSchemaV1 = z.strictObject({
+  index: z.number().int().nonnegative().max(127),
+  componentFixtures: z.record(packIdSchema, packJsonValueSchema),
+  profileId: packIdSchema.optional(),
+  stateId: packIdSchema.optional(),
+});
 const headerSchema = z.union([
   z.strictObject({ ...envelope, kind: z.literal("command"), command: packPreviewCommandSchemaV1 }),
   z.strictObject({ ...envelope, kind: z.literal("event"), event: packPreviewEventSchemaV1 }),
@@ -72,6 +79,7 @@ const headerSchema = z.union([
     build: z.unknown(),
     entryPath: packPathSchema,
     snapshot: z.unknown(),
+    consumerExample: packPreviewConsumerExampleSchemaV1.optional(),
   }),
 ]);
 

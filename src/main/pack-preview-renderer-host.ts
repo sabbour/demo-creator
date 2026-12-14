@@ -11,6 +11,7 @@ import {
   packRenderProfileSchemaV1,
   type PackComponentV1,
   type PackBuildResultV1,
+  type PackJsonValue,
 } from "../shared/packs.js";
 import {
   packPreviewChannels,
@@ -27,6 +28,7 @@ import {
   type PackPreviewLayoutV1,
 } from "../shared/pack-preview-layout.js";
 import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
+import { packPreviewConsumerExampleSchemaV1 } from "../shared/pack-preview-process.js";
 import { cropPng, inwardPixelCrop } from "./capture-auto-mask.js";
 
 export interface PreviewTextRun {
@@ -235,11 +237,13 @@ function previewHtml(
   componentId: string,
   entryPath: string,
   stylesheetPath: string | null,
+  consumerExample?: PackPreviewRendererHostOpenV1["consumerExample"],
 ): string {
   const config = JSON.stringify({
     binding,
     componentId,
     entryPath,
+    ...(consumerExample ? { consumerExample } : {}),
   }).replace(/</g, "\\u003c");
   const stylesheet = stylesheetPath
     ? `<link rel="stylesheet" href="./${stylesheetPath.split("/").map(encodeURIComponent).join("/")}">`
@@ -459,6 +463,12 @@ export interface PackPreviewRendererHostOpenV1 {
   snapshot: PackSurfaceSnapshotV1;
   resources: readonly PackPreviewResourceV1[];
   assets: readonly PackPreviewAssetV1[];
+  consumerExample?: {
+    index: number;
+    componentFixtures: Record<string, PackJsonValue>;
+    profileId?: string | undefined;
+    stateId?: string | undefined;
+  };
 }
 
 export interface PackPreviewRendererHostHandle {
@@ -783,6 +793,9 @@ export class PackPreviewRendererHost {
     const profile = packRenderProfileSchemaV1.parse(inputValue.profile);
     const build = packBuildResultSchemaV1.parse(inputValue.build);
     const snapshot = packSurfaceSnapshotSchemaV1.parse(inputValue.snapshot);
+    const consumerExample = inputValue.consumerExample
+      ? packPreviewConsumerExampleSchemaV1.parse(inputValue.consumerExample)
+      : undefined;
     validatePackPreviewCommand({
       schemaVersion: 1,
       binding,
@@ -845,7 +858,7 @@ export class PackPreviewRendererHost {
         sha256: digest(bootstrapBytes),
       });
       const stylesheetPath = inputValue.build.outputs.find((output) =>
-        output.path === `build/${component.componentId}.css` &&
+        output.path === inputValue.entryPath.replace(/\.js$/u, ".css") &&
         output.role === "built-css" &&
         resources.has(resourceUrl(scopeId, output.path)))?.path ?? null;
       const htmlBytes = new TextEncoder().encode(previewHtml(
@@ -854,6 +867,7 @@ export class PackPreviewRendererHost {
         component.componentId,
         inputValue.entryPath,
         stylesheetPath,
+        consumerExample,
       ));
       resources.set(entryUrl, {
         path: "index.html",
@@ -996,14 +1010,14 @@ export class PackPreviewRendererHost {
     if (calculatedBuildHash !== build.buildHash) {
       throw new PackPreviewRendererHostError("The Pack preview build hash is invalid.");
     }
-    if (entryPath !== `build/${component.componentId}.js` ||
+    if (!/^build\/(?:[A-Za-z][A-Za-z0-9._-]*|pattern-[A-Za-z][A-Za-z0-9._-]*)\.js$/u.test(entryPath) ||
         !build.outputs.some((output) =>
           output.path === entryPath && output.role === "built-js" && output.mime === "text/javascript")) {
       throw new PackPreviewRendererHostError("The Pack preview component entry is missing.");
     }
     const selectedOutputs = build.outputs.filter((output) =>
       output.path === entryPath ||
-      output.path.startsWith(`build/${component.componentId}.`) ||
+      output.path === entryPath.replace(/\.js$/u, ".css") ||
       output.path.startsWith("build/chunk-"));
     if (selectedOutputs.some((output) =>
       !input.resources.some((resource) =>

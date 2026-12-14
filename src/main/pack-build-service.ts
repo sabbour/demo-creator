@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { BuildOptions, BuildResult, Plugin } from "esbuild";
+import type { z } from "zod";
 import {
   packLimitsV1,
   packRuntimeProfileV1,
@@ -24,6 +25,7 @@ import {
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import {
   packConsumerManifestSchemaV2,
+  packConsumerTemplateSchemaV2,
   packConsumerUsabilityFailures,
 } from "../shared/pack-consumer.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
@@ -137,18 +139,46 @@ function sourcePlugin(
   const consumerManifest = consumerManifestFile
     ? packConsumerManifestSchemaV2.parse(JSON.parse(new TextDecoder().decode(consumerManifestFile.bytes)))
     : null;
+  const entryPatterns = new Map((consumerManifest?.templates ?? []).map((template) => [
+    `__pack_pattern__/${template.templateId}.tsx`,
+    template,
+  ]));
+  const componentExamplePaths = (consumerManifest?.components ?? []).map((component) =>
+    component.examplePath);
   const consumerEntries = new Set([
-    ...(consumerManifest?.components ?? []).map((component) => component.examplePath),
+    ...componentExamplePaths,
     ...(consumerManifest?.templates ?? []).map((template) => template.examplePath),
   ]);
   let runtimePromise: Promise<Map<string, Uint8Array>> | undefined;
-  const consumerExamples = [...consumerEntries];
+  const consumerExamples = componentExamplePaths;
+  const patternEntrySource = (
+    template: z.infer<typeof packConsumerTemplateSchemaV2>,
+  ) => [
+    'import React from "react";',
+    'import { createRoot } from "react-dom/client";',
+    `import ConsumerExample, { PackPreviewConsumerExample } from "../${template.examplePath}";`,
+    "export default ConsumerExample;",
+    `export function mountPackConsumerExample(bridge, binding, _index, componentFixtures, profileId, stateId) {
+  const element = document.getElementById("pack-preview-root");
+  if (!element) throw new Error("The Pack preview root is missing.");
+  const root = createRoot(element);
+  root.render(React.createElement(PackPreviewConsumerExample, {
+    componentFixtures, profileId, stateId,
+  }));
+  bridge.emitEvent({
+    schemaVersion: 1, binding, kind: "ready", componentId: ${JSON.stringify(template.patternId)},
+  });
+  return () => root.unmount();
+}`,
+  ].join("\n");
   const entrySource = (component: PackComponentManifest["components"][number]) => [
     'import React from "react";',
     'import { createRoot } from "react-dom/client";',
     `import Component from "../${component.sourceEntry}";`,
-    ...consumerExamples.map((entryPath, index) =>
-      `import ConsumerExample${index} from "../${entryPath}";`),
+    ...consumerExamples.flatMap((entryPath, index) => [
+      `import ConsumerExample${index} from "../${entryPath}";`,
+      `import { PackPreviewConsumerExample as ConsumerPreview${index} } from "../${entryPath}";`,
+    ]),
     ...component.stylePaths.map((stylePath) => `import "../${stylePath}";`),
     "export default Component;",
     `export const consumerExamples = [${consumerExamples.map((_, index) =>
@@ -159,6 +189,35 @@ function sourcePlugin(
   const root = createRoot(element);
   root.render(React.createElement(Example));
   return () => root.unmount();
+}`,
+    `export function mountPackConsumerExample(bridge, binding, index, componentFixtures) {
+  const element = document.getElementById("pack-preview-root");
+  if (!element) throw new Error("The Pack preview root is missing.");
+  const Example = [${consumerExamples.map((_, index) => `ConsumerPreview${index}`).join(", ")}][index];
+  if (!Example) throw new Error("The Pack consumer preview is missing.");
+  const root = createRoot(element);
+  let stopped = false;
+  let sequence = 0;
+  const unsubscribe = bridge.onCommand((command) => {
+    if (JSON.stringify(command.binding) === JSON.stringify(binding) && command.kind === "close") stop();
+  });
+  const heartbeat = setInterval(() => {
+    if (!stopped) bridge.emitEvent({
+      schemaVersion: 1, binding, kind: "heartbeat", sequence: ++sequence,
+    });
+  }, 1000);
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(heartbeat);
+    unsubscribe();
+    root.unmount();
+  }
+  root.render(React.createElement(Example, { componentFixtures }));
+  bridge.emitEvent({
+    schemaVersion: 1, binding, kind: "ready", componentId: ${JSON.stringify(component.componentId)},
+  });
+  return stop;
 }`,
     `export function mountPackSurface(bridge, binding, initialSnapshot) {
   const element = document.getElementById("pack-preview-root");
@@ -244,6 +303,7 @@ function sourcePlugin(
       build.onResolve({ filter: /.*/ }, (args) => {
         if (args.kind === "entry-point") {
           if (entryComponents.has(args.path)) return { path: args.path, namespace: "pack-source" };
+          if (entryPatterns.has(args.path)) return { path: args.path, namespace: "pack-source" };
           if (consumerEntries.has(args.path)) return { path: args.path, namespace: "pack-source" };
           return { errors: [{ text: "Pack entry is outside the declared component." }] };
         }
@@ -267,7 +327,8 @@ function sourcePlugin(
           return { errors: [{ text: "Only static Pack imports are allowed." }] };
         }
         if (!args.path.startsWith("./") && !args.path.startsWith("../")) {
-          const appRuntimeImport = entryComponents.has(args.importer) &&
+          const appRuntimeImport = (entryComponents.has(args.importer) ||
+              entryPatterns.has(args.importer)) &&
             args.path === "react-dom/client";
           const allowed = appRuntimeImport || (packStaticImportsV1 as readonly string[]).includes(args.path);
           if (!allowed) return { errors: [{ text: `Pack import "${args.path}" is not allowed.` }] };
@@ -297,6 +358,10 @@ function sourcePlugin(
           : { errors: [{ text: "The Pack runtime file is not in the artifact manifest." }] };
       });
       build.onLoad({ filter: /.*/, namespace: "pack-source" }, (args) => {
+        const pattern = entryPatterns.get(args.path);
+        if (pattern) {
+          return { contents: patternEntrySource(pattern), loader: "tsx", resolveDir: resolveDirectory };
+        }
         const component = entryComponents.get(args.path);
         if (component) {
           return { contents: entrySource(component), loader: "tsx", resolveDir: resolveDirectory };
@@ -331,8 +396,12 @@ function buildOptions(
   ];
   return {
     absWorkingDir: resolveDirectory,
-    entryPoints: Object.fromEntries(input.manifest.components.map((component) =>
-      [component.componentId, `__pack_entry__/${component.componentId}.tsx`])),
+    entryPoints: Object.fromEntries([
+      ...input.manifest.components.map((component) =>
+        [component.componentId, `__pack_entry__/${component.componentId}.tsx`] as const),
+      ...(consumerManifest?.templates ?? []).map((template) =>
+        [`pattern-${template.templateId}`, `__pack_pattern__/${template.templateId}.tsx`] as const),
+    ]),
     bundle: true,
     write: false,
     outdir: path.resolve(resolveDirectory, ".pack-build-output"),

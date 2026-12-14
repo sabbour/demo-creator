@@ -8395,6 +8395,7 @@ function getPackBrowserMessageError(
 }
 
 function currentPackReferences(message = chatMessageInput.value): PackChatPackReferenceV1[] {
+  if (typeof chatMentions === "undefined") return [];
   const offset = chatMessageInput.value.indexOf(message);
   const shift = offset >= 0 ? offset : 0;
   return chatMentions
@@ -9525,7 +9526,8 @@ function queuePackChatDraftSave(): void {
     const intakeId = packIntakeState && !snapshot ? packIntakeState.intakeId : null;
     if (draft === undefined || !packScreen || target !== packChatComposerTargetKey()) return;
     const save = intakeId
-      ? window.demoCreator.savePackIntakeDraft(intakeId, draft)
+      ? window.demoCreator.savePackIntakeDraft(intakeId, draft,
+          typeof currentPackReferences === "function" ? currentPackReferences(draft) : [])
       : snapshot ? window.demoCreator.savePackChatDraft(
           packChatWorkspaceBinding(snapshot), draft,
           typeof currentPackReferences === "function" ? currentPackReferences() : []) : null;
@@ -9621,7 +9623,11 @@ async function preparePackChatMessage(
   }
 }
 
-async function preparePackIntakeMessage(messageOverride?: string, preserveDraft = false): Promise<void> {
+async function preparePackIntakeMessage(
+  messageOverride?: string,
+  preserveDraft = false,
+  packReferencesOverride?: PackChatPackReferenceV1[],
+): Promise<void> {
   if (!packIntakeState || packChatWorkspaceSnapshot || packChatBusy || !copilotReady ||
       !selectedModelId || localVoiceController?.sendBlocked) return;
   if (packChatDraftSaveTimer !== null ||
@@ -9662,6 +9668,10 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
       modelId: selectedModelId,
       ...(typeof packChatExecutionMode !== "undefined"
         ? { mode: packChatExecutionMode } : {}),
+      ...(packReferencesOverride || typeof currentPackReferences === "function" &&
+        currentPackReferences(message).length ? {
+        packReferences: packReferencesOverride ?? currentPackReferences(message),
+      } : {}),
       ...(preserveDraft ? { preserveDraft: true } : {}),
     });
     packIntakeState = await window.demoCreator.getPackIntake() ?? packIntakeState;
@@ -10747,9 +10757,12 @@ function renderPackChoiceCard(choice: PackChoiceCardV1): HTMLElement {
       chatMessageInput.value = "Continue building this Pack";
       composerValueBeforeInput = chatMessageInput.value;
       resizeChatComposer();
+      const references = [...(packChatState?.messages ?? packIntakeState?.messages ?? [])]
+        .reverse()
+        .find((message) => message.role === "user" && "packReferences" in message)?.packReferences ?? [];
       void run(() => packChatWorkspaceSnapshot
-        ? preparePackChatMessage()
-        : preparePackIntakeMessage());
+        ? preparePackChatMessage(undefined, false, undefined, undefined, references)
+        : preparePackIntakeMessage(undefined, false, references));
     }, { className: "button button-primary" }));
   }
   card.append(actions);
@@ -11070,7 +11083,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
                   retryTarget.text, true, undefined, undefined, retryPackReferences,
                 )
               : preparePackChatMessage(retryTarget.text, true)
-            : intake ? preparePackIntakeMessage(retryTarget.text, true)
+            : intake ? preparePackIntakeMessage(
+                retryTarget.text, true,
+                "packReferences" in retryTarget ? retryTarget.packReferences ?? [] : [])
               : preparePackLibraryChatMessage(retryTarget.text)), {
             className: "button button-quiet",
             disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
@@ -17384,7 +17399,8 @@ async function flushPackChatDraft(): Promise<void> {
     const intake = packIntakeState && !packChatWorkspaceSnapshot ? packIntakeState : null;
     const snapshot = packChatWorkspaceSnapshot;
     const state = intake
-      ? await window.demoCreator.savePackIntakeDraft(intake.intakeId, draft)
+      ? await window.demoCreator.savePackIntakeDraft(intake.intakeId, draft,
+          typeof currentPackReferences === "function" ? currentPackReferences(draft) : [])
       : snapshot && packChatState
         ? await window.demoCreator.savePackChatDraft(
             packChatWorkspaceBinding(snapshot), draft,

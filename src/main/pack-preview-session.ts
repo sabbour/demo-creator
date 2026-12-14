@@ -191,6 +191,9 @@ export async function runPackPreviewSessionV1(
             snapshot,
             resources,
             assets,
+            ...(frame.header.consumerExample
+              ? { consumerExample: frame.header.consumerExample }
+              : {}),
           };
           handle = await rendererFactory.create(binding, sendEvent).open(input);
           if (pendingLayout) handle.setLayout(pendingLayout);

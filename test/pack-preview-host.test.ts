@@ -1036,6 +1036,10 @@ for (const cleanupConfirmed of [true, false]) test(`close waits for admitted cle
 
 test("main transfers immutable resources only through the binding-held process lease", async () => {
   const input = assetFixture(".logo{}");
+  input.consumerExample = {
+    index: 3,
+    componentFixtures: { overview: { title: "Captured title" } },
+  };
   const decoder = new PackPreviewProcessDecoderV1();
   const sent: PackPreviewProcessHeaderV1[] = [];
   let launched = false;
@@ -1075,6 +1079,11 @@ test("main transfers immutable resources only through the binding-held process l
     header.assetId === "asset-image" &&
     header.handle === "asset-handle-1"));
   assert.equal(sent.at(-1)?.kind, "open");
+  const openHeader = sent.at(-1);
+  assert.deepEqual(
+    openHeader?.kind === "open" ? openHeader.consumerExample : undefined,
+    input.consumerExample,
+  );
   await handle.close();
   assert.equal(terminated, 1);
 });

@@ -32,6 +32,7 @@ import {
   type PackCandidateOutputV1,
   type PackEvidenceReceiptV1,
   type PackFileV1,
+  type PackJsonValue,
   type PackFindingV1,
   type PackComponentManifest,
   type PackManifestV1,
@@ -264,6 +265,7 @@ interface ActivePreview {
   component: PackComponentV1;
   profileId: string;
   stateId?: string;
+  pattern?: { patternId: string; profileId: string; stateId: string };
   snapshot: PackSurfaceSnapshotV1;
   effectiveMode?: "sandboxed" | "split-sandboxed" | "non-sandboxed";
   preferenceRevision?: number;
@@ -2073,6 +2075,20 @@ export class PackCreatorService {
     return structuredClone(active.binding);
   }
 
+  currentPatternPreviewBinding(
+    patternId: string,
+    profileId: string,
+    stateId: string,
+  ): PackPreviewBindingV1 | null {
+    const active = this.activePreview;
+    return active && this.snapshot.preview.status === "ready" &&
+      active.pattern?.patternId === patternId &&
+      active.pattern.profileId === profileId &&
+      active.pattern.stateId === stateId
+      ? structuredClone(active.binding)
+      : null;
+  }
+
   readDraftArtifact(filePath: string): { mimeType: string; bytes: Uint8Array } {
     const file = this.draftPackage?.manifest.files.find((item) =>
       item.path === filePath && item.role === "test-evidence");
@@ -2301,6 +2317,15 @@ export class PackCreatorService {
     stateId?: string,
     /** Fixture values for this preview only, such as a comparison fixture filled with captured text. */
     fixture?: unknown,
+    consumerExample?: {
+      index: number;
+      componentFixtures: Record<string, PackJsonValue>;
+      componentIds: string[];
+      entryPath: string;
+      patternId: string;
+      profileId: string;
+      stateId: string;
+    },
   ): Promise<PackWorkspaceSnapshotV1> {
     this.assertNoOperation("Wait for the current Pack operation before opening preview.");
     if (!same(binding, this.currentBinding())) {
@@ -2359,7 +2384,16 @@ export class PackCreatorService {
 
     let input: PackPreviewHostOpenV1;
     try {
-      input = this.createPreviewInput(previewBinding, component, profile, build, draftPackage, state, fixture);
+      input = this.createPreviewInput(
+        previewBinding,
+        component,
+        profile,
+        build,
+        draftPackage,
+        state,
+        fixture,
+        consumerExample,
+      );
     } catch (error) {
       const code: PackFindingV1["code"] = error instanceof PackCreatorError
         ? error.code
@@ -2384,6 +2418,11 @@ export class PackCreatorService {
       component,
       profileId: profile.profileId,
       ...(stateId !== undefined ? { stateId } : {}),
+      ...(consumerExample ? { pattern: {
+        patternId: consumerExample.patternId,
+        profileId: consumerExample.profileId,
+        stateId: consumerExample.stateId,
+      } } : {}),
       snapshot: input.snapshot,
     };
     this.activePreview = active;
@@ -2431,6 +2470,70 @@ export class PackCreatorService {
         finding(code, message, "error"),
       );
     }
+  }
+
+  async requestPatternPreview(
+    binding: PackWorkspaceBindingV1,
+    patternId: string,
+    profileId: string,
+    stateId: string,
+    componentFixtures: Record<string, PackJsonValue>,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    const manifest = this.consumerManifest();
+    const templates = manifest.templates ?? [];
+    const index = templates.findIndex((template) => template.patternId === patternId);
+    const template = templates[index];
+    const patternsFile = this.snapshot.candidate?.output.files.find((file) =>
+      file.path === manifest.patterns);
+    const pattern = patternsFile
+      ? (JSON.parse(patternsFile.content) as {
+          patterns?: Array<{
+            patternId?: string;
+            componentIds?: string[];
+            layouts?: Array<{
+              profileId?: string;
+              stateId?: string;
+              placements?: Array<{ componentId?: string }>;
+            }>;
+          }>;
+        }).patterns?.find((item) => item.patternId === patternId)
+      : undefined;
+    const generatedLayout = pattern?.layouts?.find((layout) =>
+      layout.profileId === profileId && layout.stateId === stateId);
+    const componentIds = pattern?.componentIds;
+    const hostComponentId = generatedLayout?.placements?.[0]?.componentId;
+    const host = componentIds?.length
+      ? this.snapshot.candidate?.output.components.find((item) =>
+          item.componentId === hostComponentId)
+      : undefined;
+    if (!template || !componentIds?.length || !host) {
+      throw new PackCreatorError(
+        "required-evidence",
+        "The saved pattern has no complete consumer template for full-layout preview.",
+      );
+    }
+    if (!generatedLayout) {
+      throw new PackCreatorError(
+        "required-evidence",
+        "The saved pattern does not contain the requested profile and state layout.",
+      );
+    }
+    return this.requestPreview(
+      binding,
+      host.componentId,
+      profileId,
+      undefined,
+      undefined,
+      {
+        index: (manifest.components?.length ?? 0) + index,
+        componentFixtures,
+        componentIds,
+        patternId,
+        entryPath: `build/pattern-${template.templateId}.js`,
+        profileId,
+        stateId,
+      },
+    );
   }
 
   async closePreview(binding: PackWorkspaceBindingV1): Promise<PackWorkspaceSnapshotV1> {
@@ -2613,6 +2716,15 @@ export class PackCreatorService {
     draftPackage: PackDraftPackageV1,
     state?: PackComponentV1["supportedStates"][number],
     fixture?: unknown,
+    consumerExample?: {
+      index: number;
+      componentFixtures: Record<string, PackJsonValue>;
+      componentIds: string[];
+      entryPath: string;
+      patternId: string;
+      profileId: string;
+      stateId: string;
+    },
   ): PackPreviewHostOpenV1 {
     const packageFiles = draftPackage.files.map((file) => ({ ...file, kind: "file" as const }));
     const inspected = validatePackPackageBytesForFormat(
@@ -2633,8 +2745,11 @@ export class PackCreatorService {
     const recordsByPath = new Map(draftPackage.manifest.files.map((record) => [record.path, record]));
     const componentPrefix = `build/${component.componentId}.`;
     const selectedOutputs = build.outputs.filter((output) =>
-      output.path === `build/${component.componentId}.js` ||
-      output.path.startsWith(componentPrefix) ||
+      (consumerExample
+        ? output.path === consumerExample.entryPath ||
+          output.path === consumerExample.entryPath.replace(/\.js$/u, ".css")
+        : output.path === `build/${component.componentId}.js` ||
+          output.path.startsWith(componentPrefix)) ||
       output.path.startsWith("build/chunk-"));
     const resources: PackPreviewResourceV1[] = selectedOutputs.map((output) => {
       const file = packageFilesByPath.get(output.path);
@@ -2656,13 +2771,25 @@ export class PackCreatorService {
       };
     });
 
+    const previewComponents = consumerExample
+      ? consumerExample.componentIds.map((componentId) =>
+          this.snapshot.candidate?.output.components.find((item) => item.componentId === componentId))
+        .filter((item): item is PackComponentV1 => item !== undefined)
+      : [component];
+    if (consumerExample && previewComponents.length !== consumerExample.componentIds.length) {
+      throw new PackCreatorError("required-evidence", "A page-layout component is missing.");
+    }
     const dependencyAssets = draftPackage.manifest.bundledDependencyIcons
-      .filter((icon) => component.dependencies.icons.some((reference) =>
+      .filter((icon) => previewComponents.some((item) => item.dependencies.icons.some((reference) =>
         reference.packId === icon.packId && reference.iconId === icon.iconId))
+      )
       .map((icon) => icon.assetId);
     const previewComponent = {
       ...component,
-      assetIds: [...new Set([...component.assetIds, ...dependencyAssets])],
+      assetIds: [...new Set([
+        ...previewComponents.flatMap((item) => item.assetIds),
+        ...dependencyAssets,
+      ])],
     };
     const manifestAssets = new Map(draftPackage.manifest.assets.map((asset) => [asset.assetId, asset]));
     const receipts = new Map(draftPackage.manifest.references.map((receipt) => [receipt.evidenceId, receipt]));
@@ -2710,10 +2837,18 @@ export class PackCreatorService {
       component: previewComponent,
       profile,
       build,
-      entryPath: `build/${component.componentId}.js`,
+      entryPath: consumerExample?.entryPath ?? `build/${component.componentId}.js`,
       snapshot: surface,
       resources,
       assets,
+      ...(consumerExample ? {
+        consumerExample: {
+          index: consumerExample.index,
+          componentFixtures: consumerExample.componentFixtures,
+          profileId: consumerExample.profileId,
+          stateId: consumerExample.stateId,
+        },
+      } : {}),
     };
   }
 

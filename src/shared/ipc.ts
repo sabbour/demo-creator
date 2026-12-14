@@ -336,7 +336,11 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
   updatePackIntakeScope(
     request: import("./pack-intake.js").PackIntakeScopeUpdateRequestV1,
   ): Promise<import("./pack-intake.js").PackIntakeStateV1>;
-  savePackIntakeDraft(intakeId: string, draft: string): Promise<import("./pack-intake.js").PackIntakeStateV1>;
+  savePackIntakeDraft(
+    intakeId: string,
+    draft: string,
+    packReferences?: import("./pack-chat.js").PackChatPackReferenceV1[],
+  ): Promise<import("./pack-intake.js").PackIntakeStateV1>;
   preparePackIntake(request: import("./pack-intake.js").PackIntakePrepareRequestV1): Promise<import("./pack-intake.js").PackIntakeReviewV1>;
   sendPackIntake(request: import("./pack-intake.js").PackIntakeSendRequestV1): Promise<import("./pack-intake.js").PackIntakeStateV1>;
   stopPackIntake(request: import("./pack-intake.js").PackIntakeStopRequestV1): Promise<import("./pack-intake.js").PackIntakeStateV1>;

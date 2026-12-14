@@ -266,8 +266,8 @@ const api: DesktopApi = {
   getPackIntake: () => ipcRenderer.invoke(packChannels.intakeCurrent),
   savePackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeSave, intakeId),
   updatePackIntakeScope: (request) => ipcRenderer.invoke(packChannels.intakeUpdateScope, request),
-  savePackIntakeDraft: (intakeId, draft) =>
-    ipcRenderer.invoke(packChannels.intakeSaveDraft, intakeId, draft),
+  savePackIntakeDraft: (intakeId, draft, packReferences) =>
+    ipcRenderer.invoke(packChannels.intakeSaveDraft, intakeId, draft, packReferences),
   preparePackIntake: (request) => ipcRenderer.invoke(packChannels.intakePrepare, request),
   sendPackIntake: (request) => ipcRenderer.invoke(packChannels.intakeSend, request),
   stopPackIntake: (request) => ipcRenderer.invoke(packChannels.intakeStop, request),

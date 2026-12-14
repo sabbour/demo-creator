@@ -11,6 +11,7 @@ import {
   packRenderProfileSchemaV1,
   type PackComponentV1,
   type PackBuildResultV1,
+  type PackJsonValue,
 } from "../shared/packs.js";
 import {
   packPreviewBindingSchemaV1,
@@ -25,6 +26,7 @@ import {
   PackPreviewProcessDecoderV1,
   packPreviewProcessLimitsV1,
   processCommandFrame,
+  packPreviewConsumerExampleSchemaV1,
   type PackPreviewProcessFrameV1,
   type PackPreviewProcessLeaseV1,
 } from "../shared/pack-preview-process.js";
@@ -78,6 +80,12 @@ export interface PackPreviewHostOpenV1 {
   snapshot: PackSurfaceSnapshotV1;
   resources: readonly PackPreviewResourceV1[];
   assets: readonly PackPreviewAssetV1[];
+  consumerExample?: {
+    index: number;
+    componentFixtures: Record<string, PackJsonValue>;
+    profileId?: string | undefined;
+    stateId?: string | undefined;
+  };
 }
 
 export interface PackPreviewHostHandle {
@@ -231,6 +239,7 @@ export class PackPreviewHost {
           build: input.build,
           entryPath: input.entryPath,
           snapshot: input.snapshot,
+          ...(input.consumerExample ? { consumerExample: input.consumerExample } : {}),
         };
         const openFrame = encodePackPreviewProcessFrame(openHeader);
         await this.writeEncoded(active, openFrame, () => { candidateMayHaveRun = true; });
@@ -356,7 +365,12 @@ export class PackPreviewHost {
     if (totalBytes > packPreviewProcessLimitsV1.resourcesBytes) {
       throw new PackPreviewIsolationError("The Pack preview resource limit was reached.");
     }
-    return { binding, component, profile, build, entryPath, snapshot, resources, assets };
+    return {
+      binding, component, profile, build, entryPath, snapshot, resources, assets,
+      ...(inputValue.consumerExample ? {
+        consumerExample: packPreviewConsumerExampleSchemaV1.parse(inputValue.consumerExample),
+      } : {}),
+    };
   }
 
   private validateBuild(
@@ -378,14 +392,14 @@ export class PackPreviewHost {
     ]))) !== build.buildHash) {
       throw new PackPreviewIsolationError("The Pack preview build hash is invalid.");
     }
-    if (input.entryPath !== `build/${component.componentId}.js` ||
+    if (!/^build\/(?:[A-Za-z][A-Za-z0-9._-]*|pattern-[A-Za-z][A-Za-z0-9._-]*)\.js$/u.test(input.entryPath) ||
         !build.outputs.some((output) =>
           output.path === input.entryPath && output.role === "built-js" && output.mime === "text/javascript")) {
       throw new PackPreviewIsolationError("The Pack preview component entry is missing.");
     }
     const selectedOutputs = build.outputs.filter((output) =>
       output.path === input.entryPath ||
-      output.path.startsWith(`build/${component.componentId}.`) ||
+      output.path === input.entryPath.replace(/\.js$/u, ".css") ||
       output.path.startsWith("build/chunk-"));
     if (selectedOutputs.some((output) =>
       !input.resources.some((resource) =>

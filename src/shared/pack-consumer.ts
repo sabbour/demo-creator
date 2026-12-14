@@ -586,6 +586,9 @@ export function buildPackConsumerKit(
         `export default function ${exportId(component.componentId, "example")}() {`,
         `  return <>{${exportId(component.componentId, "exampleVariants")}()}</>;`,
         "}",
+        `export function PackPreviewConsumerExample() {`,
+        `  return <${exportId(component.componentId, "example")} />;`,
+        "}",
       ].join("\n"),
     });
   }
@@ -596,49 +599,64 @@ export function buildPackConsumerKit(
       const component = candidate.components.find((item) => item.componentId === id)!;
       return `import ${importNames[index]} from ${JSON.stringify(relativeToConsumer(sourcePath, component.sourceEntry))};`;
     });
+    const styleImports = template.componentIds.flatMap((id) => {
+      const component = candidate.components.find((item) => item.componentId === id)!;
+      return component.stylePaths.map((stylePath) =>
+        `import ${JSON.stringify(relativeToConsumer(sourcePath, stylePath))};`);
+    });
     const pattern = patterns.patterns.find((item) => item.patternId === template.patternId)!;
-    const layout = pattern.layouts[0]!;
+    const firstLayout = pattern.layouts[0]!;
     const slots = template.slots.map((slot) => `    "${slot.regionId}": React.ReactNode;`).join("\n");
-    const regionsByParent = new Map<string | null, typeof layout.regions>();
-    for (const region of [...layout.regions].sort((a, b) => a.order - b.order)) {
-      regionsByParent.set(region.parentRegionId,
-        [...(regionsByParent.get(region.parentRegionId) ?? []), region]);
-    }
-    const renderRegion = (region: (typeof layout.regions)[number], indent: string): string => {
-      const placements = layout.placements
-        .filter((item) => item.regionId === region.regionId)
-        .sort((a, b) => a.order - b.order)
-        .map((placement) => {
-          const componentIndex = template.componentIds.indexOf(placement.componentId);
-          const component = candidate.components.find((item) => item.componentId === placement.componentId)!;
-          const fixtures = syntheticFixtures(component);
-          const identity = packRenderedIdentityMapRecordSchemaV1.parse({
-            identityId: `${template.templateId}-${layout.profileId}-${placement.placementId}`,
-            templateId: template.templateId,
-            componentId: component.componentId,
-            placementId: placement.placementId,
-            regionId: placement.regionId,
-            exportName: exportId(component.componentId, "pack"),
+    const renderLayout = (layout: typeof firstLayout): string[] => {
+      const regionsByParent = new Map<string | null, typeof layout.regions>();
+      for (const region of [...layout.regions].sort((a, b) => a.order - b.order)) {
+        regionsByParent.set(region.parentRegionId,
+          [...(regionsByParent.get(region.parentRegionId) ?? []), region]);
+      }
+      const renderRegion = (region: (typeof layout.regions)[number], indent: string): string => {
+        const placements = layout.placements
+          .filter((item) => item.regionId === region.regionId)
+          .sort((a, b) => a.order - b.order)
+          .map((placement) => {
+            const componentIndex = template.componentIds.indexOf(placement.componentId);
+            const component = candidate.components.find((item) =>
+              item.componentId === placement.componentId)!;
+            const fixtures = syntheticFixtures(component);
+            const identity = packRenderedIdentityMapRecordSchemaV1.parse({
+              identityId: `${template.templateId}-${layout.profileId}-${placement.placementId}`,
+              templateId: template.templateId,
+              componentId: component.componentId,
+              placementId: placement.placementId,
+              regionId: placement.regionId,
+              exportName: exportId(component.componentId, "pack"),
+            });
+            return `<div data-pack-placement=${JSON.stringify(placement.placementId)} ` +
+              `data-pack-identity=${JSON.stringify(identity.identityId)} ` +
+              `data-pack-component=${JSON.stringify(identity.componentId)} ` +
+              `data-pack-export=${JSON.stringify(identity.exportName)} ` +
+              `data-pack-region=${JSON.stringify(identity.regionId)}>` +
+              `<${importNames[componentIndex]} ${usesFixtureProp(component, candidate.files)
+                ? `fixture={componentFixtures[${JSON.stringify(component.componentId)}] ?? (variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])})}`
+                : `{...(componentFixtures[${JSON.stringify(component.componentId)}] ?? (variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])}))}`} />` +
+              `</div>`;
           });
-          return `<div data-pack-placement=${JSON.stringify(placement.placementId)} ` +
-            `data-pack-identity=${JSON.stringify(identity.identityId)} ` +
-            `data-pack-component=${JSON.stringify(identity.componentId)} ` +
-            `data-pack-export=${JSON.stringify(identity.exportName)} ` +
-            `data-pack-region=${JSON.stringify(identity.regionId)}>` +
-            `<${importNames[componentIndex]} ${usesFixtureProp(component, candidate.files)
-              ? `fixture={variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])}}`
-              : `{...(variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])})}`} />` +
-            `</div>`;
-        });
-      const children = regionsByParent.get(region.regionId)?.map((child) =>
-        renderRegion(child, `${indent}  `)) ?? [];
-      const content = [...children, ...placements].join("");
-      return `${indent}<section className=${JSON.stringify(`pack-region-${safeId(region.regionId)}`)} data-region=${JSON.stringify(region.regionId)}>{slots?.[${JSON.stringify(region.regionId)}] ?? ${content
-        ? `(<>${content}</>)`
-        : "null"}}</section>`;
+        const children = regionsByParent.get(region.regionId)?.map((child) =>
+          renderRegion(child, `${indent}  `)) ?? [];
+        const content = [...children, ...placements].join("");
+        return `${indent}<section className=${JSON.stringify(`pack-region-${safeId(region.regionId)}`)} data-region=${JSON.stringify(region.regionId)}>{slots?.[${JSON.stringify(region.regionId)}] ?? ${content
+          ? `(<>${content}</>)`
+          : "null"}}</section>`;
+      };
+      return (regionsByParent.get(null) ?? []).map((region) => renderRegion(region, ""));
     };
-    const renderedRegions = (regionsByParent.get(null) ?? []).map((region) =>
-      renderRegion(region, "      "));
+    const renderedLayouts = pattern.layouts.map((layout) =>
+      `    ${JSON.stringify(`${layout.profileId}::${layout.stateId}`)}: (<div data-layout=${JSON.stringify(`${layout.profileId}::${layout.stateId}`)}>${renderLayout(layout).join("")}</div>),`);
+    const fixtureTypes = template.componentIds.map((id, index) => {
+      const component = candidate.components.find((item) => item.componentId === id)!;
+      return `  ${JSON.stringify(id)}: ${usesFixtureProp(component, candidate.files)
+        ? `React.ComponentProps<typeof ${importNames[index]}>["fixture"]`
+        : `React.ComponentProps<typeof ${importNames[index]}>`};`;
+    }).join("\n");
     files.push({
       path: sourcePath,
       role: "source",
@@ -647,18 +665,29 @@ export function buildPackConsumerKit(
         `import ${JSON.stringify(relativeToConsumer(sourcePath, "consumer/tokens.css"))};`,
         `import "./${template.templateId}.css";`,
         ...imports,
+        ...styleImports,
+        "",
+        "export type PackPreviewComponentFixtures = Partial<{",
+        fixtureTypes,
+        "}>;",
         "",
         `export interface ${template.exportName}Props {`,
+        "  componentFixtures?: PackPreviewComponentFixtures;",
         `  slots?: Partial<{`,
         slots,
         "  }>;",
         "  variant?: 0 | 1;",
+        "  profileId?: string;",
+        "  stateId?: string;",
         "}",
         "",
-        `export function ${template.exportName}({ slots = {}, variant = 0 }: ${template.exportName}Props) {`,
+        `export function ${template.exportName}({ slots = {}, variant = 0, componentFixtures = {}, profileId = ${JSON.stringify(firstLayout.profileId)}, stateId = ${JSON.stringify(firstLayout.stateId)} }: ${template.exportName}Props) {`,
+        "  const layouts: Record<string, React.ReactNode> = {",
+        ...renderedLayouts,
+        "  };",
         "  return (",
         `    <main data-demo-pack=${JSON.stringify(scopeId)} data-pattern=${JSON.stringify(pattern.patternId)}>`,
-        ...renderedRegions,
+        `      {layouts[\`\${profileId}::\${stateId}\`] ?? layouts[${JSON.stringify(`${firstLayout.profileId}::${firstLayout.stateId}`)}]}`,
         "    </main>",
         "  );",
         "}",
@@ -669,14 +698,16 @@ export function buildPackConsumerKit(
       role: "style",
       content: [
         `[data-demo-pack="${scopeId}"][data-pattern="${pattern.patternId}"] { display: flex; flex-direction: column; }`,
-        ...layout.regions.map((region) => {
+        ...pattern.layouts.flatMap((layout) => layout.regions.map((region) => {
           const gaps = region.spacingTokenIds
             .map((tokenId) => tokenRecords.find((token) => token.tokenId === tokenId))
             .filter((token): token is NonNullable<typeof token> => token !== undefined);
-          return `[data-demo-pack="${scopeId}"] .pack-region-${safeId(region.regionId)} { ${gaps.length
-            ? `gap: var(${gaps[0]!.cssProperty});`
+          return `[data-demo-pack="${scopeId}"][data-pattern="${pattern.patternId}"] ` +
+            `[data-layout=${JSON.stringify(`${layout.profileId}::${layout.stateId}`)}] ` +
+            `.pack-region-${safeId(region.regionId)} { ${gaps.length
+            ? `display: flex; gap: var(${gaps[0]!.cssProperty});`
             : ""} }`;
-        }),
+        })),
       ].join("\n"),
     });
     files.push({
@@ -684,10 +715,13 @@ export function buildPackConsumerKit(
       role: "source",
       content: [
         'import React from "react";',
-        `import { ${template.exportName} } from ${JSON.stringify(relativeToConsumer(template.examplePath, sourcePath))};`,
+        `import { ${template.exportName}, type PackPreviewComponentFixtures } from ${JSON.stringify(relativeToConsumer(template.examplePath, sourcePath))};`,
         "",
         `export default function ${exportId(template.templateId, "example")}() {`,
         `  return <><${template.exportName} variant={0} /><${template.exportName} variant={1} /></>;`,
+        "}",
+        `export function PackPreviewConsumerExample({ componentFixtures = {}, profileId, stateId }: { componentFixtures?: PackPreviewComponentFixtures; profileId?: string; stateId?: string }) {`,
+        `  return <${template.exportName} variant={0} componentFixtures={componentFixtures} profileId={profileId} stateId={stateId} />;`,
         "}",
       ].join("\n"),
     });

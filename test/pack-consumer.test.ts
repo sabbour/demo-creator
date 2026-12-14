@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import path from "node:path";
 import * as esbuild from "esbuild";
+import ts from "typescript";
 import { chromium } from "playwright-core";
 import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
@@ -415,6 +417,281 @@ test("builds generated consumer examples with the pinned offline Pack compiler",
       return text;
     });
     assert.equal(rendered, "Synthetic title 1Synthetic title 2");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("builds and mounts a multi-component saved page layout with supplied capture fixtures", async () => {
+  const { snapshot, candidate } = consumerCandidate();
+  const header = structuredClone(candidate.components[0]!);
+  header.componentId = "header";
+  header.name = "Header";
+  header.sourceEntry = "src/Header.tsx";
+  header.stylePaths = ["src/header.css"];
+  header.dependencies.tokens = [];
+  candidate.components.push(header);
+  candidate.files.push(
+    {
+      path: "src/Header.tsx",
+      role: "source",
+      content:
+        'export default function Header({ fixture }: { fixture: { title: string } }) { return <header>{fixture.title}</header>; }',
+    },
+    { path: "src/header.css", role: "style", content: "header { display: block; }" },
+  );
+  const patternsFile = candidate.files.find((file) => file.path === "design/patterns.json")!;
+  const patterns = JSON.parse(patternsFile.content);
+  patterns.patterns[0].componentIds = ["header", "overview"];
+  patterns.patterns[0].layouts[0].stateId = "page-default";
+  patterns.patterns[0].evidence[0].stateId = "page-default";
+  const expandedLayout = structuredClone(patterns.patterns[0].layouts[0]);
+  expandedLayout.stateId = "page-expanded";
+  expandedLayout.regions[1].spacingTokenIds = ["spacing-expanded"];
+  expandedLayout.placements[0].bounds.x = 48;
+  patterns.patterns[0].layouts.push(expandedLayout);
+  patterns.patterns[0].tokenIds.push("spacing-expanded");
+  patterns.patterns[0].evidence.push({
+    ...patterns.patterns[0].evidence[0],
+    stateId: "page-expanded",
+  });
+  patterns.patterns[0].layouts[0].regions[0].componentPlacementIds = ["heading-placement"];
+  patterns.patterns[0].layouts[0].placements.push({
+    placementId: "heading-placement",
+    componentId: "header",
+    regionId: "heading",
+    variantId: null,
+    stateId: "default",
+    order: 0,
+    bounds: { x: 0, y: 0, width: 1280, height: 64 },
+  });
+  expandedLayout.regions[0].componentPlacementIds = ["heading-placement"];
+  expandedLayout.placements.push({
+    placementId: "heading-placement",
+    componentId: "header",
+    regionId: "heading",
+    variantId: null,
+    stateId: "default",
+    order: 0,
+    bounds: { x: 0, y: 0, width: 1280, height: 64 },
+  });
+  patternsFile.content = JSON.stringify(patterns);
+  candidate.files.push({
+    path: "design/spacing-expanded.json",
+    role: "tokens",
+    content: JSON.stringify({ tokenId: "spacing-expanded", value: "48px" }),
+  });
+  candidate.components[0]!.dependencies.tokens.push("design/spacing-expanded.json");
+
+  const evidence = makeEvidenceMap(snapshot.selectedEvidence);
+  let draft: PackDraftPackageV1 | undefined;
+  const creator = new PackCreatorService(snapshot, {
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async () => candidate,
+    },
+    evidenceReader: { read: async (receipt) => evidence.get(receipt.evidenceId)! },
+    store: {
+      async saveDraft(_snapshot: PackWorkspaceSnapshotV1, value: PackDraftPackageV1) {
+        draft = value;
+      },
+    } as unknown as PackStore,
+  });
+  creator.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+  for (let attempt = 0; attempt < 100 &&
+      creator.currentSnapshot().request?.status !== "completed"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const generated = creator.currentSnapshot();
+  assert.equal(generated.request?.status, "completed", JSON.stringify(generated.findings));
+  await creator.saveDraft(makeBinding(generated));
+  const outcome = await new PackBuildService({
+    resolveDirectory: process.cwd(),
+    loadEsbuild: async () => esbuild,
+  }).build(generated, draft!, new AbortController().signal);
+  assert.equal(outcome.result.status, "succeeded", JSON.stringify(outcome.result));
+  const overviewCss = outcome.draftPackage.files.find((file) =>
+    file.path === "build/overview.css")?.bytes ?? new Uint8Array();
+  const patternCss = outcome.draftPackage.files.find((file) =>
+    file.path === "build/pattern-resource-list-template.css")?.bytes ?? new Uint8Array();
+  assert.doesNotMatch(new TextDecoder().decode(overviewCss), /header\s*\{[^}]*display/u);
+  assert.match(new TextDecoder().decode(patternCss), /header\s*\{[^}]*display/u);
+  assert.match(new TextDecoder().decode(patternCss),
+    /data-layout="desktop-light::page-expanded"\]\s+\.pack-region-content\{display:flex;gap:/u);
+  const virtualRoot = path.resolve(".pack-consumer-typecheck");
+  const normalized = (fileName: string) => fileName.replaceAll("\\", "/");
+  const typeFiles = new Map<string, string>();
+  for (const file of outcome.draftPackage.files) {
+    if (/\.(?:tsx?|d\.ts)$/u.test(file.path)) {
+      typeFiles.set(normalized(path.resolve(virtualRoot, file.path)),
+        new TextDecoder().decode(file.bytes));
+    }
+  }
+  const cssDeclarations = path.resolve(virtualRoot, "css.d.ts");
+  typeFiles.set(normalized(cssDeclarations), 'declare module "*.css";');
+  const templatePath = path.resolve(
+    virtualRoot,
+    "consumer/templates/resource-list-template.tsx",
+  );
+  const examplePath = path.resolve(
+    virtualRoot,
+    "consumer/examples/resource-list-template.tsx",
+  );
+  const options: ts.CompilerOptions = {
+    noEmit: true,
+    strict: true,
+    skipLibCheck: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    jsx: ts.JsxEmit.ReactJSX,
+  };
+  const baseHost = ts.createCompilerHost(options);
+  const host: ts.CompilerHost = {
+    ...baseHost,
+    fileExists: (fileName) => typeFiles.has(normalized(fileName)) || baseHost.fileExists(fileName),
+    readFile: (fileName) => typeFiles.get(normalized(fileName)) ?? baseHost.readFile(fileName),
+    getSourceFile: (fileName, languageVersion) => {
+      const source = typeFiles.get(normalized(fileName));
+      return source === undefined
+        ? baseHost.getSourceFile(fileName, languageVersion)
+        : ts.createSourceFile(fileName, source, languageVersion, true);
+    },
+    resolveModuleNames: (moduleNames, containingFile) => moduleNames.map((moduleName) => {
+      if (moduleName.startsWith(".")) {
+        const base = normalized(path.resolve(path.dirname(containingFile), moduleName));
+        const exact = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")]
+          .map(normalized)
+          .find((fileName) => typeFiles.has(fileName));
+        if (exact) return { resolvedFileName: exact, extension: ts.Extension.Tsx };
+      }
+      return ts.resolveModuleName(moduleName, containingFile, options, host).resolvedModule;
+    }),
+  };
+  const program = ts.createProgram([templatePath, examplePath, cssDeclarations], options, host);
+  const diagnostics = ts.getPreEmitDiagnostics(program);
+  assert.equal(
+    diagnostics.length,
+    0,
+    diagnostics.map((diagnostic) =>
+      ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")).join("\n"),
+  );
+  let previewInput: import("../src/main/pack-preview-host.js").PackPreviewHostOpenV1 | undefined;
+  const previewService = new PackCreatorService({
+    ...generated,
+    build: outcome.result,
+    preview: { schemaVersion: 1, status: "not-run" },
+  }, {
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async () => candidate,
+    },
+    evidenceReader: { read: async () => { throw new Error("No evidence read is expected."); } },
+    store: {} as PackStore,
+    previewHost: {
+      async open(input) {
+        previewInput = input;
+        return {
+          binding: input.binding,
+          send: () => {},
+          close: async () => {},
+        };
+      },
+      closeBinding: async () => {},
+    },
+  }, outcome.draftPackage);
+  await previewService.requestPatternPreview(
+    makeBinding({ ...generated, build: outcome.result }),
+    "resource-list",
+    "desktop-light",
+    "page-expanded",
+    {
+      overview: { title: "Captured body" },
+      header: { title: "Captured heading" },
+    },
+  );
+  const patternBinding = previewService.currentSnapshot().preview;
+  assert.equal(patternBinding.status, "initializing");
+  if (patternBinding.status === "initializing") {
+    previewService.handlePreviewEvent({
+      schemaVersion: 1,
+      binding: patternBinding.binding,
+      kind: "ready",
+      componentId: previewInput!.component.componentId,
+    });
+  }
+  assert.ok(previewService.currentPatternPreviewBinding(
+    "resource-list",
+    "desktop-light",
+    "page-expanded",
+  ));
+  assert.equal(previewService.currentPatternPreviewBinding(
+    "resource-list",
+    "desktop-light",
+    "page-default",
+  ), null);
+  assert.equal(previewInput?.consumerExample?.index, 2);
+  assert.deepEqual(previewInput?.consumerExample?.componentFixtures, {
+    overview: { title: "Captured body" },
+    header: { title: "Captured heading" },
+  });
+  assert.equal(previewInput?.entryPath, "build/pattern-resource-list-template.js");
+
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const files = new Map(outcome.draftPackage.files.map((file) => [file.path, file.bytes]));
+    await page.route("http://offline.test/**", async (route) => {
+      const url = new URL(route.request().url());
+      const bytes = files.get(url.pathname.slice(1));
+      if (!bytes) return route.fulfill({ status: 404, body: "missing" });
+      await route.fulfill({
+        status: 200,
+        contentType: url.pathname.endsWith(".css") ? "text/css" : "text/javascript",
+        body: Buffer.from(bytes),
+      });
+    });
+    await page.setContent('<main id="pack-preview-root"></main>');
+    const patternCssText = new TextDecoder().decode(patternCss);
+    await page.addStyleTag({ content: patternCssText });
+    await page.evaluate("globalThis.__name = (value) => value");
+    const rendered = await page.evaluate(async () => {
+      const moduleUrl = "http://offline.test/build/pattern-resource-list-template.js";
+      const kit = await import(moduleUrl);
+      const bridge = {
+        onCommand: () => () => {},
+        emitEvent: () => {},
+      };
+      const stop = kit.mountPackConsumerExample(
+        bridge,
+        { workspaceId: "workspace-main" },
+        2,
+        {
+          header: { title: "Captured heading" },
+          overview: { title: "Captured body" },
+        },
+        "desktop-light",
+        "page-expanded",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const root = document.getElementById("pack-preview-root")!;
+      const result = {
+        text: root.textContent,
+        placements: root.querySelectorAll("[data-pack-component]").length,
+        componentIds: Array.from(root.querySelectorAll("[data-pack-component]"))
+          .map((item) => item.getAttribute("data-pack-component")),
+        selectedLayout: root.querySelector("[data-layout]")?.getAttribute("data-layout"),
+        selectedGap: getComputedStyle(root.querySelector(".pack-region-content")!)
+          .gap,
+      };
+      stop();
+      return result;
+    });
+    assert.equal(rendered.text, "Captured headingCaptured body");
+    assert.equal(rendered.placements, 2);
+    assert.deepEqual(rendered.componentIds, ["header", "overview"]);
+    assert.equal(rendered.selectedLayout, "desktop-light::page-expanded");
+    assert.equal(rendered.selectedGap, "48px");
   } finally {
     await browser.close();
   }

@@ -31,6 +31,12 @@ interface PackPreviewConfig {
   binding: PackPreviewBinding;
   componentId: string;
   entryPath: string;
+  consumerExample?: {
+    index: number;
+    componentFixtures: Record<string, unknown>;
+    profileId?: string;
+    stateId?: string;
+  };
 }
 
 declare global {
@@ -60,7 +66,30 @@ async function startPackPreview(): Promise<void> {
       binding: PackPreviewBinding,
       snapshot: unknown,
     ) => void;
+    mountPackConsumerExample?: (
+      previewBridge: unknown,
+      binding: PackPreviewBinding,
+      index: number,
+      componentFixtures: Record<string, unknown>,
+      profileId?: string,
+      stateId?: string,
+    ) => void;
   };
+  if (config.consumerExample) {
+    if (typeof module.mountPackConsumerExample !== "function") {
+      throw new Error("The Pack preview entry does not expose its app-owned consumer mount.");
+    }
+    module.mountPackConsumerExample(
+      bridge,
+      config.binding,
+      config.consumerExample.index,
+      config.consumerExample.componentFixtures,
+      config.consumerExample.profileId,
+      config.consumerExample.stateId,
+    );
+    unsubscribe();
+    return;
+  }
   if (typeof module.mountPackSurface !== "function") {
     throw new Error("The Pack preview entry does not expose its app-owned mount.");
   }

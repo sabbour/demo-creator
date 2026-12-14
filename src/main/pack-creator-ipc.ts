@@ -169,8 +169,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.savePackIntake(window, args[0]));
   handle(packCreatorIpcChannels.intakeUpdateScope, 1, (window, args) =>
     options.workspaces.updatePackIntakeScope(window, args[0]));
-  handle(packCreatorIpcChannels.intakeSaveDraft, 2, (window, args) =>
-    options.workspaces.savePackIntakeDraft(window, args[0], args[1]));
+  handle(packCreatorIpcChannels.intakeSaveDraft, 3, (window, args) =>
+    options.workspaces.savePackIntakeDraft(window, args[0], args[1], args[2]));
   handle(packCreatorIpcChannels.intakePrepare, 1, (window, args) =>
     options.workspaces.preparePackIntake(window, args[0]));
   handle(packCreatorIpcChannels.intakeSend, 1, (window, args) =>

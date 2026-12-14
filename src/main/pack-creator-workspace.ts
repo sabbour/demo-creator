@@ -118,12 +118,23 @@ function packReferencePinIntent(
   const verbs = [...sentence.matchAll(
     /\b(use|using|reuse|add|pin|include|replace|upgrade|switch|change|update)\b/giu,
   )];
-  const verb = verbs.at(-1)?.[1]?.toLocaleLowerCase();
-  const negated = /\b(?:avoid|ignore|not|do\s+not|don'?t)\b/iu.test(
-    seededHandoff ? message : sentence,
-  );
+  const mentionOffset = clause.length;
+  const nearest = verbs.reduce<typeof verbs[number] | undefined>((best, candidate) => {
+    const candidateDistance = Math.abs(candidate.index! - mentionOffset);
+    const bestDistance = best ? Math.abs(best.index! - mentionOffset) : Number.POSITIVE_INFINITY;
+    return candidateDistance < bestDistance ? candidate : best;
+  }, undefined);
+  const verb = nearest?.[1]?.toLocaleLowerCase();
+  const verbIndex = nearest?.index ?? -1;
+  const localPrefix = verbIndex >= 0 ? sentence.slice(Math.max(0, verbIndex - 32), verbIndex) : "";
+  const localVerb = `${localPrefix}${verb ?? ""}`.trim();
+  const negated = /\b(?:avoid|ignore|do\s+not|don'?t|not)\s+(?:use|using|reuse|add|pin|include|replace|upgrade|switch|change|update)\b/iu.test(localVerb);
   if (negated) return null;
-  if (seededHandoff) return "add";
+  if (seededHandoff) {
+    const targetedNegation =
+      /\b(?:do\s+not|don'?t|avoid|ignore)\s+(?:use|add|pin|include|reuse)\b[^.!?\n]*(?:pack|dependenc|reference)|\b(?:do\s+not|don'?t|avoid|ignore)\s+(?:replace|upgrade|switch|change|update)\b[^.!?\n]*\bdependenc(?:y|ies)\b/iu;
+    return targetedNegation.test(message) ? null : "add";
+  }
   if (!verb &&
       /\b(build|create|continue|rebuild)\b/iu.test(sentence) &&
       /\b(selected|attached|dependenc(?:y|ies)|references?)\b/iu.test(sentence)) {
@@ -139,12 +150,29 @@ function isShortPackBuildReference(
   message: string,
   reference: PackChatPackReferenceV1,
 ): boolean {
+  if (/\b(?:do\s+not|don'?t|avoid|ignore|not)\s+(?:use|reuse|add|pin|include)\b/iu.test(message) ||
+      /\b(?:do\s+not|don'?t|avoid|ignore|not)\s+(?:replace|upgrade|switch|change|update)\b[^.!?\n]*\bdependenc(?:y|ies)\b/iu.test(message)) {
+    return false;
+  }
   const clause = message.slice(0, reference.start);
   const tail = message.slice(reference.end);
   return !/[?]/u.test(message) &&
     !/\b(add|pin|include|replace|upgrade|switch|change|update|use|reuse)\b/iu.test(clause) &&
     /\b(build|create|continue|rebuild)\b/iu.test(tail);
 }
+
+function isFullViewportCapture(
+  geometry: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
+): boolean {
+  if (!geometry.crop) return true;
+  const expectedWidth = Math.round(geometry.cssWidth * geometry.pixelRatio);
+  const expectedHeight = Math.round(geometry.cssHeight * geometry.pixelRatio);
+  return geometry.crop.x === 0 &&
+    geometry.crop.y === 0 &&
+    Math.abs(geometry.crop.width - expectedWidth) <= 1 &&
+    Math.abs(geometry.crop.height - expectedHeight) <= 1;
+}
+
 import {
   packEvidenceReceiptSchemaV1,
   packAuthorableFileRoleSchemaV1,
@@ -155,9 +183,11 @@ import {
   packPathSchema,
   packCandidateOutputJsonSchemaV1,
   packComponentSchemaV1,
+  type PackComponentV1,
   packPatternsSchemaV1,
   packRuntimeProfileV1,
   type PackCandidateOutputV1,
+  type PackJsonValue,
   packVersionFieldError,
   packVersionSchema,
   packTextSchema,
@@ -357,6 +387,7 @@ interface ActivePackChatRequest extends PendingPackChatReview {
   canvasToolUpdated: boolean;
   startedAt: string;
   dependencyChangeSetId?: string;
+  dependencyBaseline?: PackCandidateOutputV1["dependencies"];
   selfCommitDepth?: number;
   events: ChatStreamEvent[];
   requestedDownload?: {
@@ -1568,6 +1599,7 @@ export class PackCreatorWorkspaceService {
   >();
   private readonly workspaceToolQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
   private readonly workspaceMutationQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
+  private readonly packComparisonQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
   private readonly componentContinuations = new WeakMap<ReferenceBrowserWindow, {
     requestId: string;
     stopped: boolean;
@@ -2263,17 +2295,25 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     intakeIdValue: unknown,
     draftValue: unknown,
+    referencesValue: unknown = undefined,
   ): PackIntakeStateV1 {
     const intakeId = packIdSchema.parse(intakeIdValue);
     const draft = z.string().max(16_384).parse(draftValue);
     this.assertPackIntakeEditable(window);
     const state = this.requirePackIntake(window, intakeId);
-    if (draft === state.draft) return structuredClone(state);
+    const packReferences = referencesValue === undefined
+      ? state.packReferences ?? []
+      : z.array(packChatPackReferenceSchemaV1).max(32).parse(referencesValue);
+    if (draft === state.draft &&
+        JSON.stringify(packReferences) === JSON.stringify(state.packReferences ?? [])) {
+      return structuredClone(state);
+    }
     this.activePackIntakeRequests.get(window)?.controller.abort("setup-edited");
     const updated = packIntakeStateSchemaV1.parse({
       ...state,
       revision: state.revision + 1,
       draft,
+      packReferences,
     });
     this.setPackIntake(window, updated);
     this.pendingPackIntakeReviews.delete(window);
@@ -2293,6 +2333,7 @@ export class PackCreatorWorkspaceService {
       ...state,
       revision: state.revision + (request.preserveDraft || state.draft === request.message ? 0 : 1),
       draft: request.preserveDraft ? state.draft : request.message,
+      packReferences: request.packReferences ?? state.packReferences ?? [],
     });
     this.setPackIntake(window, updated);
     const contextSummary = (state.kind === "icons"
@@ -2337,6 +2378,7 @@ export class PackCreatorWorkspaceService {
       modelId: request.modelId,
       contextSummary,
       prompt: request.message,
+      packReferences: request.packReferences ?? updated.packReferences ?? [],
     });
     this.pendingPackIntakeReviews.set(window, {
       review,
@@ -2374,11 +2416,13 @@ export class PackCreatorWorkspaceService {
       text: pending.review.message,
       status: "sending" as const,
       createdAt: new Date().toISOString(),
+      ...(pending.review.packReferences.length ? { packReferences: pending.review.packReferences } : {}),
     };
     const sending = packIntakeStateSchemaV1.parse({
       ...state,
       revision: state.revision + 1,
       draft: pending.preserveDraft ? state.draft : "",
+      packReferences: state.packReferences ?? [],
       messages: [
         ...state.messages.map((message) => message.choice?.status === "pending"
           ? { ...message, choice: { ...message.choice, status: "superseded" as const } }
@@ -3185,8 +3229,9 @@ export class PackCreatorWorkspaceService {
     signal: AbortSignal,
     mode: PackChatExecutionMode = "interactive",
   ): Promise<PackChatStateV1> {
+    const references = this.activePackIntakeRequests.get(window)?.review.packReferences ?? [];
     const review = await this.preparePackChat(window, {
-      binding, message, modelId, preserveDraft: true, mode,
+      binding, message, modelId, preserveDraft: true, mode, packReferences: references,
     });
     const operation = this.sendPackChat(window, {
       binding, reviewId: review.reviewId,
@@ -3372,13 +3417,14 @@ export class PackCreatorWorkspaceService {
       throw packPromotionError(error, cleanupFailures);
     }
     const messages = state.messages
-      .map(({ messageId, requestId, role, text, status, createdAt }) => ({
+      .map(({ messageId, requestId, role, text, status, createdAt, packReferences }) => ({
         messageId,
         requestId,
         role,
         text,
         status,
         createdAt,
+        ...(packReferences?.length ? { packReferences } : {}),
       }));
     const migration: PendingPackIntakeWorkspace = {
       intakeId: request.intakeId,
@@ -3688,6 +3734,7 @@ export class PackCreatorWorkspaceService {
           })) ?? []),
         ].slice(-50),
         draft: pending.draft,
+        packReferences: pending.state.packReferences ?? [],
       }, currentChat.revision, pending.workspaceKind);
     }
     if (this.pendingPackIntakeWorkspaces.get(window) !== pending ||
@@ -4213,6 +4260,9 @@ export class PackCreatorWorkspaceService {
             mode: active.mode,
             packReferences: nextReferences,
           };
+          if (!active.dependencyBaseline) {
+            active.dependencyBaseline = snapshot.candidate!.output.dependencies;
+          }
           await this.mutatePackChat(window, snapshot.workspaceId, (state) => {
             this.assertPackChatWorkspaceCurrent(window, {
               kind: "component",
@@ -5337,7 +5387,7 @@ export class PackCreatorWorkspaceService {
             throw new Error("Give the region selector when specifying actionSelector.");
           }
           const workspace = this.requireWorkspace(window);
-          const snapshot = workspace.service.currentSnapshot();
+          let snapshot = workspace.service.currentSnapshot();
           const binding = workspaceBinding(snapshot);
           if (!snapshot.coveragePlan) {
             throw new Error("Save the coverage plan in the Canvas before capturing screenshots.");
@@ -5690,7 +5740,7 @@ export class PackCreatorWorkspaceService {
       stateId: string;
     },
   ): Promise<ComponentScreenshotComparison> {
-    return this.withActivePackToolWrite(window, async () => {
+    return this.runPackComparisonInOrder(window, () => this.withActivePackToolWrite(window, async () => {
       const workspace = this.requireWorkspace(window);
       let snapshot = workspace.service.currentSnapshot();
       const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === args.evidenceId);
@@ -5741,7 +5791,7 @@ export class PackCreatorWorkspaceService {
           comparison.differingPixelRatio,
         ),
       };
-    });
+    }));
   }
 
   async comparePatternScreenshots(
@@ -5755,7 +5805,7 @@ export class PackCreatorWorkspaceService {
     hotspots: NonNullable<ComponentScreenshotComparison["hotspots"]>;
     repair: FidelityRepairNote;
   }> {
-    return this.withActivePackToolWrite(window, async () => {
+    return this.runPackComparisonInOrder(window, () => this.withActivePackToolWrite(window, async () => {
       const workspace = this.requireWorkspace(window);
       let snapshot = workspace.service.currentSnapshot();
       const patternsFile = snapshot.candidate?.output.files.find((file) =>
@@ -5776,27 +5826,63 @@ export class PackCreatorWorkspaceService {
         item.stateId === args.stateId)) {
         throw new Error("The comparison case is not linked to the saved page pattern.");
       }
-      const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === args.evidenceId);
-      if (!receipt || receipt.representation !== "screenshot" || !isAcceptedPackEvidenceReview(receipt)) {
+      const placements = layout.placements as Array<{
+        componentId: string;
+        stateId: string | null;
+      }>;
+      const receipt = snapshot.selectedEvidence.find((item) =>
+        item.evidenceId === args.evidenceId);
+      if (!receipt || receipt.representation !== "screenshot" ||
+          !isAcceptedPackEvidenceReview(receipt)) {
         throw new Error("Review the page-pattern screenshot before comparing it.");
       }
-      const root = (layout.placements as Array<{ componentId: string; stateId: string | null }>)[0];
-      const componentId = root?.componentId;
-      const defaultState = snapshot.coveragePlan?.components.find((item) =>
-        item.componentId === componentId)?.states.default;
-      const binding = componentId
-        ? await this.comparisonPreview(workspace, componentId, args.profileId, root.stateId ??
-          (defaultState?.status === "capture" ? defaultState.stateId : "default"), args.evidenceId)
-        : null;
+      if (!receipt.captureGeometry || !isFullViewportCapture(receipt.captureGeometry)) {
+        throw new Error(
+          "Page-pattern comparison needs full-viewport evidence. Recapture the page without an element crop.",
+        );
+      }
+      const componentIds = [...new Set(placements.map((item) => item.componentId))];
+      const componentFixtures = Object.fromEntries(componentIds.map((componentId) => {
+        const placementState = placements.find((placement) =>
+          placement.componentId === componentId)?.stateId;
+        const fixture = this.patternComparisonFixture(
+          snapshot,
+          componentId,
+          args.evidenceId,
+          args.profileId,
+          placementState ?? null,
+        );
+        if (fixture === undefined) {
+          throw new Error(
+            `The ${componentId} component has no capture fixture for this page screenshot.`,
+          );
+        }
+        return [componentId, fixture as PackJsonValue];
+      })) as Record<string, PackJsonValue>;
+      const binding = await this.comparisonPatternPreview(
+        workspace,
+        args.patternId,
+        args.profileId,
+        args.stateId,
+        componentFixtures,
+        placements[0]!.componentId,
+      );
       snapshot = workspace.service.currentSnapshot();
-      if (!binding || !this.options.capturePreview || !this.options.capturePreviewStructure) {
-        throw new Error(`Open the matching isolated Pack preview before comparing the page pattern.${previewBlockReason(snapshot)}`);
+      if (!binding || !this.options.capturePreviewAt || !this.options.capturePreviewStructure) {
+        throw new Error(`Open the matching full-layout Pack preview before comparing the page pattern.${previewBlockReason(snapshot)}`);
       }
       const source = await workspace.evidenceStore.read(receipt);
-      const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, binding, true);
+      const aligned = await this.alignedComparisonImages(
+        window,
+        receipt,
+        source.bytes,
+        binding,
+        true,
+        true,
+      );
       const preview = aligned.preview;
-      // The structure is read at the source viewport, so its boxes compare with the captured layout.
-      const actualStructure = aligned.structure ?? await this.options.capturePreviewStructure(window, binding);
+      const actualStructure = aligned.structure ??
+        await this.options.capturePreviewStructure(window, binding);
       const text = this.textCheckInputs(receipt, aligned.textRuns);
       const pixels = withTextCheck(compareComponentPngs(aligned.source, preview, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
@@ -5849,7 +5935,7 @@ export class PackCreatorWorkspaceService {
           pixels.differingPixelRatio,
         ),
       };
-    });
+    }));
   }
 
   /**
@@ -5896,12 +5982,13 @@ export class PackCreatorWorkspaceService {
     sourceBytes: Uint8Array,
     binding: PackPreviewBindingV1,
     structure = false,
+    fullViewport = false,
   ): Promise<{ source: Uint8Array; preview: Uint8Array; structure?: Record<string, unknown>; textRuns?: TextRun[] }> {
     const geometry = receipt.captureGeometry;
     if (!geometry || !this.options.capturePreviewAt) {
       return { source: sourceBytes, preview: await this.options.capturePreview!(window, binding) };
     }
-    const element = geometry.crop ? geometry.element : undefined;
+    const element = !fullViewport && geometry.crop ? geometry.element : undefined;
     // The frame starts at the element's sub-pixel offset, so the inward crop of the preview has
     // the same pixel edges as the inward crop of the source.
     const frameBox = element ? {
@@ -5921,7 +6008,7 @@ export class PackCreatorWorkspaceService {
           structure,
           textRuns: true,
         }
-      : geometry.crop
+      : !fullViewport && geometry.crop
       ? {
           cssWidth: geometry.crop.width / geometry.pixelRatio,
           cssHeight: geometry.crop.height / geometry.pixelRatio,
@@ -5967,6 +6054,49 @@ export class PackCreatorWorkspaceService {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
+
+  private async comparisonPatternPreview(
+    workspace: OpenPackWorkspace,
+    patternId: string,
+    profileId: string,
+    stateId: string,
+    componentFixtures: Record<string, PackJsonValue>,
+    hostComponentId: string,
+  ) {
+    const service = workspace.service;
+    const snapshot = service.currentSnapshot();
+    const closed = await service.closePreview(workspaceBinding(snapshot));
+    await service.requestPatternPreview(
+      workspaceBinding(closed),
+      patternId,
+      profileId,
+      stateId,
+      componentFixtures,
+    );
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const binding = service.currentPatternPreviewBinding(patternId, profileId, stateId);
+      const status = service.currentSnapshot().preview.status;
+      if (binding || status !== "initializing" || Date.now() > deadline) return binding;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
+  private runPackComparisonInOrder<T>(
+    window: ReferenceBrowserWindow,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.packComparisonQueues.get(window) ?? Promise.resolve();
+    const result = previous.then(operation, operation);
+    const settled = result.then(() => undefined, () => undefined);
+    this.packComparisonQueues.set(window, settled);
+    void settled.then(() => {
+      if (this.packComparisonQueues.get(window) === settled) {
+        this.packComparisonQueues.delete(window);
+      }
+    });
+    return result;
+  }
   /**
    * Fills the component's capture fixture with the text and icons of the compared capture. Returns
    * undefined when the component has no capture fixture, so the preview uses its first test fixture.
@@ -5991,6 +6121,82 @@ export class PackCreatorWorkspaceService {
       throw new Error(`The capture fixture "${fixture.fixtureId}" filled with the captured text does not match ` +
         `fixtureSchema: ${error instanceof Error ? error.message : String(error)} Raise maxLength or widen the schema.`);
     }
+    return resolved.value;
+  }
+
+  private patternComparisonFixture(
+    snapshot: PackWorkspaceSnapshotV1,
+    componentId: string,
+    pageEvidenceId: string,
+    profileId: string,
+    componentStateId: string | null,
+  ): unknown {
+    const component = snapshot.candidate?.output.components.find((item) =>
+      item.componentId === componentId);
+    if (!component) return undefined;
+    const pageFixture = component.testFixtures.find((fixture) =>
+      fixture.fixtureId === `capture-${pageEvidenceId}`);
+    if (pageFixture) {
+      return this.resolveComparisonFixture(component, pageFixture, pageEvidenceId);
+    }
+    const componentEvidenceIds = component.evidenceIds.filter((evidenceId) =>
+      evidenceId !== pageEvidenceId &&
+      snapshot.selectedEvidence.some((receipt) =>
+        receipt.evidenceId === evidenceId &&
+        receipt.renderProfile?.profileId === profileId &&
+        receipt.provenance && "captureContext" in receipt.provenance &&
+        (!receipt.provenance.captureContext?.stateId || !componentStateId ||
+          receipt.provenance.captureContext.stateId === componentStateId)));
+    for (const evidenceId of componentEvidenceIds) {
+      const fixture = component.testFixtures.find((item) =>
+        item.fixtureId === `capture-${evidenceId}`);
+      if (fixture) return this.resolveComparisonFixture(component, fixture, evidenceId);
+    }
+    const generic = component.testFixtures.find((fixture) => fixture.fixtureId === "capture");
+    if (generic) {
+      const tokens = resolveCaptureTokens(generic.values, null);
+      if (tokens.tokens) {
+        throw new Error(
+          `The ${componentId} component uses generic capture tokens. ` +
+          `Add a capture-${componentEvidenceIds[0] ?? "component-evidence-id"} fixture backed by ` +
+          "this component's own capture before comparing the page.",
+        );
+      }
+      return generic.values;
+    }
+    const fallback = component.testFixtures[0];
+    if (!fallback) return undefined;
+    const tokens = resolveCaptureTokens(fallback.values, null);
+    if (tokens.tokens) {
+      throw new Error(
+        `The ${componentId} component's fallback fixture contains capture tokens. ` +
+        "Add a capture fixture for this component's own reviewed evidence before comparing the page.",
+      );
+    }
+    validatePackLocalValue(component.fixtureSchema, fallback.values);
+    return fallback.values;
+  }
+
+  private resolveComparisonFixture(
+    component: PackComponentV1,
+    fixture: { fixtureId: string; values: unknown },
+    evidenceId: string,
+  ): unknown {
+    const content = this.capturedContent.get(evidenceId) ?? null;
+    const resolved = resolveCaptureTokens(fixture.values, content);
+    if (resolved.tokens && !content) {
+      throw new Error(
+        `The captured text of ${evidenceId} is not available in this app session. ` +
+        "Capture the element again, then compare the page.",
+      );
+    }
+    if (resolved.unresolved.length) {
+      throw new Error(
+        `The capture fixture "${fixture.fixtureId}" uses tokens that ${evidenceId} does not have: ` +
+        `${resolved.unresolved.join(", ")}.`,
+      );
+    }
+    validatePackLocalValue(component.fixtureSchema, resolved.value);
     return resolved.value;
   }
 
@@ -8438,6 +8644,10 @@ export class PackCreatorWorkspaceService {
       ? componentPackProgress(workspace.workspace.service.currentSnapshot())
       : null;
     active.completion = this.runPackChatRequest(window, active);
+    if (workspace.kind === "component") {
+      active.dependencyBaseline =
+        workspace.workspace.service.currentSnapshot().candidate?.output.dependencies ?? [];
+    }
     if (workspace.kind !== "component" || pending.continuationOf || progressBefore === null ||
         pending.mode === "plan") {
       return active.completion;
@@ -8612,10 +8822,17 @@ export class PackCreatorWorkspaceService {
       message.choice?.changeSetId === changeSet.changeSetId)) {
       throw new Error("Resolve the Pack choice card before applying this change.");
     }
+    const guardedPinRebase = Boolean(
+      requestGuard &&
+      "candidate" in changeSet &&
+      requestGuard.active.mode === "autopilot" &&
+      requestGuard.active.dependencyBaseline &&
+      changeSet.packReferences?.length,
+    );
     const stale = changeSet.binding.workspaceId !== request.binding.workspaceId ||
       !hasCurrentContentHash(request, packChatStoredContentHash(changeSet)) ||
       ("candidate" in changeSet && Boolean(changeSet.packReferences?.length) &&
-        !samePackChatBinding(changeSet.binding, request.binding)) ||
+        !guardedPinRebase && !samePackChatBinding(changeSet.binding, request.binding)) ||
       ("brief" in changeSet && changeSet.briefHash !== packBriefHash(changeSet.brief)) ||
       ("change" in changeSet && changeSet.changeHash !== packChatChangeHash(changeSet.change));
     if (stale) {
@@ -8782,8 +8999,41 @@ export class PackCreatorWorkspaceService {
           JSON.stringify(candidate.compatibility) !== JSON.stringify(snapshot.brief.requestedCompatibility)) {
         throw new Error("The Pack change set does not match the current product brief.");
       }
-      workspace.workspace.service.replaceCandidate(candidate, request.binding);
-      const proposedHash = changeSet.candidateHash;
+      const current = workspace.workspace.service.currentSnapshot();
+      let candidateToApply = candidate;
+      if (guardedPinRebase) {
+        const baseline = new Map(requestGuard!.active.dependencyBaseline!.map((pin) =>
+          [pin.packId, pin]));
+        const currentPins = new Map(
+          (current.candidate?.output.dependencies ?? []).map((pin) => [pin.packId, pin]),
+        );
+        const proposedPins = new Map(candidate.dependencies.map((pin) => [pin.packId, pin]));
+        for (const reference of changeSet.packReferences ?? []) {
+          const before = baseline.get(reference.packId);
+          const now = currentPins.get(reference.packId);
+          const proposed = proposedPins.get(reference.packId);
+          const same = JSON.stringify(before) === JSON.stringify(now);
+          const alreadyApplied = JSON.stringify(now) === JSON.stringify(proposed);
+          if (!same && !alreadyApplied) {
+            throw new Error(
+              `The ${reference.name} dependency changed while its pin proposal was being applied.`,
+            );
+          }
+        }
+        const pinnedIds = new Set(changeSet.packReferences?.map((reference) => reference.packId));
+        candidateToApply = validatePackCandidateOutput({
+          ...current.candidate!.output,
+          dependencies: [
+            ...(current.candidate?.output.dependencies ?? []).filter((pin) => !pinnedIds.has(pin.packId)),
+            ...candidate.dependencies.filter((pin) => pinnedIds.has(pin.packId)),
+          ],
+        }, candidateSelection(current));
+      }
+      workspace.workspace.service.replaceCandidate(candidateToApply, workspaceBinding(current));
+      const appliedHash = computePackCandidateHash(
+        workspace.workspace.service.currentSnapshot().candidate!.output,
+        sha256,
+      );
       if (window.isDestroyed() || this.openWorkspaces.get(window) !== workspace.workspace) {
         throw new Error("The Pack workspace owner changed.");
       }
@@ -8803,7 +9053,7 @@ export class PackCreatorWorkspaceService {
           const currentWorkspace = this.openWorkspaces.get(window);
           if (currentWorkspace === workspace.workspace && previousCandidate) {
             const current = currentWorkspace.service.currentSnapshot();
-            if (current.candidate?.contentHash === proposedHash) {
+            if (current.candidate?.contentHash === appliedHash) {
               currentWorkspace.service.replaceCandidate(
                 previousCandidate,
                 workspaceBinding(current),
@@ -9914,21 +10164,45 @@ export class PackCreatorWorkspaceService {
         };
       });
       if (active.mode === "autopilot" && workspace.kind === "component") {
-        const dependencyChangeSetId = active.dependencyChangeSetId;
-        const requestedChangeSet = dependencyChangeSetId
-          ? committed.changeSets.find((item) => item.changeSetId === dependencyChangeSetId)
-          : changeSet && autopilotAcceptsComponentChangeSet(changeSet)
-            ? committed.changeSets.find((item) => item.changeSetId === changeSet.changeSetId)
-            : undefined;
-        if (requestedChangeSet && requestedChangeSet.status === "proposed") {
+        let accepted = committed;
+        const requestChangeSets = committed.changeSets.filter((item) =>
+          item.requestId === review.reviewId &&
+          item.status === "proposed" &&
+          autopilotAcceptsComponentChangeSet(item));
+        for (const requestedChangeSet of requestChangeSets) {
           if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
-          const accepted = await this.withActivePackToolWrite(window, () =>
+          const ownedChoiceId = committed.messages.find((message) =>
+            message.choice?.changeSetId === requestedChangeSet.changeSetId &&
+            message.choice.status === "pending")?.choice?.choiceId;
+          accepted = await this.withActivePackToolWrite(window, () =>
             this.acceptPackChatChangeSetCore(window, {
               binding: this.bindingForPackChatWorkspace(window, workspace),
               changeSetId: requestedChangeSet.changeSetId,
               contentHash: packChatStoredContentHash(requestedChangeSet),
-            }, undefined, active));
+            }, ownedChoiceId, active));
+          active.dependencyBaseline =
+            workspace.workspace.service.currentSnapshot().candidate?.output.dependencies ?? [];
           activity.emitTerminal("complete", responseMessage);
+          const pendingChoice = accepted.messages.find((message) =>
+            message.choice?.changeSetId === requestedChangeSet.changeSetId &&
+            message.choice.status === "pending")?.choice;
+          if (pendingChoice) {
+            accepted = await this.mutatePackChat(window, review.binding.workspaceId, (state) => ({
+              ...state,
+              messages: state.messages.map((message) =>
+                message.choice?.changeSetId === requestedChangeSet.changeSetId &&
+                message.choice.status === "pending"
+                  ? { ...message, choice: {
+                      ...message.choice,
+                      status: "resolved" as const,
+                      selectedOptionId: message.choice.options.find((option) =>
+                        option.effect === "approve-change")?.optionId,
+                    } }
+                  : message),
+            }));
+          }
+        }
+        if (requestChangeSets.length) {
           delete active.dependencyChangeSetId;
           return accepted;
         }
