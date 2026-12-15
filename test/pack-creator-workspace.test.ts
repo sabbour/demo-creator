@@ -45,6 +45,8 @@ import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackProgress, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { componentFidelityInputKey } from "../src/shared/pack-component-coverage.js";
+import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
@@ -52,6 +54,7 @@ import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
 import { PackCreatorService, type PackCreatorModel } from "../src/main/pack-creator-service.js";
+import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
 import type { PackDraftPackageV1, PackStore, PackStoredWorkspaceV1 } from "../src/main/pack-store.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import {
@@ -91,7 +94,7 @@ function createHarness(
     "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "rediscoverIconInventory" |
     "builder" | "applyCaptureProfile" | "promotePackScope" |
     "withComponentState" | "observeComponentOpenState" | "captureElementBox" |
-    "capturePairedComponentStructure" | "previewHost"
+    "capturePairedComponentStructure" | "previewHost" | "consumerCheckAdapter"
   >>,
   acceptedLibrary?: {
     records: PackLibraryRecordV1[];
@@ -241,7 +244,9 @@ function createHarness(
   const service = new PackCreatorWorkspaceService({
     store,
     model: {
-      isModelAvailable: (modelId: string) => modelAvailable && modelId === "model-live",
+      isModelAvailable: (modelId: string) =>
+        modelAvailable && ["model-live", "gpt-6.2-sol"].includes(modelId),
+      async waitForRequestIdle() {},
       generatePackCandidate: async () => {
         throw new Error("No model request is expected in this test.");
       },
@@ -264,6 +269,21 @@ function createHarness(
     ...(getIconCollections ? { getIconCollections } : {}),
     onSnapshot: (_window, snapshot) => sent.push(snapshot),
     library: {
+      accept: async (_binding: unknown, packageContentHash: string) => ({
+        schemaVersion: 1,
+        status: "accepted",
+        packId: "sample-pack",
+        version: "0.1.0",
+        kind: "component-pack",
+        contentHash: packageContentHash,
+        acceptedAt: "2026-12-14T00:00:00.000Z",
+        packageLocator: "fixture",
+        package: {
+          manifest: { identity: { packId: "sample-pack", version: "0.1.0", name: "Sample Pack" } },
+          files: [],
+          manifestYaml: "",
+        },
+      } as never),
       listRecords: async () => acceptedLibrary?.records ?? [],
       listMetadata: async () => acceptedLibrary?.metadata ?? [],
       listPackDependents: async () => [],
@@ -619,6 +639,7 @@ test("workspace routes candidate validation to the main service", async () => {
     schemaVersion: 1,
     kind: "validate-candidate",
     binding,
+    modelId: "model-live",
   }), /Create and save a materialized Pack candidate before validation/i);
 });
 
@@ -8156,6 +8177,180 @@ test("browser capture with an existing candidate binds a new same-origin referen
   );
 });
 
+test("pack_capture_evidence keeps a run active when same-origin capture saves a new reference", async () => {
+  const browserId = "44444444-4444-4444-8444-444444444444";
+  const modelStarted = deferred<void>();
+  const modelGate = deferred<void>();
+  const lifecycleEvents: string[] = [];
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => ({
+      ...makeBrowserCapture(browserId),
+      origin: { kind: "public-web" as const, url: "http://127.0.0.1:55997/items?view=grid#top" },
+    }),
+    realpathSync("."),
+    () => ({ width: 1, height: 1 }),
+    async () => {
+      modelStarted.resolve();
+      await modelGate.promise;
+      return { message: "Captured.", changeSet: null };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => browserId,
+    {
+      isOriginApprovedForPack: (_window, targetUrl, _scopeKey) =>
+        new URL(targetUrl).origin === "http://127.0.0.1:55997",
+    },
+  );
+  (harness.service as unknown as {
+    options: { recordLifecycle?: (event: string) => void };
+  }).options.recordLifecycle = (event) => {
+    lifecycleEvents.push(event);
+  };
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(
+    created.workspaceId,
+    "source-main",
+    "http://127.0.0.1:55997/",
+  );
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, {
+      service: PackCreatorService;
+    }>;
+  }).openWorkspaces.get(harness.window)!;
+  const candidate = makeCandidate(created);
+  candidate.components[0]!.targets = ["overview"];
+  candidate.selectedEvidenceIds = [];
+  candidate.components[0]!.evidenceIds = [];
+  candidate.findings = [{
+    code: "required-evidence",
+    severity: "warning",
+    message: "The overview needs surface evidence.",
+    componentId: "overview",
+    path: null,
+  }];
+  let current = created;
+  current = open.service.updateCoveragePlan({
+    schemaVersion: 1,
+    pages: { "detail-overview": { status: "planned", patternIds: ["overview-a"] } },
+    components: [{
+      componentId: "overview",
+      states: { default: { status: "capture", stateId: "default" } },
+    }],
+  }, makeBinding(current));
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(current),
+    message: "Capture the overview from this page.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(current),
+    reviewId: review.reviewId,
+  });
+  await modelStarted.promise;
+
+  const capturedRaw = await harness.service.componentEvidenceTools(harness.window)[0]!.handler!({
+    referenceId: "source-main",
+    surfaceId: "overview",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    stateId: "default",
+  }, {
+    sessionId: "session",
+    toolCallId: "capture-new-reference",
+    toolName: "pack_capture_evidence",
+    arguments: {},
+  });
+  assert.equal(typeof capturedRaw, "string", JSON.stringify(capturedRaw));
+  const captured = JSON.parse(capturedRaw as string) as { evidenceId?: string };
+  assert.ok(captured.evidenceId);
+  const active = harness.service.currentActivePackChatRequest(harness.window);
+  assert.ok(active);
+  const final = harness.service.currentSnapshot(harness.window)!;
+  assert.equal(active.binding.expectedWorkspaceRevision, final.revision);
+  assert.equal(final.selectedEvidence.some((item) =>
+    item.evidenceId === captured.evidenceId &&
+    item.locator.kind === "public-url" &&
+    item.locator.value === "http://127.0.0.1:55997/items"), true);
+  assert.equal(lifecycleEvents.includes("pack-chat-aborted-by-change"), false);
+
+  modelGate.resolve();
+  assert.ok(await sending);
+  assert.equal(lifecycleEvents.includes("pack-chat-aborted-by-change"), false);
+  harness.destroy();
+});
+
+test("IPC browser capture still stops a Pack Chat run when a new reference is saved", async () => {
+  const browserId = "55555555-5555-4555-8555-555555555555";
+  const modelStarted = deferred<AbortSignal>();
+  const modelGate = deferred<void>();
+  const lifecycleEvents: string[] = [];
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => ({
+      ...makeBrowserCapture(browserId),
+      origin: { kind: "public-web" as const, url: "http://127.0.0.1:55997/items" },
+    }),
+    realpathSync("."),
+    () => ({ width: 1, height: 1 }),
+    async (_prompt, _modelId, _attachments, signal) => {
+      modelStarted.resolve(signal!);
+      await modelGate.promise;
+      return { message: "Captured.", changeSet: null };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      isOriginApprovedForPack: (_window, targetUrl, _scopeKey) =>
+        new URL(targetUrl).origin === "http://127.0.0.1:55997",
+    },
+  );
+  (harness.service as unknown as {
+    options: { recordLifecycle?: (event: string) => void };
+  }).options.recordLifecycle = (event) => {
+    lifecycleEvents.push(event);
+  };
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(
+    created.workspaceId,
+    "source-main",
+    "http://127.0.0.1:55997/",
+  );
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(created),
+    message: "Wait while I capture the page.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(created),
+    reviewId: review.reviewId,
+  });
+  const signal = await modelStarted.promise;
+
+  const preview = await harness.service.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(created, browserId),
+  );
+  assert.notEqual(preview.referenceId, "source-main");
+  assert.equal(signal.aborted, true);
+  assert.equal(lifecycleEvents.includes("pack-chat-aborted-by-change"), true);
+
+  modelGate.resolve();
+  await sending;
+  harness.destroy();
+});
+
 test("component evidence tool keeps Pack Chat current and records pending capture source metadata", async () => {
   const browserId = "33333333-3333-4333-8333-333333333333";
   const captured = makeBrowserCapture(browserId);
@@ -9999,6 +10194,803 @@ async function writeTurnNote(h: ReturnType<typeof createHarness>, turn: number):
   const write = h.service.workspaceTools(h.window).find((tool) => tool.name === "pack_workspace_write")!;
   await write.handler!({ path: `notes/turn-${turn}.md`, role: "design", content: `Turn ${turn}.` }, {} as never);
 }
+
+async function consumerCheckReadyHarness(
+  model: NonNullable<PackCreatorModel["generatePackChatResponse"]>,
+  adapter: PackConsumerSmokeAdapter,
+) {
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    model,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { async operateWorkspace(snapshot) {
+      return {
+        schemaVersion: 1,
+        operation: "list",
+        files: snapshot.candidate!.output.files,
+        result: { kind: "list", paths: [] },
+      } as never;
+    } },
+    undefined,
+    undefined,
+    {
+      builder: {
+        async build(_snapshot, draft) {
+          return {
+            result: {
+              schemaVersion: 1,
+              status: "succeeded",
+              binding: draft.manifest.build.binding,
+              runtime: draft.manifest.build.runtime,
+              options: draft.manifest.build.options,
+              diagnostics: [],
+              outputs: [{
+                path: "build/overview.js",
+                role: "built-js",
+                mime: "text/javascript",
+                byteCount: 1,
+                sha256: "a".repeat(64),
+              }],
+              buildHash: "b".repeat(64),
+            },
+            draftPackage: draft,
+          };
+        },
+      },
+      consumerCheckAdapter: adapter,
+    },
+  );
+  const created = harness.service.create(harness.window, makeBrief());
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, {
+      service: PackCreatorService;
+    }>;
+  }).openWorkspaces.get(harness.window)!;
+  const candidate = makeCandidate(created);
+  candidate.selectedEvidenceIds = [];
+  candidate.components[0]!.evidenceIds = [];
+  candidate.files.push({
+    path: "design/values.json",
+    role: "tokens",
+    content: JSON.stringify({
+      schemaVersion: 1,
+      categories: {
+        spacing: [{ role: "gap", value: "16px", evidenceId: "evidence-primary" }],
+      },
+    }),
+  }, {
+    path: "design/patterns.json",
+    role: "layout",
+    content: JSON.stringify({
+      schemaVersion: 1,
+      patterns: [{
+        patternId: "overview-page",
+        name: "Overview",
+        type: "detail-overview",
+        componentIds: ["overview"],
+        tokenIds: [],
+        evidence: [{
+          sourceUrl: "https://example.test/",
+          evidenceId: "evidence-primary",
+          profileId: "desktop-light",
+          stateId: "default",
+        }],
+        layouts: [{
+          profileId: "desktop-light",
+          stateId: "default",
+          breakpoint: { minWidth: 320, maxWidth: 1280 },
+          regions: [{
+            regionId: "content",
+            role: "content",
+            parentRegionId: null,
+            order: 0,
+            bounds: { x: 0, y: 0, width: 320, height: 200 },
+            columns: 1,
+            alignment: "stretch",
+            density: "comfortable",
+            scroll: "none",
+            sticky: false,
+            spacingTokenIds: [],
+            componentPlacementIds: ["overview-placement"],
+          }],
+          placements: [{
+            placementId: "overview-placement",
+            componentId: "overview",
+            regionId: "content",
+            variantId: null,
+            stateId: "default",
+            order: 0,
+            bounds: { x: 0, y: 0, width: 320, height: 200 },
+          }],
+          form: null,
+        }],
+      }],
+    }),
+  }, {
+    path: "DESIGN.md",
+    role: "design",
+    content: "## Page and form patterns\n\n- Overview.",
+  });
+  const receipt = {
+    ...makeReceipt(),
+    evidenceId: "evidence-primary",
+    representation: "screenshot" as const,
+    supplyPurposes: ["local-review" as const, "model-context" as const, "pack-asset" as const],
+    assetId: null,
+    renderProfile: created.brief.requestedCompatibility.renderProfiles[0]!,
+    provenance: {
+      kind: "public-web" as const,
+      url: "https://example.test/",
+      workspaceId: created.workspaceId,
+      workspaceRevision: created.revision,
+      workspaceGeneration: 1,
+      browserId: "11111111-1111-4111-8111-111111111111",
+      browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateId: "default",
+        stateDescription: "Default view",
+      },
+    },
+  };
+  assert.ok(receipt.evidenceId);
+  harness.evidenceStore.register(receipt, {
+    bytes: evidenceBytes(),
+    mimeType: "image/png",
+  });
+  (open.service as unknown as {
+    evidenceMaterials: Map<string, unknown>;
+  }).evidenceMaterials.set(receipt.evidenceId, {
+    receipt,
+    bytes: evidenceBytes(),
+    mimeType: "image/png",
+  });
+  let current = created;
+  (open.service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...current,
+    selectedEvidence: [receipt],
+    revision: current.revision + 1,
+  };
+  current = open.service.currentSnapshot();
+  candidate.selectedEvidenceIds = ["evidence-primary"];
+  candidate.components[0]!.evidenceIds = ["evidence-primary"];
+  current = open.service.replaceCandidate(
+    JSON.parse(JSON.stringify(candidate)),
+    makeBinding(current),
+  );
+  const componentCase = {
+    componentId: "overview",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+  } as const;
+  const patternCase = {
+    patternId: "overview-page",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+  } as const;
+  const absent = { status: "absent" as const, componentIds: [], patternIds: [],
+    evidenceIds: [receipt.evidenceId], reason: "Not present." };
+  current = {
+    ...current,
+    selectedEvidence: [receipt],
+    candidate: current.candidate ? {
+      ...current.candidate,
+      output: {
+        ...current.candidate.output,
+        selectedEvidenceIds: [receipt.evidenceId],
+        components: current.candidate.output.components.map((component: typeof candidate.components[number]) => ({
+          ...component,
+          evidenceIds: [receipt.evidenceId],
+        })),
+      },
+    } : null,
+    coveragePlan: {
+      schemaVersion: 1,
+      buildingBlocks: packComponentBuildingBlockTaxonomy.map((blockId) =>
+        blockId === "detail-overview-page" ? {
+          blockId,
+          status: "supported",
+          componentIds: ["overview"],
+          patternIds: ["overview-page"],
+          evidenceIds: [receipt.evidenceId],
+          reason: null,
+        } : { blockId, ...absent }),
+      pages: Object.fromEntries(["detail-overview", "list-browse", "create-edit-form", "wizard",
+        "settings", "side-panel", "dialog", "empty-state", "error-state", "dashboard"].map((page) => [
+        page,
+        page === "detail-overview"
+          ? { status: "planned", patternIds: ["overview-page"] }
+          : { status: "not-present", reason: "Not present.", evidenceIds: [receipt.evidenceId] },
+      ])) as never,
+      components: [{
+        componentId: "overview",
+        states: { default: { status: "capture", stateId: "default" } },
+      }],
+    },
+    build: {
+      schemaVersion: 1,
+      status: "succeeded",
+      binding: {
+        candidateId: current.candidate!.candidateId,
+        candidateRevision: current.candidate!.revision,
+        candidateHash: current.candidate!.contentHash,
+        sourceHash: "a".repeat(64),
+        styleHash: "a".repeat(64),
+        assetHash: "a".repeat(64),
+        runtimeManifestHash: "a".repeat(64),
+      },
+      runtime: created.runtime,
+      options: {
+        platform: "browser",
+        format: "esm",
+        target: "chrome132",
+        jsx: "automatic",
+        production: true,
+        splitting: false,
+      },
+      diagnostics: [],
+      outputs: [{
+        path: "build/overview.js",
+        role: "built-js",
+        mime: "text/javascript",
+        byteCount: 1,
+        sha256: "a".repeat(64),
+      }],
+      buildHash: "b".repeat(64),
+    },
+  };
+  current = {
+    ...current,
+    fidelity: [{
+      ...componentCase,
+      status: "matched",
+      threshold: 0.05,
+      differingPixelRatio: 0,
+      differingPixels: 0,
+      comparedPixels: 1,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      evidencePaths: [],
+      reason: null,
+      comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(current, componentCase),
+    }],
+    patternFidelity: [{
+      ...patternCase,
+      status: "matched",
+      threshold: 0.05,
+      differingPixelRatio: 0,
+      evidencePaths: [],
+      reason: null,
+      comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(current, patternCase),
+      structureDifferences: [],
+    }],
+  };
+  (open.service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = current;
+  const preparedDraft = (open.service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
+  preparedDraft.manifest.build = structuredClone(current.build!);
+  preparedDraft.manifest.build.binding.runtimeManifestHash =
+    preparedDraft.manifest.runtimeManifestHash;
+  preparedDraft.manifest.components[0]!.builtEntry = "build/overview.js";
+  preparedDraft.manifest.components[0]!.buildHash = "b".repeat(64);
+  preparedDraft.files.push({ path: "build/overview.js", bytes: new Uint8Array([1]) });
+  preparedDraft.manifest.files.push({
+    path: "build/overview.js",
+    role: "built-js",
+    mime: "text/javascript",
+    byteCount: 1,
+    sha256: sha256(new Uint8Array([1])),
+  });
+  preparedDraft.manifest.build.outputs[0]!.sha256 = sha256(new Uint8Array([1]));
+  const preparedHashes = (await import("../src/shared/pack-validation.js"))
+    .computePackValidationInputHashesV1(preparedDraft.manifest, sha256);
+  preparedDraft.manifest.build.binding.sourceHash = preparedHashes.source;
+  preparedDraft.manifest.validation = preparedDraft.manifest.validation.map((record) => ({
+    ...record,
+    inputHashes: preparedHashes,
+  }));
+  assert.deepEqual(
+    (await import("../src/shared/pack-component-coverage.js")).componentPackCoverage(current).blockers,
+    [],
+  );
+  assert.deepEqual(
+    (await import("../src/shared/pack-component-coverage.js")).componentPackCoverage(current).fidelityMissing,
+    [],
+  );
+  assert.equal(open.service.consumerCheckPending(), true);
+  return { harness, workspace: open.service };
+}
+
+test("a completing Pack chat build defers the consumer model until the request ends", async () => {
+  let requestOpen = false;
+  let runAgentCalls = 0;
+  let consumerModelId = "";
+  let buildResult = "";
+  const adapter: PackConsumerSmokeAdapter = {
+    async runAgent({ kit, workspace, modelId }) {
+      runAgentCalls++;
+      consumerModelId = modelId;
+      assert.deepEqual(
+        (await import("../src/shared/pack-component-coverage.js"))
+          .componentPackCoverage(workspace).fidelityMissing,
+        [],
+      );
+      assert.equal(requestOpen, false);
+      const manifest = JSON.parse(new TextDecoder().decode(
+        kit.files.find((file) => file.path === kit.manifest.consumerManifestPath)!.bytes,
+      ));
+      return {
+        files: [{
+          path: "consumer/smoke.tsx",
+          content: `import Template from "kit"; export default () => <Template />;\n//${JSON.stringify(manifest.identityMap)}`,
+        }],
+        usage: { modelRequests: 1, toolCalls: 1 },
+      };
+    },
+    async render({ recipe, inputIndex, output }) {
+      return {
+        identities: JSON.parse(output.files[0]!.content.split("//")[1]!),
+        visibleText: Object.values(recipe.inputs[inputIndex]!.values)
+          .filter((value): value is string => typeof value === "string"),
+      };
+    },
+  };
+  const { harness } = await consumerCheckReadyHarness(async (_prompt, _modelId, _attachments, signal) => {
+    requestOpen = true;
+    signal.addEventListener("abort", () => { requestOpen = false; }, { once: true });
+    const beforeTool = harness.service.currentSnapshot(harness.window)!;
+    const beforeCoverage = (await import("../src/shared/pack-component-coverage.js"))
+      .componentPackCoverage(beforeTool);
+    assert.deepEqual(beforeCoverage.gaps, [], JSON.stringify(beforeTool));
+    const tool = harness.service.workspaceTools(harness.window).find((item) => item.name === "pack_build")!;
+    const rawBuildResult = await tool.handler!({}, {
+      toolName: "pack_build",
+      toolCallId: "final-build",
+      sessionId: "session",
+      arguments: {},
+      signal,
+    });
+    buildResult = typeof rawBuildResult === "string"
+      ? rawBuildResult
+      : JSON.stringify(rawBuildResult);
+    requestOpen = false;
+    return { message: "Pack build requested.", changeSet: null };
+  }, adapter);
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  assert.equal(snapshot.request, null);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    message: "Finish the Pack.",
+    modelId: "gpt-6.2-sol",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    reviewId: review.reviewId,
+  });
+  const parsedBuildResult = buildResult.startsWith("{") ? JSON.parse(buildResult) : null;
+  assert.equal(parsedBuildResult?.textResultForLlm
+    ? JSON.parse(parsedBuildResult.textResultForLlm).status
+    : parsedBuildResult?.status ?? "consumer-check-pending", "consumer-check-pending", buildResult);
+  assert.equal(runAgentCalls, 1);
+  assert.equal(consumerModelId, "gpt-6.2-sol");
+  assert.equal(harness.service.currentSnapshot(harness.window)?.consumerCheck?.status, "passed");
+  assert.ok(state.messages.some((message) =>
+    message.text.includes("Consumer smoke test passed")));
+  harness.destroy();
+});
+
+test("a passing host consumer check lets Autopilot accept the Pack without a no-progress stop", async () => {
+  let accepted = 0;
+  let runAgentCalls = 0;
+  let componentService: PackCreatorService;
+  const adapter: PackConsumerSmokeAdapter = {
+    async runAgent({ kit }) {
+      runAgentCalls++;
+      const manifest = JSON.parse(new TextDecoder().decode(
+        kit.files.find((file) => file.path === kit.manifest.consumerManifestPath)!.bytes,
+      ));
+      return {
+        files: [{
+          path: "consumer/smoke.tsx",
+          content: `import Template from "kit"; export default () => <Template />;\n//${JSON.stringify(manifest.identityMap)}`,
+        }],
+        usage: { modelRequests: 1, toolCalls: 1 },
+      };
+    },
+    async render({ recipe, inputIndex, output }) {
+      return {
+        identities: JSON.parse(output.files[0]!.content.split("//")[1]!),
+        visibleText: Object.values(recipe.inputs[inputIndex]!.values)
+          .filter((value): value is string => typeof value === "string"),
+      };
+    },
+  };
+  const { harness } = await consumerCheckReadyHarness(async () => {
+    const current = componentService.currentSnapshot();
+    (componentService as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+      ...current,
+      fidelity: current.fidelity?.map((item) => ({
+        ...item,
+        inputKey: componentFidelityInputKey(current, item),
+      })),
+      patternFidelity: current.patternFidelity?.map((item) => ({
+        ...item,
+        inputKey: componentFidelityInputKey(current, item),
+      })),
+    };
+    return {
+      message: "The Pack is ready for validation.",
+      changeSet: null,
+    };
+  }, adapter);
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  }).openWorkspaces.get(harness.window)!;
+  componentService = open.service;
+  componentService.libraryAcceptanceData = (() => ({
+    schemaVersion: 1,
+    binding: makeBinding(componentService.currentSnapshot()),
+    candidate: null,
+    packageContentHash: "c".repeat(64),
+    canAccept: true,
+    blockers: [],
+  })) as never;
+  open.service.acceptLibrary = (async () => {
+    accepted++;
+    return {
+      schemaVersion: 1,
+      status: "accepted",
+      packId: "sample-pack",
+      version: "0.1.0",
+      contentHash: "a".repeat(64),
+      packageLocator: "fixture",
+    } as never;
+  }) as typeof open.service.acceptLibrary;
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    message: "Finish the Pack.",
+    modelId: "model-live",
+    mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    reviewId: review.reviewId,
+  });
+  const finalSnapshot = harness.service.currentSnapshot(harness.window)!;
+  assert.equal(runAgentCalls, 1);
+  assert.equal(accepted, 1, JSON.stringify({
+    messages: state.messages,
+    consumerCheck: finalSnapshot.consumerCheck,
+    coverage: (await import("../src/shared/pack-component-coverage.js"))
+      .componentPackCoverage(finalSnapshot),
+    currentKeys: [
+      componentFidelityInputKey(finalSnapshot, finalSnapshot.fidelity![0]!),
+      componentFidelityInputKey(finalSnapshot, finalSnapshot.patternFidelity![0]!),
+    ],
+    storedKeys: [
+      finalSnapshot.fidelity![0]!.inputKey,
+      finalSnapshot.patternFidelity![0]!.inputKey,
+    ],
+  }));
+  assert.ok(!state.messages.some((message) => message.text.includes("no measurable progress")));
+  harness.destroy();
+});
+
+test("Autopilot prepares validation, save, smoke, and acceptance in order", async () => {
+  const order: string[] = [];
+  const adapter: PackConsumerSmokeAdapter = {
+    async runAgent({ kit }) {
+      order.push("smoke");
+      const manifest = JSON.parse(new TextDecoder().decode(
+        kit.files.find((file) => file.path === kit.manifest.consumerManifestPath)!.bytes,
+      ));
+      return {
+        files: [{
+          path: "consumer/smoke.tsx",
+          content: `import Template from "kit"; export default () => <Template />;\n//${JSON.stringify(manifest.identityMap)}`,
+        }],
+        usage: { modelRequests: 1, toolCalls: 1 },
+      };
+    },
+    async render({ recipe, inputIndex, output }) {
+      return {
+        identities: JSON.parse(output.files[0]!.content.split("//")[1]!),
+        visibleText: Object.values(recipe.inputs[inputIndex]!.values)
+          .filter((value): value is string => typeof value === "string"),
+      };
+    },
+  };
+  const { harness } = await consumerCheckReadyHarness(async () => ({
+    message: "The Pack is ready for validation.",
+    changeSet: null,
+  }), adapter);
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  }).openWorkspaces.get(harness.window)!;
+  const validate = open.service.validateCandidate.bind(open.service);
+  open.service.validateCandidate = async (...args) => {
+    order.push("validate");
+    return validate(...args);
+  };
+  const save = open.service.saveDraft.bind(open.service);
+  open.service.saveDraft = async (...args) => {
+    order.push("save");
+    return save(...args);
+  };
+  const acceptance = open.service.libraryAcceptanceData.bind(open.service);
+  open.service.libraryAcceptanceData = (binding) => {
+    order.push("acceptance");
+    return acceptance(binding);
+  };
+  const internal = open.service as unknown as {
+    draftPackage: PackDraftPackageV1;
+  };
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  internal.draftPackage.manifest.build = internal.draftPackage.manifest.build.status === "succeeded"
+    ? internal.draftPackage.manifest.build
+    : {
+      ...snapshot.build!,
+      binding: {
+        ...snapshot.build!.binding,
+        candidateHash: snapshot.candidate!.contentHash,
+        runtimeManifestHash: internal.draftPackage.manifest.runtimeManifestHash,
+      },
+    } as never;
+  for (const output of internal.draftPackage.manifest.build.outputs) {
+    const bytes = new Uint8Array([1]);
+    internal.draftPackage.files = internal.draftPackage.files.filter((file) => file.path !== output.path);
+    internal.draftPackage.manifest.files = internal.draftPackage.manifest.files
+      .filter((file) => file.path !== output.path);
+    internal.draftPackage.files.push({ path: output.path, bytes });
+    internal.draftPackage.manifest.files.push({
+      path: output.path, role: output.role, mime: output.mime,
+      byteCount: bytes.byteLength, sha256: sha256(bytes),
+    });
+    output.byteCount = bytes.byteLength;
+    output.sha256 = sha256(bytes);
+  }
+  internal.draftPackage.manifest.components[0]!.builtEntry =
+    internal.draftPackage.manifest.build.outputs[0]!.path;
+  internal.draftPackage.manifest.components[0]!.buildHash =
+    internal.draftPackage.manifest.build.buildHash;
+  const currentHashes = (await import("../src/shared/pack-validation.js"))
+    .computePackValidationInputHashesV1(internal.draftPackage.manifest, sha256);
+  internal.draftPackage.manifest.build.binding.sourceHash = currentHashes.source;
+  internal.draftPackage.manifest.validation = internal.draftPackage.manifest.validation.map(
+    (record) => ({ ...record, inputHashes: currentHashes }),
+  );
+  const fidelityRecord = internal.draftPackage.manifest.validation.find(
+    (record) => record.check === "fidelity")!;
+  Object.assign(fidelityRecord, {
+    status: "passing",
+    reason: null,
+    fidelityThreshold: 0.05,
+    evidencePaths: ["checks/fidelity.json"],
+  });
+  const fidelityReport = new TextEncoder().encode(JSON.stringify({
+    schemaVersion: 1,
+    validationId: fidelityRecord.validationId,
+    check: "fidelity",
+    testId: fidelityRecord.testId,
+    testVersion: fidelityRecord.testVersion,
+    status: "passing",
+    inputHashes: currentHashes,
+    scope: fidelityRecord.scope,
+    fidelityThreshold: 0.05,
+    reason: null,
+    effectiveMode: null,
+    evidence: [],
+    details: {},
+  }));
+  internal.draftPackage.files.push({ path: "checks/fidelity.json", bytes: fidelityReport });
+  internal.draftPackage.manifest.files.push({
+    path: "checks/fidelity.json",
+    role: "test-evidence",
+    mime: "application/json",
+    byteCount: fidelityReport.byteLength,
+    sha256: sha256(fidelityReport),
+  });
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    message: "Finish the Pack.",
+    modelId: "model-live",
+    mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    reviewId: review.reviewId,
+  });
+  assert.deepEqual(order, ["validate", "save", "smoke", "acceptance"]);
+  const note = [...state.messages].reverse().find((message) =>
+    message.text.startsWith("Autopilot completed the Pack build"));
+  assert.ok(note);
+  assert.match(note.text, /evidence:/u);
+  assert.match(note.text, /isolation:/u);
+  assert.doesNotMatch(note.text, /controls:/u);
+  assert.doesNotMatch(note.text, /fidelity:/u);
+  harness.destroy();
+});
+
+test("consumer smoke unavailability is visible to UI commands and Autopilot", async () => {
+  const unavailableAdapter: PackConsumerSmokeAdapter = {
+    async runAgent() { throw new Error("Synthetic smoke runner unavailable."); },
+    async render() { throw new Error("Not reached."); },
+  };
+  const { harness } = await consumerCheckReadyHarness(async () => ({
+    message: "The Pack is ready for validation.",
+    changeSet: null,
+  }), unavailableAdapter);
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+
+  await assert.rejects(
+    harness.service.command(harness.window, {
+      schemaVersion: 1,
+      kind: "validate-candidate",
+      binding: makeBinding(snapshot),
+      modelId: "missing-model",
+    }),
+    /Consumer smoke test unavailable: Select an available model before the consumer smoke test\./u,
+  );
+
+  const current = harness.service.currentSnapshot(harness.window)!;
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  }).openWorkspaces.get(harness.window)!;
+  open.service.runConsumerCheck = async () => {
+    throw new Error("Synthetic smoke runner unavailable.");
+  };
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(current),
+    message: "Finish the Pack.",
+    modelId: "model-live",
+    mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(current),
+    reviewId: review.reviewId,
+  });
+  assert.ok(state.messages.some((message) =>
+    message.text.includes("Consumer smoke test unavailable: Synthetic smoke runner unavailable.")));
+  harness.destroy();
+});
+
+test("an edit during acceptance preparation cancels before any library write", async () => {
+  let componentService: PackCreatorService;
+  let releaseSmoke!: () => void;
+  const smokeGate = new Promise<void>((resolve) => { releaseSmoke = resolve; });
+  const adapter: PackConsumerSmokeAdapter = {
+    async runAgent({ signal }) {
+      await smokeGate;
+      assert.equal(signal.aborted, true);
+      throw new Error("Smoke test cancelled.");
+    },
+    async render() { throw new Error("Not reached."); },
+  };
+  const { harness } = await consumerCheckReadyHarness(async () => ({
+    message: "The Pack is ready for validation.",
+    changeSet: null,
+  }), adapter);
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  }).openWorkspaces.get(harness.window)!;
+  componentService = open.service;
+  let accepted = 0;
+  componentService.acceptLibrary = (async () => {
+    accepted++;
+    throw new Error("Not reached.");
+  }) as typeof componentService.acceptLibrary;
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    message: "Finish the Pack.",
+    modelId: "model-live",
+    mode: "autopilot",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    reviewId: review.reviewId,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  harness.service.close(harness.window, undefined, true);
+  releaseSmoke();
+  await sending;
+  assert.equal(accepted, 0);
+  harness.destroy();
+});
+
+test("a failed host consumer check records reasons and does not repeat for the same kit", async () => {
+  let runAgentCalls = 0;
+  const adapter: PackConsumerSmokeAdapter = {
+    async runAgent() {
+      runAgentCalls++;
+      return {
+        files: [{ path: "consumer/smoke.tsx", content: "export default () => null;" }],
+        usage: { modelRequests: 1, toolCalls: 1 },
+      };
+    },
+    async render() {
+      return { identities: [], visibleText: [] };
+    },
+  };
+  let turns = 0;
+  const { harness } = await consumerCheckReadyHarness(async () => {
+    turns++;
+    return { message: "The Pack is ready for validation.", changeSet: null };
+  }, adapter);
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    message: "Finish the Pack.",
+    modelId: "model-live",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    reviewId: review.reviewId,
+  });
+  assert.equal(runAgentCalls, 1);
+  assert.ok(turns >= 1);
+  assert.ok(state.messages.some((message) =>
+    message.text.includes("Consumer smoke test failed") &&
+    message.text.includes("The composition has unused imports") === false));
+  assert.equal(harness.service.currentSnapshot(harness.window)?.consumerCheck?.status, "failed");
+
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  }).openWorkspaces.get(harness.window)!;
+  const staleSnapshot = open.service.currentSnapshot();
+  (open.service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...staleSnapshot,
+    consumerCheck: {
+      ...staleSnapshot.consumerCheck!,
+      kitDigest: {
+        ...staleSnapshot.consumerCheck!.kitDigest,
+        sha256: "c".repeat(64),
+      },
+      failureReasons: ["Old failure from another kit."],
+    },
+  };
+  open.service.runConsumerCheck = async () => {
+    throw new Error("Wait for the current Copilot request to finish.");
+  };
+  const checked = await (harness.service as unknown as {
+    runHostConsumerCheck(
+      window: ReferenceBrowserWindow,
+      workspace: unknown,
+      turnId: string,
+      taskId: string,
+      state: PackChatStateV1,
+      modelId: string,
+      controller: AbortController,
+    ): Promise<{ state: PackChatStateV1; snapshot: PackWorkspaceSnapshotV1 }>;
+  }).runHostConsumerCheck(
+    harness.window,
+    open,
+    "request-thrown",
+    "request-thrown",
+    state,
+    "model-live",
+    new AbortController(),
+  );
+  const thrownFailure = [...checked.state.messages].reverse().find((message) =>
+    message.text.includes("Consumer smoke test failed"))?.text ?? "";
+  assert.match(thrownFailure, /Wait for the current Copilot request to finish\./u);
+  assert.doesNotMatch(thrownFailure, /Old failure from another kit/u);
+  harness.destroy();
+});
 
 test("Autopilot stops when repeated file edits do not improve coverage", async (t) => {
   let turns = 0;
@@ -11846,4 +12838,155 @@ test("workspace reads wait for a queued candidate mutation without blocking sche
     "The Pack workspace file does not exist.",
   );
   assert.deepEqual(writes, ["src/slow.tsx"]);
+});
+
+test("pack_capture_evidence saves a redacted capture group with site build ID and requires group text review", async () => {
+  const browserId = "44444444-4444-4444-8444-444444444444";
+  const secretValue = "TopSecret-Value-9988";
+  let pairedMode: "paired" | "truncated" | "changed" = "paired";
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => ({
+      ...makeBrowserCapture(browserId),
+      origin: { kind: "public-web" as const, url: "http://127.0.0.1:55997/items/new" },
+      captureId: "cap-group-1",
+      capturedAt: "2026-12-15T00:00:00Z",
+    }),
+    realpathSync("."),
+    () => ({ width: 1, height: 1 }),
+  );
+  const serviceWithPaired = new PackCreatorWorkspaceService({
+    ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
+    capturePairedComponentStructure: async (_window, _target, operation) => {
+      const capture = await operation();
+      if (pairedMode === "truncated") {
+        return { capture, structure: { status: "gap", gap: "Truncated read." } };
+      }
+      if (pairedMode === "changed") {
+        return { capture, structure: { status: "gap", gap: "Observation changed." } };
+      }
+      return {
+        capture,
+        structure: {
+          status: "paired",
+          siteBuildId: "workshop-2026.12.15",
+          observation: {
+            browserId,
+            tabId: "tab-1",
+            documentKey: "doc-1",
+            revision: 1,
+            viewport: { width: 1280, height: 720, scale: 1 },
+          },
+          data: {
+            selector: "body",
+            nodes: [{
+              parentIndex: null,
+              tag: "input",
+              attributes: { type: "email" },
+              text: "alex@contoso.example",
+              fieldKind: "input",
+              valueShape: "email",
+              valueLength: 20,
+              valueReplaced: true,
+              styleIndex: 0,
+            }],
+            styles: [{ color: "rgb(17, 24, 39)" }],
+            truncated: false,
+          },
+        },
+      };
+    },
+  });
+  const brief = makeBrief();
+  const created = serviceWithPaired.create(harness.window, brief);
+  const referenceId = created.brief.sourceIds[0]!;
+  await harness.store.saveReference(created.workspaceId, referenceId, "http://127.0.0.1:55997/items/new");
+  const preview = await serviceWithPaired.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(created, browserId, referenceId),
+  );
+  assert.equal(preview.productBuild, "workshop-2026.12.15");
+  assert.ok(preview.domPreview && !preview.domPreview.includes(secretValue));
+  assert.ok(preview.stylesPreview && preview.stylesPreview.includes("rgb(17, 24, 39)"));
+
+  // Reviewing screenshot alone must NOT approve dom/styles
+  const screenshotOnly = serviceWithPaired.reviewBrowserEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(serviceWithPaired.currentSnapshot(harness.window)!),
+    captureId: preview.captureId,
+    sha256: preview.sha256,
+    contentReviewed: true,
+    redaction: "not-required",
+    allowModelContext: false,
+  });
+  assert.equal(screenshotOnly.receipt.review, "reviewed");
+  assert.equal(screenshotOnly.receipt.groupId, screenshotOnly.receipt.evidenceId);
+  assert.equal(screenshotOnly.receipt.productBuild, "workshop-2026.12.15");
+  const allItems = serviceWithPaired.listEvidence(harness.window);
+  const groupItems = allItems.filter((item) => item.receipt.groupId === screenshotOnly.receipt.evidenceId);
+  assert.equal(groupItems.length, 3);
+  assert.equal(groupItems.find((item) => item.receipt.representation === "dom")!.receipt.review, "pending");
+  assert.equal(groupItems.find((item) => item.receipt.representation === "styles")!.receipt.review, "pending");
+
+  // Reviewing with groupTextReviewed: true approves all three
+  const preview2 = await serviceWithPaired.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(serviceWithPaired.currentSnapshot(harness.window)!, browserId, referenceId),
+  );
+  const fullGroup = serviceWithPaired.reviewBrowserEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(serviceWithPaired.currentSnapshot(harness.window)!),
+    captureId: preview2.captureId,
+    sha256: preview2.sha256,
+    contentReviewed: true,
+    redaction: "not-required",
+    allowModelContext: false,
+    groupTextReviewed: true,
+  });
+  const approvedGroup = serviceWithPaired.listEvidence(harness.window)
+    .filter((item) => item.receipt.groupId === fullGroup.receipt.evidenceId);
+  assert.equal(approvedGroup.length, 3);
+  assert.ok(approvedGroup.every((item) => item.receipt.review === "reviewed"));
+
+  // Selecting the group's screenshot attaches its dom and styles receipts together; removing it removes all three
+  const selected = serviceWithPaired.selectEvidence(
+    harness.window,
+    makeBinding(serviceWithPaired.currentSnapshot(harness.window)!),
+    [fullGroup.receipt.evidenceId],
+  );
+  assert.equal(selected.selectedEvidence.length, 3);
+  assert.deepEqual(
+    selected.selectedEvidence.map((item) => item.representation).sort(),
+    ["dom", "screenshot", "styles"],
+  );
+  const deselected = serviceWithPaired.selectEvidence(
+    harness.window,
+    makeBinding(selected),
+    [],
+  );
+  assert.equal(deselected.selectedEvidence.length, 0);
+
+  // Truncated / changed observation produces no dom/styles receipts (evidence gap)
+  pairedMode = "truncated";
+  const truncPreview = await serviceWithPaired.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(serviceWithPaired.currentSnapshot(harness.window)!, browserId, referenceId),
+  );
+  assert.equal(truncPreview.captureGroupGap, "Truncated read.");
+  const truncSaved = serviceWithPaired.reviewBrowserEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(serviceWithPaired.currentSnapshot(harness.window)!),
+    captureId: truncPreview.captureId,
+    sha256: truncPreview.sha256,
+    contentReviewed: true,
+    redaction: "not-required",
+    allowModelContext: false,
+    groupTextReviewed: true,
+  });
+  assert.equal(truncSaved.receipt.groupId, undefined);
+  assert.equal(
+    serviceWithPaired.listEvidence(harness.window).filter((item) => item.receipt.groupId === truncSaved.receipt.evidenceId).length,
+    0,
+  );
 });

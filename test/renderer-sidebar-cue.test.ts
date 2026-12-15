@@ -1147,6 +1147,15 @@ test("Pack sidebar rows align preview and ordinary label starts", async () => {
           const preview = document.querySelector("#pack-preview-heading")!;
           const thumbnail = document.createElement("span");
           thumbnail.className = "pack-list-thumbnail";
+          for (let index = 0; index < 4; index += 1) {
+            const cell = document.createElement("span");
+            cell.className = "pack-list-thumbnail-cell";
+            const image = document.createElement("img");
+            image.className = "pack-list-thumbnail-image";
+            image.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='2' fill='%230f6cbd'/%3E%3C/svg%3E";
+            cell.append(image);
+            thumbnail.append(cell);
+          }
           preview.append(thumbnail, open(
             "pack-preview-open",
             "Microsoft Azure with an intentionally long Pack name",
@@ -1191,11 +1200,21 @@ test("Pack sidebar rows align preview and ordinary label starts", async () => {
       const ordinary = document.querySelector<HTMLElement>("#pack-ordinary-open")!;
       const previewLabel = preview.querySelector<HTMLElement>(".project-nav-title")!;
       const ordinaryLabel = ordinary.querySelector<HTMLElement>(".project-nav-title")!;
+      const previewRoot = preview.closest<HTMLElement>(".fluent-react-root")!;
+      const thumbnail = document.querySelector<HTMLElement>(".pack-list-thumbnail")!;
       const previewRect = previewLabel.getBoundingClientRect();
       const ordinaryRect = ordinaryLabel.getBoundingClientRect();
+      const previewRootRect = previewRoot.getBoundingClientRect();
+      const thumbnailRect = thumbnail.getBoundingClientRect();
       return {
         previewLabelLeft: previewRect.left,
         ordinaryLabelLeft: ordinaryRect.left,
+        previewRootLeft: previewRootRect.left,
+        thumbnailRight: thumbnailRect.right,
+        previewRootOverflow: getComputedStyle(previewRoot).overflow,
+        previewProviderOverflow: getComputedStyle(
+          previewRoot.querySelector<HTMLElement>(".fui-FluentProvider")!,
+        ).overflow,
         previewLabelWidth: previewRect.width,
         ordinaryLabelWidth: ordinaryRect.width,
         previewClientWidth: previewLabel.clientWidth,
@@ -1205,17 +1224,39 @@ test("Pack sidebar rows align preview and ordinary label starts", async () => {
         previewOverflow: getComputedStyle(previewLabel).textOverflow,
         ordinaryOverflow: getComputedStyle(ordinaryLabel).textOverflow,
         previewColumns: getComputedStyle(preview).gridTemplateColumns,
+        thumbnailRect: (() => {
+          const rect = document.querySelector<HTMLElement>(".pack-list-thumbnail")!.getBoundingClientRect();
+          return { width: rect.width, height: rect.height };
+        })(),
+        imageRect: (() => {
+          const rect = document.querySelector<HTMLElement>(".pack-list-thumbnail-image")!.getBoundingClientRect();
+          return { width: rect.width, height: rect.height };
+        })(),
       };
     });
 
     assert.ok(Math.abs(geometry.previewLabelLeft - geometry.ordinaryLabelLeft) <= 1,
       JSON.stringify(geometry));
+    assert.ok(geometry.thumbnailRight <= geometry.previewLabelLeft,
+      JSON.stringify(geometry));
+    assert.ok(geometry.previewRootLeft <= geometry.previewLabelLeft,
+      JSON.stringify(geometry));
+    assert.equal(geometry.previewRootOverflow, "visible", JSON.stringify(geometry));
+    assert.equal(geometry.previewProviderOverflow, "visible", JSON.stringify(geometry));
     assert.ok(geometry.previewLabelWidth > 0 && geometry.ordinaryLabelWidth > 0,
       JSON.stringify(geometry));
     assert.equal(geometry.previewOverflow, "ellipsis");
     assert.equal(geometry.ordinaryOverflow, "ellipsis");
     assert.ok(geometry.previewScrollWidth > geometry.previewClientWidth, JSON.stringify(geometry));
     assert.ok(geometry.ordinaryScrollWidth > geometry.ordinaryClientWidth, JSON.stringify(geometry));
+    assert.equal(geometry.thumbnailRect.width, 20, JSON.stringify(geometry));
+    assert.equal(geometry.thumbnailRect.height, 20, JSON.stringify(geometry));
+    assert.ok(geometry.imageRect.width > 0 && geometry.imageRect.height > 0, JSON.stringify(geometry));
+    assert.ok(
+      geometry.imageRect.width <= 10 &&
+      geometry.imageRect.height <= 10,
+      JSON.stringify(geometry),
+    );
     assert.equal(
       geometry.previewColumns.trim().split(/\s+/).length,
       1,

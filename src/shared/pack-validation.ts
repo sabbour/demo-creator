@@ -19,6 +19,7 @@ import {
   type PackBuildResultV1, type PackEvidenceReceiptV1,
   packValidationArtifactSchemaV1, type PackValidationInputHashesV1,
   packVersionSchema, isAcceptedPackEvidenceReview,
+  publicReceiptOrigin,
   packInventoryContainsCapturePixels,
 } from "./packs.js";
 import {
@@ -1039,8 +1040,14 @@ export function packEvidenceGapsV1(
   const build = manifest.productBuild.status === "captured" ? manifest.productBuild.value : null;
   const productReceipts = manifest.references.filter((receipt) =>
     ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.renderProfile !== null);
+  const publicOrigins = productReceipts
+    .map((receipt) => publicReceiptOrigin(receipt))
+    .filter((origin): origin is string => origin !== null);
+  const originMismatch = publicOrigins.length > 0 &&
+    (publicOrigins[0] === "" || publicOrigins.some((origin) => origin !== publicOrigins[0]));
   if (!build || build === "Product build not recorded." || !productReceipts.length ||
-      productReceipts.some((receipt) => receipt.productBuild.trim() !== build)) {
+      productReceipts.some((receipt) => receipt.productBuild.trim() !== build) ||
+      originMismatch) {
     gaps.push("Capture product evidence with one recorded product build.");
   }
   if (manifest.references.some((receipt) => !isAcceptedPackEvidenceReview(receipt))) {
@@ -1053,9 +1060,36 @@ export function packEvidenceGapsV1(
     const matching = manifest.references.filter((receipt) => isAcceptedPackEvidenceReview(receipt) &&
       receipt.provenance?.kind === "public-web" && receipt.productBuild.trim() === build &&
       receipt.renderProfile !== null && equalJson(receipt.renderProfile, profile));
-    for (const representation of ["screenshot", "dom", "styles"] as const) {
-      if (!matching.some((receipt) => receipt.representation === representation)) {
-        gaps.push(`Capture reviewed ${representation} evidence for profile "${profile.profileId}".`);
+    const groups = new Map<string, typeof matching>();
+    for (const receipt of matching) {
+      if (!receipt.groupId) continue;
+      const list = groups.get(receipt.groupId) ?? [];
+      list.push(receipt);
+      groups.set(receipt.groupId, list);
+    }
+    const completeGroup = [...groups.entries()].some(([key, items]) => {
+      const screenshot = items.find((receipt) => receipt.representation === "screenshot");
+      const dom = items.find((receipt) => receipt.representation === "dom");
+      const styles = items.find((receipt) => receipt.representation === "styles");
+      if (!screenshot || !dom || !styles) return false;
+      return key === screenshot.evidenceId &&
+        items.length === 3 &&
+        dom.sourceId === screenshot.sourceId && styles.sourceId === screenshot.sourceId &&
+        dom.captureRevision === screenshot.captureRevision && styles.captureRevision === screenshot.captureRevision &&
+        dom.capturedAt === screenshot.capturedAt && styles.capturedAt === screenshot.capturedAt &&
+        dom.locator.kind === screenshot.locator.kind && dom.locator.value === screenshot.locator.value &&
+        styles.locator.kind === screenshot.locator.kind && styles.locator.value === screenshot.locator.value;
+    });
+    if (!completeGroup) {
+      for (const representation of ["screenshot", "dom", "styles"] as const) {
+        if (!matching.some((receipt) => receipt.representation === representation)) {
+          gaps.push(`Capture reviewed ${representation} evidence for profile "${profile.profileId}".`);
+        }
+      }
+      if (matching.some((receipt) => receipt.representation === "screenshot") &&
+          matching.some((receipt) => receipt.representation === "dom") &&
+          matching.some((receipt) => receipt.representation === "styles")) {
+        gaps.push(`Capture a complete reviewed group for profile "${profile.profileId}".`);
       }
     }
   }

@@ -3302,6 +3302,7 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
     const expectedPackChat = assembleAgentTaskRuntime("pack-components-chat", {
       agentRuntimeDirectory: resolveAgentRuntimeDirectory()
     });
+
     assert.equal(fake.sendCount, 1);
     assert.equal(fake.prompt, formatAgentTaskSendPrompt(expectedPackChat.taskInstructions, request));
     assert.equal(fake.schema, packChatResponseSchemaV1);
@@ -3335,6 +3336,67 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
     await copilot.stop();
     await directory.cleanup();
   }
+});
+
+test("consumer smoke dispatches with its dedicated task and path schema", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const request = JSON.stringify({
+    recipe: { recipeId: "static" },
+    files: [{ path: "consumer/manifest.json", content: "{}" }],
+  });
+  fake.chatResponse = {
+    files: [{ path: "consumer/smoke.tsx", content: "export default function Smoke() { return null; }" }],
+  };
+  try {
+    await copilot.check();
+    await copilot.generateConsumerSmokeResponse(
+      request,
+      "model-live",
+      new AbortController().signal,
+    );
+    const expected = assembleAgentTaskRuntime("pack-consumer-smoke", {
+      agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+    });
+    assert.equal(fake.prompt, formatAgentTaskSendPrompt(expected.taskInstructions, request));
+    assert.equal(fake.CreateSessionOptions?.agents?.selected, "prototype");
+    assert.deepEqual(fake.CreateSessionOptions?.agents?.definitions?.[0]?.skills, undefined);
+    const schema = fake.schema as { safeParse(value: unknown): { success: boolean } };
+    assert.equal(schema.safeParse({
+      files: [{ path: "", content: "export default null;" }],
+    }).success, false);
+    assert.equal(schema.safeParse({
+      files: [{ path: "consumer/smoke.tsx", content: "export default null;" }],
+    }).success, true);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("session options include the Prototype agent once", () => {
+  const runtimeDir = resolveAgentRuntimeDirectory();
+  const smokeRuntime = assembleAgentTaskRuntime("pack-consumer-smoke", {
+    agentRuntimeDirectory: runtimeDir,
+  });
+  const smokeOptions = sessionOptions(
+    "model-live", "work", "config", "instructions",
+    undefined, undefined, [], smokeRuntime,
+  );
+  const smokeNames = smokeOptions.agents?.definitions?.map(({ name }) => name) ?? [];
+  assert.equal(smokeOptions.agents?.selected, "prototype");
+  assert.equal(new Set(smokeNames).size, smokeNames.length);
+  assert.equal(smokeNames.filter((name) => name === "prototype").length, 1);
+
+  const packRuntime = assembleAgentTaskRuntime("pack-components-chat", {
+    agentRuntimeDirectory: runtimeDir,
+  });
+  const packOptions = sessionOptions(
+    "model-live", "work", "config", "instructions",
+    undefined, undefined, [], packRuntime,
+  );
+  assert.ok(packOptions.agents?.definitions?.some(({ name }) => name === "prototype"));
 });
 
 test("Pack agent instructions own Canvas, A2UI, evidence, and protected-action behavior", async () => {

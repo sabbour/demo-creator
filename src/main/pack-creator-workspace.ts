@@ -193,6 +193,7 @@ import {
   packTextSchema,
   normalizePackVersion,
   isAcceptedPackEvidenceReview,
+  sanitizeSiteBuildId,
   type PackEvidenceAutoMaskV1,
   type PackEvidenceReceiptV1,
   type PackLibraryRecordV1,
@@ -243,6 +244,7 @@ import {
   type PreparedPackEvidenceV1,
 } from "./pack-creator-tools.js";
 import {
+  PackCreatorError,
   PackCreatorService,
   type PackCreatorModel,
   type PackAcceptanceCheckRunnersV1,
@@ -1207,7 +1209,6 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
     coverage.components.count,
     coverage.patterns.count,
     Number(snapshot.build?.status === "succeeded"),
-    Number(snapshot.consumerCheck?.status === "passed"),
   ];
   return {
     fingerprint: sha256(new TextEncoder().encode(JSON.stringify({
@@ -1221,6 +1222,9 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
         [item.componentId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
       patternFidelity: (snapshot.patternFidelity ?? []).map((item) =>
         [item.patternId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
+      consumerCheck: snapshot.consumerCheck
+        ? [snapshot.consumerCheck.status, snapshot.consumerCheck.kitDigest]
+        : null,
     }))),
     coverage: milestones,
   };
@@ -1591,6 +1595,7 @@ export class PackCreatorWorkspaceService {
   private readonly pendingBrowserCaptures = new WeakMap<ReferenceBrowserWindow, Map<string, {
     binding: PackWorkspaceBindingV1;
     capture: PackBrowserCapturePreviewV1;
+    structure?: PairedComponentStructure;
   }>>();
   private readonly creationTasks = new WeakMap<ReferenceBrowserWindow, ActivePackCreationTask>();
   private readonly pendingPackChatReviews = new WeakMap<ReferenceBrowserWindow, PendingPackChatReview>();
@@ -1623,6 +1628,7 @@ export class PackCreatorWorkspaceService {
     requestId: string;
     stopped: boolean;
     done: Promise<void>;
+    consumerCheckController?: AbortController | undefined;
   }>();
   /** Turns that the tool loop guard stopped, by request ID, with the guard's message. */
   private readonly loopGuardStops = new Map<string, string>();
@@ -4637,6 +4643,7 @@ export class PackCreatorWorkspaceService {
               signal,
               publish,
               onExecutionStarted,
+              { deferConsumerCheck: true },
             );
           } finally {
             if (task) task.selfCommitDepth = (task.selfCommitDepth ?? 1) - 1;
@@ -4651,9 +4658,13 @@ export class PackCreatorWorkspaceService {
             ? await this.compareOpenFidelityCases(window, signal)
             : null;
           const nextCoverage = componentPackCoverage(snapshot);
+          const consumerCheckPending = !previewOnly &&
+            workspace.service.consumerCheckPending();
           return JSON.stringify({
-            status: snapshot.build?.status === "succeeded"
-              ? (previewOnly ? "preview-built" : "complete")
+            status: consumerCheckPending
+              ? "consumer-check-pending"
+              : snapshot.build?.status === "succeeded"
+                ? (previewOnly ? "preview-built" : "complete")
               : snapshot.build?.status ?? "not-run",
             buildHash: snapshot.build?.status === "succeeded"
               ? snapshot.build.buildHash
@@ -4662,6 +4673,9 @@ export class PackCreatorWorkspaceService {
             residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps,
             nextGap: nextCoverage.gaps[0] ?? null,
             ...(comparisons ? { comparisons } : {}),
+            ...(consumerCheckPending ? {
+              message: "The app runs the consumer smoke test after this turn ends. End the turn now.",
+            } : {}),
           });
         },
       ),
@@ -4675,7 +4689,19 @@ export class PackCreatorWorkspaceService {
             throw new Error("Plan mode is active. Return a plan without running the consumer check.");
           }
           const { workspace, binding } = assertCurrent();
-          const snapshot = await workspace.service.runConsumerCheck(binding, signal);
+          if (this.activePackChatRequests.has(window)) {
+            return JSON.stringify({
+              status: "pending",
+              message: "The app runs the consumer smoke test after this turn ends. End the turn now.",
+              failureReasons: [],
+              kitDigest: workspace.service.currentSnapshot().consumerCheck?.kitDigest ?? null,
+            });
+          }
+          const modelId = this.activePackChatRequests.get(window)?.review.modelId;
+          if (!modelId) {
+            throw new Error("Select an available model before the consumer smoke test.");
+          }
+          const snapshot = await workspace.service.runConsumerCheck(binding, modelId, signal);
           return JSON.stringify({
             status: snapshot.consumerCheck?.status ?? "unavailable",
             failureReasons: snapshot.consumerCheck?.failureReasons ?? [],
@@ -5467,6 +5493,9 @@ export class PackCreatorWorkspaceService {
                   ? `State ${input.stateId} for ${input.surfaceId} at ${profileId}.`
                   : `Evidence for ${input.surfaceId} at ${profileId}.`,
                 ...(input.stateId ? { stateId: input.stateId } : {}),
+              }, {
+                runOwnedWrite: (operation) =>
+                  this.withActivePackToolWrite(window, operation),
               });
               attemptedCapture = {
                 binding: image.binding,
@@ -5557,7 +5586,7 @@ export class PackCreatorWorkspaceService {
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
             assertNotStopped();
-            const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
+            const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry, structure);
             if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
             const missingReadOnlyOpenSignal = Boolean(
               input.selector &&
@@ -6254,11 +6283,42 @@ export class PackCreatorWorkspaceService {
     }
   }
 
+  private splitPairedStructurePayloads(structure?: PairedComponentStructure | null): {
+    domText: string;
+    domBytes: Uint8Array;
+    stylesText: string;
+    stylesBytes: Uint8Array;
+  } | null {
+    if (!structure || structure.status !== "paired" || !structure.data) return null;
+    const domPayload = {
+      schemaVersion: 1,
+      selector: structure.data.selector ?? null,
+      nodes: structure.data.nodes ?? [],
+      ...(structure.data.frame ? { frame: structure.data.frame } : {}),
+    };
+    const stylesPayload = {
+      schemaVersion: 1,
+      selector: structure.data.selector ?? null,
+      styles: structure.data.styles ?? [],
+      ...(structure.data.frame ? { frame: structure.data.frame } : {}),
+    };
+    const domText = JSON.stringify(domPayload, null, 2);
+    const stylesText = JSON.stringify(stylesPayload, null, 2);
+    const encoder = new TextEncoder();
+    const domBytes = encoder.encode(domText);
+    const stylesBytes = encoder.encode(stylesText);
+    if (domBytes.byteLength > packLimitsV1.textBytes || stylesBytes.byteLength > packLimitsV1.textBytes) {
+      return null;
+    }
+    return { domText, domBytes, stylesText, stylesBytes };
+  }
+
   private synthesizeDraftEvidence(
     window: ReferenceBrowserWindow,
     capture: PackBrowserCapturePreviewV1,
     masking: CaptureMasking,
     geometry?: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
+    structure?: PairedComponentStructure | null,
   ): PackEvidenceReviewItemV1 {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
@@ -6267,24 +6327,29 @@ export class PackCreatorWorkspaceService {
     if (capture.provenance.kind === "accepted-pack") {
       throw new Error("An accepted Pack receipt cannot create browser evidence.");
     }
+    const pairedPayloads = this.splitPairedStructurePayloads(structure);
+    const productBuild = sanitizeSiteBuildId(structure?.siteBuildId) ?? "Product build not recorded.";
+    const locator = capture.provenance.kind === "public-web"
+      ? { kind: "public-url" as const, value: referenceLocatorUrl(capture.provenance.url) }
+      : { kind: "opaque" as const, value: `synthetic-fixture:${capture.provenance.fixtureId}` };
+    const renderProfile = snapshot.brief.requestedCompatibility.renderProfiles
+      .find((profile) => profile.profileId === capture.profileId) ?? null;
     const receipt = packEvidenceReceiptSchemaV1.parse({
       schemaVersion: 1,
       evidenceId,
       sourceId: capture.referenceId,
       assetId: null,
+      ...(pairedPayloads ? { groupId: evidenceId } : {}),
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
       byteCount: bytes.byteLength,
       sha256: masking.bytes ? sha256(bytes) : capture.sha256,
       sourceRevision: snapshot.revision,
       captureRevision: capture.provenance.navigationGeneration,
-      locator: capture.provenance.kind === "public-web"
-        ? { kind: "public-url", value: referenceLocatorUrl(capture.provenance.url) }
-        : { kind: "opaque", value: `synthetic-fixture:${capture.provenance.fixtureId}` },
+      locator,
       capturedAt: capture.capturedAt,
-      productBuild: "Product build not recorded.",
-      renderProfile: snapshot.brief.requestedCompatibility.renderProfiles
-        .find((profile) => profile.profileId === capture.profileId) ?? null,
+      productBuild,
+      renderProfile,
       redaction: "not-required",
       review: masking.autoMask.status === "masked" ? "auto-masked" : "pending",
       supplyPurposes: ["local-review"],
@@ -6300,6 +6365,43 @@ export class PackCreatorWorkspaceService {
       bytes: new Uint8Array(bytes),
       mimeType: "image/png",
     }, workspaceBinding(snapshot));
+    if (pairedPayloads) {
+      for (const [representation, payloadBytes] of [
+        ["dom", pairedPayloads.domBytes],
+        ["styles", pairedPayloads.stylesBytes],
+      ] as const) {
+        const textId = `evidence-${randomUUID()}`;
+        const textReceipt = packEvidenceReceiptSchemaV1.parse({
+          schemaVersion: 1,
+          evidenceId: textId,
+          sourceId: capture.referenceId,
+          assetId: null,
+          groupId: evidenceId,
+          representation,
+          filePath: `references/${textId}.${representation}.json`,
+          byteCount: payloadBytes.byteLength,
+          sha256: sha256(payloadBytes),
+          sourceRevision: snapshot.revision,
+          captureRevision: capture.provenance.navigationGeneration,
+          locator,
+          capturedAt: capture.capturedAt,
+          productBuild,
+          renderProfile,
+          redaction: "reviewed",
+          review: "pending",
+          supplyPurposes: ["local-review"],
+          provenance: capture.provenance,
+        });
+        workspace.evidenceStore.register(textReceipt, {
+          bytes: new Uint8Array(payloadBytes),
+          mimeType: "application/json",
+        });
+        workspace.service.attachDraftEvidence(textReceipt, {
+          bytes: new Uint8Array(payloadBytes),
+          mimeType: "application/json",
+        }, workspaceBinding(workspace.service.currentSnapshot()));
+      }
+    }
     const selected = workspace.evidenceStore.reviewItems(
       workspace.service.currentSnapshot().selectedEvidence.map((item) => item.evidenceId),
     ).find((item) => item.receipt.evidenceId === evidenceId);
@@ -8702,6 +8804,7 @@ export class PackCreatorWorkspaceService {
     if (continuation?.requestId === request.requestId) {
       // Stop wins over host continuation, also between turns.
       continuation.stopped = true;
+      continuation.consumerCheckController?.abort();
       if (active && (active.review.reviewId === request.requestId || active.continuationOf === request.requestId)) {
         this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
         await packCaptureCoordinator.stop(`pack:${request.binding.workspaceId}`);
@@ -10556,7 +10659,8 @@ export class PackCreatorWorkspaceService {
   ): void {
     const active = this.activePackChatRequests.get(window);
     const choice = this.activePackChoiceRequests.get(window);
-    if (!active && choice) {
+    const continuation = this.componentContinuations.get(window);
+    if (!active && (choice || continuation?.requestId === value.taskId)) {
       const status = packChatToolStatusSchemaV1.parse({ schemaVersion: 1, ...value });
       this.packChatToolStatuses.set(window, status);
       this.options.onPackChatToolStatus?.(window, structuredClone(status));
@@ -10630,15 +10734,46 @@ export class PackCreatorWorkspaceService {
     const selection = packEvidenceSelectionSchemaV1.parse({ binding: bindingValue, evidenceIds: evidenceIdsValue });
     const available = new Map(workspace.evidenceStore.reviewItems()
       .map((item) => [item.receipt.evidenceId, item.receipt]));
-    const receipts = selection.evidenceIds.map((id) => {
+    const requested = selection.evidenceIds.map((id) => {
       const receipt = available.get(id);
       if (!receipt) throw new Error("A selected Pack evidence receipt is not available.");
       return receipt;
     });
+    const selectedGroupIds = new Set(
+      requested
+        .filter((receipt) => receipt.representation === "screenshot" && receipt.groupId)
+        .map((receipt) => receipt.groupId!),
+    );
+    const receipts: PackEvidenceReceiptV1[] = [];
+    const seenIds = new Set<string>();
+    const addReceipt = (receipt: PackEvidenceReceiptV1) => {
+      if (seenIds.has(receipt.evidenceId)) return;
+      seenIds.add(receipt.evidenceId);
+      receipts.push(receipt);
+    };
+    for (const receipt of requested) {
+      if ((receipt.representation === "dom" || receipt.representation === "styles") &&
+          receipt.groupId && !selectedGroupIds.has(receipt.groupId)) {
+        continue;
+      }
+      addReceipt(receipt);
+      if (receipt.representation === "screenshot" && receipt.groupId) {
+        for (const item of available.values()) {
+          if (item.groupId === receipt.groupId &&
+              (item.representation === "dom" || item.representation === "styles")) {
+            addReceipt(item);
+          }
+        }
+      }
+    }
     return workspace.service.selectEvidence(receipts, selection.binding);
   }
 
-  async captureBrowserEvidence(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackBrowserCapturePreviewV1> {
+  async captureBrowserEvidence(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+    options?: { runOwnedWrite?: <T>(operation: () => Promise<T>) => Promise<T> },
+  ): Promise<PackBrowserCapturePreviewV1> {
     const request = packBrowserCaptureRequestSchemaV1.parse(requestValue);
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
@@ -10662,7 +10797,19 @@ export class PackCreatorWorkspaceService {
       throw new Error("The Pack browser capture source is unavailable.");
     }
 
-    const captured = await this.options.captureBrowser(window, request.browserId);
+    let captured: ReferenceBrowserCapture;
+    let structure: PairedComponentStructure | undefined;
+    if (!options?.runOwnedWrite && this.options.capturePairedComponentStructure) {
+      const paired = await this.options.capturePairedComponentStructure(
+        window,
+        { selector: "body" },
+        () => this.options.captureBrowser!(window, request.browserId),
+      );
+      captured = paired.capture;
+      structure = paired.structure;
+    } else {
+      captured = await this.options.captureBrowser(window, request.browserId);
+    }
     try {
       if (!captured.origin) throw new Error("The Pack browser capture has no source.");
       const current = this.requireWorkspace(window);
@@ -10731,12 +10878,15 @@ export class PackCreatorWorkspaceService {
           const newReferenceId = `reference-${randomUUID()}`;
           const locatorUrl = referenceLocatorUrl(captured.origin.url);
           const preSaveBinding = workspaceBinding(currentSnapshot);
-          const updatedSnapshot = await workspace.service.saveReference(
+          const saveReference = () => workspace.service.saveReference(
             newReferenceId,
             locatorUrl,
             preSaveBinding,
             () => this.assertSaveOwnerCurrent(window, workspace, preSaveBinding),
           );
+          const updatedSnapshot = options?.runOwnedWrite
+            ? await options.runOwnedWrite(saveReference)
+            : await saveReference();
           resolvedReferenceId = newReferenceId;
           effectiveBinding = workspaceBinding(updatedSnapshot);
         }
@@ -10762,6 +10912,8 @@ export class PackCreatorWorkspaceService {
           ? { fixtureId: captured.origin.fixtureId }
           : { url: captured.origin.url }),
       };
+      const pairedPayloads = this.splitPairedStructurePayloads(structure);
+      const siteBuildId = sanitizeSiteBuildId(structure?.siteBuildId);
       const capture = packBrowserCapturePreviewSchemaV1.parse({
         schemaVersion: 1,
         binding: effectiveBinding,
@@ -10776,6 +10928,12 @@ export class PackCreatorWorkspaceService {
         height: captured.pixelHeight,
         provenance,
         bytes: new Uint8Array(captured.png),
+        ...(siteBuildId ? { productBuild: siteBuildId } : {}),
+        ...(pairedPayloads ? {
+          domPreview: pairedPayloads.domText,
+          stylesPreview: pairedPayloads.stylesText,
+        } : {}),
+        ...(structure?.status === "gap" && structure.gap ? { captureGroupGap: structure.gap } : {}),
       });
       let pending = this.pendingBrowserCaptures.get(window);
       if (!pending) {
@@ -10788,7 +10946,7 @@ export class PackCreatorWorkspaceService {
         capture.bytes.fill(0);
         throw new Error("The Pack workspace has too much unreviewed browser capture data.");
       }
-      pending.set(capture.captureId, { binding: effectiveBinding, capture });
+      pending.set(capture.captureId, { binding: effectiveBinding, capture, ...(structure ? { structure } : {}) });
       for (const [priorCaptureId, prior] of pending) {
         if (priorCaptureId !== capture.captureId &&
             prior.binding.workspaceId === effectiveBinding.workspaceId) {
@@ -10852,29 +11010,35 @@ export class PackCreatorWorkspaceService {
         this.options.decodeImage,
       );
     }
+    const pairedPayloads = this.splitPairedStructurePayloads(pending.structure);
+    const productBuild = sanitizeSiteBuildId(pending.structure?.siteBuildId) ?? "Product build not recorded.";
+    const locator = provenance.kind === "public-web"
+      ? { kind: "public-url" as const, value: referenceLocatorUrl(provenance.url) }
+      : { kind: "opaque" as const, value: `synthetic-fixture:${provenance.fixtureId}` };
+    const renderProfile = workspace.service.currentSnapshot().brief.requestedCompatibility.renderProfiles
+      .find((profile) => profile.profileId === pending.capture.profileId) ?? null;
+    const supplyPurposes = provenance.kind === "public-web" && review.allowModelContext
+      ? ["local-review" as const, "model-context" as const]
+      : ["local-review" as const];
     const receipt = packEvidenceReceiptSchemaV1.parse({
       schemaVersion: 1,
       evidenceId,
       sourceId: pending.capture.referenceId,
       assetId: null,
+      ...(pairedPayloads ? { groupId: evidenceId } : {}),
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
       byteCount: evidenceBytes.byteLength,
       sha256: sha256(evidenceBytes),
       sourceRevision: 0,
       captureRevision: pending.capture.provenance.navigationGeneration,
-      locator: provenance.kind === "public-web"
-        ? { kind: "public-url", value: referenceLocatorUrl(provenance.url) }
-        : { kind: "opaque", value: `synthetic-fixture:${provenance.fixtureId}` },
+      locator,
       capturedAt: pending.capture.capturedAt,
-      productBuild: "Product build not recorded.",
-      renderProfile: workspace.service.currentSnapshot().brief.requestedCompatibility.renderProfiles
-        .find((profile) => profile.profileId === pending.capture.profileId) ?? null,
+      productBuild,
+      renderProfile,
       redaction: review.redaction,
       review: "reviewed",
-      supplyPurposes: provenance.kind === "public-web" && review.allowModelContext
-        ? ["local-review", "model-context"]
-        : ["local-review"],
+      supplyPurposes,
       provenance: pending.capture.provenance,
     });
     let registered = false;
@@ -10883,6 +11047,40 @@ export class PackCreatorWorkspaceService {
         bytes: new Uint8Array(evidenceBytes),
         mimeType: "image/png",
       });
+      if (pairedPayloads) {
+        const textReview = review.groupTextReviewed === true ? "reviewed" : "pending";
+        for (const [representation, payloadBytes] of [
+          ["dom", pairedPayloads.domBytes],
+          ["styles", pairedPayloads.stylesBytes],
+        ] as const) {
+          const textId = `evidence-${randomUUID()}`;
+          const textReceipt = packEvidenceReceiptSchemaV1.parse({
+            schemaVersion: 1,
+            evidenceId: textId,
+            sourceId: pending.capture.referenceId,
+            assetId: null,
+            groupId: evidenceId,
+            representation,
+            filePath: `references/${textId}.${representation}.json`,
+            byteCount: payloadBytes.byteLength,
+            sha256: sha256(payloadBytes),
+            sourceRevision: 0,
+            captureRevision: pending.capture.provenance.navigationGeneration,
+            locator,
+            capturedAt: pending.capture.capturedAt,
+            productBuild,
+            renderProfile,
+            redaction: "reviewed",
+            review: textReview,
+            supplyPurposes,
+            provenance: pending.capture.provenance,
+          });
+          workspace.evidenceStore.register(textReceipt, {
+            bytes: new Uint8Array(payloadBytes),
+            mimeType: "application/json",
+          });
+        }
+      }
       registered = true;
     } finally {
       review.redactedBytes?.fill(0);
@@ -10907,13 +11105,25 @@ export class PackCreatorWorkspaceService {
     const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === decision.evidenceId);
     if (!receipt || receipt.sha256 !== decision.sha256 || receipt.representation !== "screenshot" ||
         receipt.review === "rejected" ||
-        (decision.decision === "accept" && receipt.review === "reviewed")) {
+        (decision.decision === "accept" && receipt.review === "reviewed" && !decision.groupTextReviewed)) {
       throw new Error("This capture changed or cannot take that review decision.");
     }
     const review = decision.decision === "accept" ? "reviewed" : "rejected";
     const updated = workspace.service.setDraftEvidenceReview(
-      decision.evidenceId, review, workspaceBinding(snapshot));
+      decision.evidenceId, review, workspaceBinding(snapshot),
+      decision.groupTextReviewed !== undefined
+        ? { groupTextReviewed: decision.groupTextReviewed }
+        : undefined);
     workspace.evidenceStore.updateReview(decision.evidenceId, review);
+    if (review === "rejected" || decision.groupTextReviewed) {
+      const groupKey = receipt.groupId ?? receipt.evidenceId;
+      for (const item of snapshot.selectedEvidence) {
+        if (item.groupId === groupKey && (item.representation === "dom" || item.representation === "styles") &&
+            item.review !== "rejected") {
+          workspace.evidenceStore.updateReview(item.evidenceId, review);
+        }
+      }
+    }
     if (updated.candidate) await workspace.service.saveDraft(workspaceBinding(updated));
     return workspace.service.currentSnapshot();
   }
@@ -11069,7 +11279,8 @@ export class PackCreatorWorkspaceService {
         result = workspace.service.currentSnapshot();
         break;
       case "validate-candidate":
-        result = await workspace.service.validateCandidate(command.binding);
+        result = await this.prepareCandidateForAcceptance(
+          window, workspace, command.binding, command.modelId);
         break;
       case "cancel":
         if (!command.binding.requestId || !workspace.service.cancel(command.binding.requestId)) {
@@ -11236,7 +11447,10 @@ export class PackCreatorWorkspaceService {
     if (library?.completion) void library.completion.catch(() => undefined);
     this.activePackLibraryChatRequests.delete(window);
     const continuation = this.componentContinuations.get(window);
-    if (continuation) continuation.stopped = true;
+    if (continuation) {
+      continuation.stopped = true;
+      continuation.consumerCheckController?.abort();
+    }
     this.componentContinuations.delete(window);
     this.clearPackChatToolStatus(window);
     this.close(window, undefined, true);
@@ -11426,8 +11640,109 @@ export class PackCreatorWorkspaceService {
   /** Stops the active Pack Chat turn and any host continuation of it. */
   private stopActivePackChat(window: ReferenceBrowserWindow): void {
     const continuation = this.componentContinuations.get(window);
-    if (continuation) continuation.stopped = true;
+    if (continuation) {
+      continuation.stopped = true;
+      continuation.consumerCheckController?.abort();
+    }
     this.activePackChatRequests.get(window)?.controller.abort();
+  }
+
+  private async runHostConsumerCheck(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+    turnId: string,
+    taskId: string,
+    state: PackChatStateV1,
+    modelId: string,
+    controller: AbortController,
+  ): Promise<{ state: PackChatStateV1; snapshot: PackWorkspaceSnapshotV1 }> {
+    let snapshot = workspace.service.currentSnapshot();
+    this.publishPackChatToolStatus(window, {
+      workspaceId: snapshot.workspaceId,
+      workspaceKind: "components",
+      taskId,
+      status: "running",
+    });
+    try {
+      await this.options.model.waitForRequestIdle?.(controller.signal);
+      await workspace.service.runConsumerCheck(
+        workspaceBinding(snapshot),
+        modelId,
+        controller.signal,
+      );
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      snapshot = workspace.service.currentSnapshot();
+      state = await this.appendContinuationNote(
+        window,
+        snapshot.workspaceId,
+        turnId,
+        `Consumer smoke test failed: ${copilotErrorMessage(error)}`,
+      );
+    } finally {
+      this.clearPackChatToolStatus(window);
+    }
+    snapshot = workspace.service.currentSnapshot();
+    await this.saveComponentWorkspaceForAgent(window, workspace);
+    if (snapshot.consumerCheck?.status === "passed") {
+      state = await this.appendContinuationNote(
+        window,
+        snapshot.workspaceId,
+        turnId,
+        "Consumer smoke test passed for the current kit.",
+      );
+    }
+    return { state, snapshot };
+  }
+
+  private async prepareCandidateForAcceptance(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+    expectedBinding: PackWorkspaceBindingV1,
+    modelId: string,
+    controller = new AbortController(),
+  ): Promise<PackWorkspaceSnapshotV1> {
+    if (!sameBinding(expectedBinding, workspaceBinding(workspace.service.currentSnapshot()))) {
+      throw new PackCreatorError("stale-identity", "The Pack changed before candidate validation.");
+    }
+    const continuation = this.componentContinuations.get(window);
+    if (continuation) continuation.consumerCheckController = controller;
+    try {
+      let snapshot = await workspace.service.validateCandidate(expectedBinding, controller.signal);
+      if (controller.signal.aborted || this.openWorkspaces.get(window) !== workspace) {
+        throw new PackCreatorError("stale-identity", "Candidate validation was stopped.");
+      }
+      let binding = workspaceBinding(snapshot);
+      await workspace.service.saveDraft(binding, () =>
+        this.assertSaveOwnerCurrent(window, workspace, binding));
+      snapshot = workspace.service.currentSnapshot();
+      if (controller.signal.aborted || !sameBinding(binding, workspaceBinding(snapshot))) {
+        throw new PackCreatorError("stale-identity", "The Pack changed after the draft save.");
+      }
+      if (snapshot.build?.status === "succeeded") {
+        try {
+          await workspace.service.runConsumerCheck(binding, modelId, controller.signal);
+        } catch (error) {
+          if (controller.signal.aborted ||
+              !sameBinding(binding, workspaceBinding(workspace.service.currentSnapshot())) ||
+              workspace.service.currentSnapshot().consumerCheck?.status !== "failed") {
+            throw new PackCreatorError(
+              error instanceof PackCreatorError ? error.code : "required-evidence",
+              `Consumer smoke test unavailable: ${copilotErrorMessage(error)}`,
+            );
+          }
+        }
+      }
+      snapshot = workspace.service.currentSnapshot();
+      if (!sameBinding(binding, workspaceBinding(snapshot))) {
+        throw new PackCreatorError("stale-identity", "The Pack changed after the consumer smoke test.");
+      }
+      return snapshot;
+    } finally {
+      if (continuation?.consumerCheckController === controller) {
+        delete continuation.consumerCheckController;
+      }
+    }
   }
 
   /**
@@ -11444,11 +11759,17 @@ export class PackCreatorWorkspaceService {
     approved?: { turnId: string; firstCount: number; limit: number; autopilot?: boolean },
   ): Promise<PackChatStateV1> {
     let finish!: () => void;
-    const loop = {
+    const loop: {
+      requestId: string;
+      stopped: boolean;
+      done: Promise<void>;
+      consumerCheckController?: AbortController;
+    } = {
       requestId: approved?.turnId ?? review.reviewId,
       stopped: false,
       done: new Promise<void>((resolve) => { finish = resolve; }),
     };
+    const attemptedConsumerChecks = new Set<string>();
     this.componentContinuations.set(window, loop);
     try {
       let state = await first;
@@ -11469,7 +11790,54 @@ export class PackCreatorWorkspaceService {
         const guardStop = reply?.status === "failed" ? this.loopGuardStops.get(turnId) : undefined;
         this.loopGuardStops.delete(turnId);
         if (!reply || (reply.status !== "complete" && !guardStop) || reply.choice?.status === "pending") return state;
-        const snapshot = workspace.service.currentSnapshot();
+        let snapshot = workspace.service.currentSnapshot();
+        const preparationCoverage = componentPackCoverage(snapshot);
+        if (snapshot.build?.status === "succeeded" &&
+            !preparationCoverage.blockers.length &&
+            !preparationCoverage.fidelityMissing.length) {
+          const digest = workspace.service.consumerKitDigest();
+          const digestKey = digest ? JSON.stringify(digest) : null;
+          const needsPreparation = !attemptedConsumerChecks.has(digestKey ?? "");
+          if (digestKey && needsPreparation) {
+            attemptedConsumerChecks.add(digestKey);
+            const controller = new AbortController();
+            loop.consumerCheckController = controller;
+            try {
+              const before = workspace.service.currentSnapshot();
+              const prepared = await this.prepareCandidateForAcceptance(
+                window,
+                workspace,
+                workspaceBinding(before),
+                review.modelId,
+                controller,
+              );
+              snapshot = prepared;
+              const preparedDigest = workspace.service.consumerKitDigest();
+              if (preparedDigest) attemptedConsumerChecks.add(JSON.stringify(preparedDigest));
+              if (prepared.consumerCheck?.status === "passed") {
+                state = await this.appendContinuationNote(
+                  window, snapshot.workspaceId, turnId,
+                  "Consumer smoke test passed for the current kit.",
+                );
+              } else if (prepared.consumerCheck?.status === "failed") {
+                state = await this.appendContinuationNote(
+                  window, snapshot.workspaceId, turnId,
+                  `Consumer smoke test failed: ${prepared.consumerCheck.failureReasons.join(" ")}`,
+                );
+              }
+            } catch (error) {
+              if (controller.signal.aborted) return state;
+              return await this.appendContinuationNote(
+                window,
+                workspace.service.currentSnapshot().workspaceId,
+                turnId,
+                copilotErrorMessage(error),
+              );
+            } finally {
+              delete loop.consumerCheckController;
+            }
+          }
+        }
         const gaps = componentPackRemainingGaps(snapshot);
         if (!gaps.length) {
           if (approved?.autopilot && snapshot.candidate && snapshot.build?.status === "succeeded") {

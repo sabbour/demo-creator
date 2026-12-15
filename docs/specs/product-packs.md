@@ -613,6 +613,27 @@ read once per declared width. Report truncation as a gap, not as full coverage.
 Apply the [Pack site rules](./sandboxed-pack-agent-tools.md#host-tools-and-site-approval)
 and [PACK-35](#adaptive-creation-and-existing-browser) to all shared tools.
 
+##### Capture groups — Proposed
+
+Main saves one capture group per observation. The group's ID is the screenshot
+receipt ID. The group contains three receipts: `screenshot`, `dom`, and
+`styles`. Each receipt has its own ID, local path, byte count, and SHA-256 hash.
+All three share the same sanitized source, capture time, document and
+navigation revision, observed state, and render profile.
+
+Use the selector capture reader to collect bounded, redacted DOM and computed
+styles with the screenshot. Full-page and manual capture use the same paired
+reader for bounded page regions. If a read is truncated or the observation
+changes between reads, show the affected region, state, and profile as an
+evidence gap. Do not save a passing group from that attempt.
+
+The author reviews the three representations together. Show the redacted DOM
+and styles along with the masked screenshot. Approving the screenshot alone
+does not approve either text payload. Shared validation requires a reviewed
+group for each required case and profile. It does not combine receipts from
+different groups. Keep capture payloads local. See the
+[format 3 metadata contract](./product-pack-format.md#component-pack-format-3-evidence--proposed).
+
 Filter data at capture. Keep the full structure, styling, and visible state
 of every field in a selected form, including editable text regions. Never
 omit a field because it contains sensitive data. Leave empty fields empty.
@@ -728,6 +749,53 @@ their referenced artifacts in the
 | Tokens and assets | Record color values and roles by theme, typography roles and scale (face, weight, size, line height, and tracking), spacing, radii, borders, elevation, focus rings, and motion (duration, easing, and reduced-motion behavior). Record icon sizes, stroke or fill conventions, and source asset references. Link measured values to evidence and separate raw values from their roles. |
 | Component inventory | Record stable component IDs, parts and slots, shared primitives, token and asset references, variants, states, supported profiles, typed props and fixture fields, and source evidence for each supported combination. Record controls, stable targets, and local state transitions. |
 | Fidelity results | Record input hashes, test version, profiles, thresholds, per-case differences, and gaps. Link reviewed references and comparison outputs. |
+
+##### Product build identity — Proposed
+
+`productBuild` ties all selected capture groups to one source release. Record
+the sanitized origin and a safe build or deployment ID supplied by the site
+for the same navigation as each group. Read a site-supplied build ID from the
+navigated document's `<meta name="build-id" content="...">` element. All
+selected groups must agree on both values. Do not copy credentials or private
+data into the ID. An HTTP entity tag (ETag) or HTML hash for one page is page
+provenance, not a release ID.
+
+If the site supplies no build or deployment ID, use a session fingerprint.
+A capture session is one Main-owned evidence collection run, with a unique
+ID and one sanitized origin. Store the session ID, inventory, and freeze state
+with the draft in local evidence. Restore them when the app reopens the draft.
+
+Main records one tuple per capture group: the group ID, sanitized document URL,
+SHA-256 hash of the navigation response body, and a list of the script and
+stylesheet responses Main observed for that navigation. Each script or
+stylesheet entry pairs its sanitized URL with the SHA-256 hash of its
+response body. Remove duplicate pairs and sort the list by sanitized URL in
+ordinal order. Strip credentials, query strings, and fragments from URLs.
+Keep response payloads, private URL details, and the tuple inventory out of
+the Pack.
+
+Before validation, Main explicitly freezes the inventory and closes it to
+further captures. Sort the tuples by their JSON text in ordinal order.
+Compute SHA-256 over the UTF-8 compact JSON array `[origin, tuples]`.
+Bind the digest and session ID to each selected group from that session.
+A missing document or resource response body prevents a fingerprint. So do
+different document hashes or resource lists for the same sanitized document
+URL, or different resource hashes for the same sanitized resource URL
+anywhere in the session. Require one session ID and digest for all selected
+groups. Do not mix release IDs with fingerprints or combine sessions.
+
+Adding a capture after the freeze reopens collection under the same session
+ID and adds a tuple. The new group ID changes the inventory even if the
+response bytes match. Invalidate the fingerprint and every result bound to
+it, including validation and smoke results. Show **Capture evidence changed.
+Validate candidate again.** The next validation freezes the new inventory.
+Require a new smoke result for the resulting saved package.
+
+Show the site ID as **Build ID**, or the digest as **Fingerprint**. A
+fingerprint identifies one set of observed pages, not a site-issued release.
+If neither identity is available, show **Build not recorded**. If identities
+do not agree, show the affected groups as an evidence gap. Recapture the
+affected selection under one identity before validation can pass.
 
 Build editable local React components from the design record, Pack tokens,
 and packaged assets. Keep the source and its validated bundle in the Pack.
@@ -1170,7 +1238,9 @@ another pass reducing differences that already pass the limits.
 
 ##### PACK-60 — Require a fresh Project agent smoke test
 
-After the final build and required checks pass, Main selects a short
+After candidate validation and a successful draft save, Main runs the smoke
+test if the saved kit is buildable. Evidence and isolation findings do not
+block the test. They still block library acceptance. Main selects a short
 smoke-test recipe from PACK-57 coverage. A recipe names the template,
 required reusable components, profile, inputs, and expected visible
 results. Record the recipe and the seed used to generate synthetic values
@@ -1210,14 +1280,65 @@ files and grants. Ignore late results. Release attempt resources on
 success and failure too.
 
 Save the recipe, seed, outcome, and failure reason if applicable. Bind a
-pass to the digest of the tested kit bytes, pins, runtime, recipe and
-seed, plus the checker version. Reuse a stored pass for an exact match
-after the other build checks pass, even when the draft revision changed.
+pass to the saved package hash and to the digest of the tested kit bytes,
+pins, runtime, recipe, seed, and checker version. Reuse a stored pass when
+both hashes match and the result remains current, even if the draft revision
+changed.
 Do not start a new agent for an unchanged rebuild. A change to a tested
 input or the checker version requires a fresh run. Never reuse a failure.
 A failed, stopped, unavailable, or stale result blocks **Complete** and
-library acceptance. Keep preview, the draft, and retry available. Keep
-the last accepted version and its Project pins unchanged.
+library acceptance. Library acceptance requires all six checks and a
+passing smoke result for the exact saved package. Keep preview, the draft,
+and retry available. Keep the last accepted version and its Project pins
+unchanged.
+
+###### Component Pack acceptance workflow — Proposed
+
+Keep all six library checks: schema, build, controls, evidence, fidelity, and
+isolation. Use the same preparation for the Pack screen and Autopilot. This
+workflow governs Component Pack acceptance in the simplified Pack flow.
+
+1. Start after a successful build and complete capture and comparison
+   coverage for the plan. Coverage does not require the evidence check to
+   pass. Autopilot starts before the consumer smoke test. Do not use the
+   full completion gap list as the start condition because it includes that
+   test.
+2. Validate the candidate. Keep fidelity reports, artifacts, and component and
+   pattern cases whose validation hashes and case inputs still match. Require
+   new comparisons for changed inputs. For an unchanged validation retry,
+   keep the package bytes, hash, and draft revision.
+3. Save the draft after validation records its results. If the saved kit is
+   buildable, run the PACK-60 consumer smoke test or reuse an exact passing
+   result. Show evidence and isolation findings as acceptance blockers.
+4. Before acceptance, re-read the current workspace binding and saved package
+   hash. Require both to match the tested candidate. Main guards the library
+   write against edits and cancellation between this check and the commit.
+   The library requires all six passing checks and a current smoke pass for
+   the exact saved package before it writes an immutable version.
+
+Put **Validate candidate** next to **Review Pack acceptance** on the Pack
+screen. The action runs preparation through the smoke test and shows specific
+blockers. The author makes the final **Accept** choice. When the author chose
+Autopilot, Autopilot can make the final write and shows “Autopilot accepted and
+saved version N to the Pack library.” Replace `N` with the accepted version.
+An edit, cancellation, or failed save stops the workflow without a library
+write. Ignore late results. Retry from the current draft.
+
+For the isolation check, Main uses a native acceptance runner through
+`PackCreatorWorkspaceService`. The runner observes the actual build worker
+in the MXC process isolation boundary from
+[ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md).
+It records the worker result against the current build hash, opens that output
+in the existing sandboxed preview host, waits for ready, and confirms cleanup.
+It saves those observations as native evidence. The preview default is
+`split-sandboxed` when MXC is supported. A selected mode is not evidence that
+the worker or preview ran in that mode.
+
+Unsupported MXC, a non-isolated result, failed start, or missing cleanup
+confirmation blocks acceptance. Show the specific reason. Do not fall back to another
+mode. Keep the saved draft available. See
+[ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md)
+and [ADR 0046](../architecture/decisions/0046-verify-component-pack-usability-before-completion.md).
 
 ##### PACK-61 — Keep draft storage bounded and capture images local
 
@@ -3153,6 +3274,18 @@ late result after Stop, owner replacement, or window close.
 
 ## Acceptance and validation
 
+### Component Pack acceptance workflow — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Both entry points prepare the same saved candidate. | Start with a successful build, complete coverage, and no smoke result. In both entry points, verify validation and save before smoke. Leave evidence or isolation blocked and verify smoke runs on the buildable saved package without a library write. Pass all six checks but supply no passing smoke result for the saved package; verify no write. With both requirements met, verify the binding and hash recheck, one library write, and the Autopilot message “Autopilot accepted and saved version N to the Pack library.” | Planned |
+| Validation preserves current fidelity and is safe to retry. | Validate with passing component and pattern comparisons. Check that matching reports, artifacts, and cases survive. Retry with unchanged inputs and check the package bytes, hash, and revision. Change a case input and verify that the affected comparison must run again. | Planned |
+| Capture groups require one complete, reviewed observation. | Capture an element and use full-page and manual capture for bounded regions. Check the three receipt IDs, hashes, and shared observation fields. Change the page during the read, truncate a read, and leave one text payload unreviewed. Verify that none of those attempts yields a passing group. | Planned |
+| Selected groups share one build identity. | Use a stable site build ID across two pages. Change the ID between captures and verify a gap. Remove the ID and verify the **Fingerprint** label. Keep the HTML and URLs unchanged but change the script bytes between captures in one session, then repeat with stylesheet bytes. Verify a gap in both cases. Mix sessions and verify a gap. With neither identity, verify **Build not recorded**. | Planned |
+| A capture session persists and a new capture invalidates its frozen results. | Capture in a draft with no site build ID. Restart the app and verify the session and inventory persist. Freeze through validation and save a passing smoke result. Restart and verify the freeze persists. Add a capture with the same response bytes. Verify the app asks for validation again, the old fingerprint and its validation and smoke results cannot be reused, and a new validation and smoke run are required before acceptance. | Planned |
+| Isolation needs a native result for the tested build. | Run with MXC support and verify the build hash, actual worker result, preview ready event, and cleanup record. Repeat with unsupported MXC, non-isolated mode, failed start, and missing cleanup confirmation. Check the specific blocker and no library write in each case. | Planned |
+| An interrupted attempt cannot write to the library. | Cancel an attempt, edit the draft during smoke, and fail a draft save in separate runs. Verify no library write and no promotion of late results. | Planned |
+
 ### Component Pack usability — all checks Planned
 
 | Criterion | How to verify | State or evidence |
@@ -3163,7 +3296,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-58 checks author-selected dependencies and measured tokens. | Tag an Icon Pack and a Component Pack. Verify that tags alone save no pins. Pin both exact versions and build a template that renders an exported component and a named icon and resolves a matching dependency token and a locally measured token. Build a local component where no pinned part fits. Reject an unpinned import, a changed hash, a missing token, a missing icon name, and an embedded SVG path. | Planned |
 | PACK-59 checks tolerance separately from structure and behavior. | Compare controlled fixtures at and above both limits. Verify that a case above 1% but within the proposed limits passes when its other checks pass. Break region order with the same pixel score and verify failure. Omit a required reference and verify a completion gap. | Planned |
 | PACK-60 verifies actual Pack instances in interactive and static recipes. | Complete a list-to-create flow through the selected template and its Pack controls. Import the kit without rendering it and substitute hand-built controls that produce the same result; verify failure. For static coverage, verify that two datasets change visible content in the same Pack template and parts without any action. Reject an unresolved interaction presented as static coverage. | Planned |
-| PACK-60 bounds each run and reuses an exact pass. | Stop a hung run at the deadline and stop attempts that exceed either call budget. Verify no completion or acceptance, resource cleanup, ignored late results, and available preview. Rebuild unchanged inputs with a new draft revision; verify the saved recipe, seed, and pass are reused with no agent call and acceptance can proceed. Change a tested input or checker version and verify that a new pass is required. | Planned |
+| PACK-60 bounds each run and reuses an exact pass. | Stop a hung run at the deadline and stop attempts that exceed either call budget. Verify no completion or acceptance, resource cleanup, ignored late results, and available preview. Change the draft revision while keeping the package and tested inputs unchanged. Verify the saved recipe, seed, and pass are reused with no agent call. Change the saved package hash, a tested input, or the checker version. Verify that a new pass is required. | Planned |
 | PACK-60 keeps the attempt isolated and rejects stale results. | Request a forbidden input, stop a run, and edit the kit during a run. Verify that forbidden input is unavailable, late output never clears the gate, and retry starts with the current kit. A prose-only reply never passes. | Planned |
 | PACK-61 protects recovery and excludes private pixels and values from distribution. | Save more than three candidates, interrupt a save before its pointer update, and protect one in-use snapshot. Verify restart finds the current candidate and pruning resumes when the operation ends. Build from a signed-in fixture with test-only account values and try to embed its image in both a screenshot record and encoded source. Inspect the accepted package, ZIP, and publish payload for capture pixels and private values. Verify that local comparison still works and that an older unsafe version cannot be shared. | Planned |
 | PACK-61 preserves compatibility before PACK-60 is enabled. | Open a legacy version and verify its bytes and pins stay unchanged. Rebuild a legacy draft with local evidence. Import a format 3 package without the capture files and reject a format 3 package that supplies a capture path or omits a required evidence record. Reject export and publication of a legacy version containing a capture image. | Planned |
@@ -3322,6 +3455,20 @@ reopen; project reuse is a separate check.
 | Icon collection Pack: all 1,466 Azure Icons selected on the shared IconCloud page | Use approved original-byte acquisition. Reopen the ready version offline with every selected icon. | Planned |
 
 ## Rollout and compatibility
+
+Deliver Component Pack acceptance in three steps. Test each step live before
+starting the next:
+
+1. Run validation before save and smoke. Add **Validate candidate**, preserve
+   current fidelity, and keep unchanged validation retries stable. Test smoke
+   on the saved buildable kit while evidence and isolation still block acceptance.
+2. Connect the native isolation runner.
+3. Save capture groups and record build identity. Give the local test site a
+   stable build ID.
+
+Accept a Pack through this workflow after all three steps are in place. Require
+all six checks and a passing smoke result for the exact saved package.
+Preserve existing accepted versions and their pins.
 
 Use the shared Chat and Canvas for Pack creation. Apply the simplified
 flow to both Pack types and retain the host's safety and Send controls.

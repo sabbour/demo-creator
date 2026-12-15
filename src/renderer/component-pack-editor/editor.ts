@@ -33,7 +33,7 @@ export interface ComponentPackEditorOptions {
   onRetryPreview(): Promise<void>;
   onClosePreview?(): Promise<void>;
   loadEvidence(evidenceId: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
-  onReviewEvidence?(evidenceId: string, decision: "accept" | "reject"): Promise<void>;
+  onReviewEvidence?(evidenceId: string, decision: "accept" | "reject", groupTextReviewed?: boolean): Promise<void>;
   loadArtifact?(filePath: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
   mountIsolatedPreview?(target: HTMLElement, item: {
     kind: "component" | "pattern";
@@ -712,27 +712,77 @@ function renderOverview(
     const list = element("div", "component-pack-queue");
     for (const receipt of captures) {
       const row = element("div", "component-pack-queue-row component-pack-agent-capture-row");
+      const groupKey = receipt.groupId ?? receipt.evidenceId;
+      const domReceipt = model.snapshot.selectedEvidence.find((item) =>
+        item.groupId === groupKey && item.representation === "dom");
+      const stylesReceipt = model.snapshot.selectedEvidence.find((item) =>
+        item.groupId === groupKey && item.representation === "styles");
+      const groupPending = receipt.review === "pending" ||
+        domReceipt?.review === "pending" ||
+        stylesReceipt?.review === "pending";
       const masks = receipt.autoMask?.status === "masked" ? receipt.autoMask.masks.length : 0;
-      const [label, tone, detail] = receipt.review === "auto-masked"
+      const [label, tone, detail] = receipt.review === "auto-masked" && !groupPending
         ? [`Auto-masked`, "positive" as const,
             `${masks} ${masks === 1 ? "region" : "regions"} masked. Counts as reviewed for coverage and fidelity.`]
-        : receipt.review === "reviewed"
+        : receipt.review === "reviewed" && !groupPending
           ? ["Accepted", "positive" as const, "You accepted this capture."]
           : receipt.review === "rejected"
             ? ["Rejected", "danger" as const, "This capture does not count for coverage or fidelity."]
             : ["Needs review", "warning" as const,
-                receipt.autoMask?.reason ?? "Automatic masking did not run for this capture."];
+                groupPending && receipt.review === "auto-masked"
+                  ? "Review the redacted DOM and computed styles to accept this capture group."
+                  : receipt.autoMask?.reason ?? "Automatic masking did not run for this capture."];
       const copy = element("div", "component-pack-queue-copy");
       const surface = receipt.provenance && receipt.provenance.kind !== "accepted-pack"
         ? receipt.provenance.captureContext?.surfaceId ?? receipt.evidenceId
         : receipt.evidenceId;
       copy.append(element("strong", "", surface), element("span", "component-pack-muted", detail));
+      let textPayloadsLoaded = false;
+      const acceptButton = options.onReviewEvidence && groupPending
+        ? button("Accept", () => {
+            void options.onReviewEvidence!(
+              receipt.evidenceId,
+              "accept",
+              Boolean(domReceipt && stylesReceipt && textPayloadsLoaded),
+            );
+          }, "component-pack-link")
+        : null;
+      if (domReceipt && stylesReceipt) {
+        if (acceptButton) acceptButton.disabled = true;
+        const details = element("details");
+        details.open = true;
+        details.append(element("summary", "", "Redacted DOM and computed styles"));
+        const domPre = document.createElement("pre");
+        const stylesPre = document.createElement("pre");
+        domPre.className = "pack-capture-group-text";
+        domPre.tabIndex = 0;
+        domPre.setAttribute("aria-label", "Redacted DOM");
+        stylesPre.className = "pack-capture-group-text";
+        stylesPre.tabIndex = 0;
+        stylesPre.setAttribute("aria-label", "Computed styles");
+        domPre.textContent = "Loading redacted DOM…";
+        stylesPre.textContent = "Loading computed styles…";
+        details.append(domPre, stylesPre);
+        copy.append(details);
+        void Promise.all([
+          options.loadEvidence(domReceipt.evidenceId),
+          options.loadEvidence(stylesReceipt.evidenceId),
+        ]).then(([domLoaded, stylesLoaded]) => {
+          const decoder = new TextDecoder("utf-8", { fatal: false });
+          domPre.textContent = decoder.decode(domLoaded.bytes);
+          stylesPre.textContent = decoder.decode(stylesLoaded.bytes);
+          textPayloadsLoaded = true;
+          if (acceptButton) acceptButton.disabled = false;
+        }).catch(() => {
+          domPre.textContent = "Redacted DOM could not be loaded.";
+          stylesPre.textContent = "Computed styles could not be loaded.";
+        });
+      }
       const thumbnail = element("div", "component-pack-thumbnail");
       thumbnail.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
       const actions = element("div", "component-pack-queue-actions");
-      if (options.onReviewEvidence && receipt.review === "pending") {
-        actions.append(button("Accept", () => { void options.onReviewEvidence!(receipt.evidenceId, "accept"); },
-          "component-pack-link"));
+      if (options.onReviewEvidence && groupPending) {
+        if (acceptButton) actions.append(acceptButton);
         actions.append(button("Reject", () => { void options.onReviewEvidence!(receipt.evidenceId, "reject"); },
           "component-pack-link"));
       }

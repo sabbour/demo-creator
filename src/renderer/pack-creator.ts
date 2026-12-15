@@ -580,10 +580,27 @@ export function isCurrentPackWorkspaceOperation(
 }
 
 export function packBuildStatusText(build: PackWorkspaceSnapshotV1["build"]): string {
-  if (!build) return "Build has not run.";
-  if (build.status === "succeeded") return `Build succeeded with ${build.outputs.length} output files.`;
-  return `Build ${build.status}: ${build.reason}`;
+  if (!build || build.status === "not-run") return "Build has not run";
+  const status = build.status === "timed-out" ? "timed out" : build.status;
+  const count = build.outputs.length;
+  if (!count) return `Build ${status}`;
+  const bytes = build.outputs.reduce((sum, output) => sum + output.byteCount, 0);
+  const size = bytes < 1000
+    ? `${bytes} ${bytes === 1 ? "byte" : "bytes"}`
+    : `${(bytes / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} KB`;
+  return `Build ${status} · ${count} ${count === 1 ? "file" : "files"} · ${size}`;
 }
+
+type PackNoticeArea = "workspace" | "acceptance";
+
+const acceptanceCheckTitles = {
+  schema: "Pack format",
+  build: "Build",
+  controls: "Controls",
+  evidence: "Evidence",
+  fidelity: "Fidelity",
+  isolation: "Isolation",
+};
 
 export function packIconWorkspaceStatus(
   snapshot: PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2,
@@ -626,7 +643,7 @@ function actionButton(
   action: (() => void) | undefined,
   options: {
     disabled?: boolean;
-    appearance?: "primary" | "secondary";
+    appearance?: "primary" | "secondary" | "subtle";
     title?: string | undefined;
     focusKey?: string;
     type?: "button" | "submit";
@@ -954,8 +971,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let componentEditorState: ComponentPackEditorState | undefined;
   let allowInitialSnapshot = true;
   let busy = "";
+  let acceptanceBusy = "";
   let notice = "";
   let noticeIsError = false;
+  let noticeArea: PackNoticeArea = "workspace";
   let loading = true;
   let candidateSaved: "unknown" | "unsaved" | "saved" = "unknown";
   let closeConfirmation = false;
@@ -1147,6 +1166,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     sendDisclosure = null;
     sendApprovalChecked = false;
     acceptancePreview = null;
+    acceptanceBusy = "";
+    if (noticeArea === "acceptance") setNotice("");
   }
 
   function intakeCanvasConflicts(
@@ -2110,9 +2131,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     render();
   }
 
-  function setNotice(message: string, isError = false): void {
+  function setNotice(message: string, isError = false, area: PackNoticeArea = "workspace"): void {
     notice = errorText(message, "");
     noticeIsError = isError;
+    noticeArea = area;
   }
 
   function hasUnsavedWorkspaceChanges(): boolean {
@@ -2579,6 +2601,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         redaction: redactedBytes ? "reviewed" : "not-required",
         ...(redactedBytes ? { redactedBytes } : {}),
         allowModelContext: captureAllowModelContext,
+        ...(capturePreview.domPreview !== undefined && capturePreview.stylesPreview !== undefined
+          ? { groupTextReviewed: true }
+          : {}),
       });
       if (!operationIsCurrent(token)) return;
       capturePreview.bytes.fill(0);
@@ -3324,7 +3349,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  async function decideAgentEvidence(evidenceId: string, decision: "accept" | "reject"): Promise<void> {
+  async function decideAgentEvidence(
+    evidenceId: string,
+    decision: "accept" | "reject",
+    groupTextReviewed?: boolean,
+  ): Promise<void> {
     const decide = options.api.decidePackAgentEvidence;
     if (!current || busy || !decide) return;
     const receipt = current.selectedEvidence.find((item) => item.evidenceId === evidenceId);
@@ -3340,6 +3369,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         evidenceId,
         sha256: receipt.sha256,
         decision,
+        ...(groupTextReviewed !== undefined ? { groupTextReviewed } : {}),
       });
       if (!operationIsCurrent(token)) return;
       installSnapshot(updated);
@@ -3482,7 +3512,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function reviewLibraryAcceptance(): Promise<void> {
     if (!current?.candidate || busy) return;
     const token = operation();
-    busy = "Checking Pack acceptance requirements…";
+    busy = acceptanceBusy = "Checking Pack acceptance requirements…";
     acceptancePreview = null;
     setNotice("");
     render();
@@ -3490,17 +3520,51 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const preview = await options.api.getPackLibraryAcceptanceData(packWorkspaceBinding(current));
       if (!operationIsCurrent(token)) return;
       if (!sameBinding(preview.binding, packWorkspaceBinding(current))) {
-        setNotice("The Pack changed while checking acceptance. Refresh and review it again.", true);
+        setNotice("The Pack changed during the review. Reload the workspace state and review acceptance again.", true, "acceptance");
         return;
       }
       acceptancePreview = preview;
-      if (!preview.canAccept) setNotice(preview.blockers.join(" "), true);
-      else setNotice("The exact Pack version is ready for author acceptance.");
     } catch (error) {
-      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+      if (operationIsCurrent(token)) setNotice(errorText(error), true, "acceptance");
     } finally {
       if (operationIsCurrent(token)) {
-        busy = "";
+        busy = acceptanceBusy = "";
+        render();
+      }
+    }
+  }
+
+  async function validateCandidate(): Promise<void> {
+    if (!current?.candidate || busy || !selectedModelId) return;
+    const token = operation();
+    const binding = packWorkspaceBinding(current);
+    busy = acceptanceBusy = "Validating the Pack candidate…";
+    acceptancePreview = null;
+    setNotice("");
+    render();
+    try {
+      const updated = await options.api.sendPackCreatorCommand({
+        schemaVersion: 1,
+        kind: "validate-candidate",
+        binding,
+        modelId: selectedModelId,
+      });
+      if (!operationIsCurrent(token)) return;
+      installSnapshot(updated);
+      busy = acceptanceBusy = "Checking Pack acceptance requirements…";
+      render();
+      const preview = await options.api.getPackLibraryAcceptanceData(packWorkspaceBinding(updated));
+      if (!operationIsCurrent(token)) return;
+      if (!sameBinding(preview.binding, packWorkspaceBinding(current))) {
+        setNotice("The Pack changed during validation. Validate the candidate again.", true, "acceptance");
+        return;
+      }
+      acceptancePreview = preview;
+    } catch (error) {
+      if (operationIsCurrent(token)) setNotice(errorText(error), true, "acceptance");
+    } finally {
+      if (operationIsCurrent(token)) {
+        busy = acceptanceBusy = "";
         render();
       }
     }
@@ -3513,8 +3577,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const expectedBinding = packWorkspaceBinding(current);
     const expectedHash = acceptancePreview.packageContentHash;
     const expectedCandidate = acceptancePreview.candidate;
-    const expectedName = current.candidate.output.identity.name;
-    busy = "Accepting the exact Pack version…";
+    busy = acceptanceBusy = "Accepting the exact Pack version…";
     setNotice("");
     render();
     try {
@@ -3536,14 +3599,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       acceptedPack = record;
       acceptedCandidate = expectedCandidate;
       acceptancePreview = null;
-      setNotice(`Accepted ${expectedName}, version ${record.version}.`);
       void refreshAcceptedLibrary();
       options.onPackLibraryChange?.("accepted");
     } catch (error) {
-      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+      if (operationIsCurrent(token)) setNotice(errorText(error), true, "acceptance");
     } finally {
       if (operationIsCurrent(token)) {
-        busy = "";
+        busy = acceptanceBusy = "";
         render();
       }
     }
@@ -4244,26 +4306,30 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     };
   }
 
-  function renderSharedWorkspaceNotice(): HTMLElement | null {
-    const host = node("div", undefined, "pack-workspace-notice-content");
-    if (busy) {
+  function appendWorkspaceNotices(host: HTMLElement, area: PackNoticeArea): void {
+    if (busy && area === (busy === acceptanceBusy ? "acceptance" : "workspace")) {
       const busyStatus = node("p", busy, "pack-notice");
       busyStatus.setAttribute("role", "status");
       busyStatus.setAttribute("aria-live", "polite");
       host.append(busyStatus);
     }
-    if (notice) {
+    if (notice && noticeArea === area) {
       const message = node("p", notice, `pack-notice${noticeIsError ? " pack-notice-error" : ""}`);
       message.setAttribute("role", noticeIsError ? "alert" : "status");
       message.setAttribute("aria-live", noticeIsError ? "assertive" : "polite");
       host.append(message);
       if (noticeIsError && current) {
-        host.append(actionButton("Reload workspace state", () => { void refreshCurrent(); }, {
+        host.append(actionButton("Reload workspace state", () => { void refreshCurrent(area); }, {
           disabled: Boolean(busy),
           focusKey: "refresh-workspace",
         }));
       }
     }
+  }
+
+  function renderSharedWorkspaceNotice(): HTMLElement | null {
+    const host = node("div", undefined, "pack-workspace-notice-content");
+    appendWorkspaceNotices(host, "workspace");
     if ((current || iconSnapshot) && options.getPackIntakeState?.() && options.onCreatePackIntake) {
       host.append(node("p", "Pack Chat history is not saved.", "pack-notice pack-notice-error"));
       host.append(actionButton("Retry saving Pack Chat", () => {
@@ -5286,6 +5352,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     previewLayoutTarget = editor.previewTarget;
     previewLayoutEnabled = snapshot.preview.status === "initializing" || snapshot.preview.status === "ready";
     if (previewLayoutTarget) previewLayoutObserver?.observe(previewLayoutTarget);
+    const acceptance = node("div", undefined, "component-pack-acceptance");
+    renderPackActions(acceptance, snapshot);
+    host.append(acceptance);
     if (editor.legacyAuthoringDetails) {
       const legacy = node("div", undefined, "component-pack-authoring-details");
       legacy.hidden = true;
@@ -5303,7 +5372,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       renderComponentCoverage(review, snapshot);
       renderFidelityResults(review, snapshot);
       renderPatternFidelityResults(review, snapshot);
-      renderPackActions(review, snapshot);
       renderDemoIntegration(review, snapshot);
       columns.append(primary, review);
       legacy.append(columns);
@@ -6098,6 +6166,27 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           `Captured ${new Date(capturePreview.capturedAt).toLocaleString()} · ${capturePreview.width} × ${capturePreview.height}. The capture is bound to the selected reference, surface, profile, and page state.`,
           "pack-evidence-meta",
         ));
+        if (capturePreview.productBuild) {
+          capture.append(node("p", `Build ID: ${capturePreview.productBuild}`, "pack-evidence-meta"));
+        }
+        if (capturePreview.captureGroupGap) {
+          capture.append(node("p", capturePreview.captureGroupGap, "pack-notice-warning"));
+        }
+        if (capturePreview.domPreview !== undefined && capturePreview.stylesPreview !== undefined) {
+          const groupDetails = node("details");
+          groupDetails.open = true;
+          groupDetails.append(node("summary", "Redacted DOM and computed styles"));
+          const domPre = node("pre", undefined, "pack-capture-group-text");
+          domPre.tabIndex = 0;
+          domPre.setAttribute("aria-label", "Redacted DOM");
+          domPre.textContent = capturePreview.domPreview;
+          const stylesPre = node("pre", undefined, "pack-capture-group-text");
+          stylesPre.tabIndex = 0;
+          stylesPre.setAttribute("aria-label", "Computed styles");
+          stylesPre.textContent = capturePreview.stylesPreview;
+          groupDetails.append(domPre, stylesPre);
+          capture.append(groupDetails);
+        }
         capture.append(node(
           "p",
           "Review the full capture. Mark each private area before you save the evidence.",
@@ -6357,66 +6446,123 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     host.append(section);
   }
 
-  function renderPackActions(host: HTMLElement, snapshot: PackWorkspaceSnapshotV1): void {
-    const section = node("section", undefined, "pack-panel");
-    section.setAttribute("aria-labelledby", "pack-actions-title");
-    heading(section, "pack-actions-title", "Pack acceptance");
-    if (snapshot.build) {
-      section.append(node("p", packBuildStatusText(snapshot.build), "pack-build-status"));
-      if (snapshot.build.status === "succeeded") {
-        const outputs = node("ul", undefined, "pack-finding-list");
-        for (const output of snapshot.build.outputs) {
-          outputs.append(node("li", `${output.path} (${output.byteCount} bytes)`));
+  function renderAcceptanceBuild(section: HTMLElement, build: PackWorkspaceSnapshotV1["build"]): void {
+    let text = packBuildStatusText(build);
+    const errors = build?.diagnostics.filter((item) => item.severity === "error").length ?? 0;
+    const warnings = build?.diagnostics.filter((item) => item.severity === "warning").length ?? 0;
+    if (errors) text += ` · ${errors} ${errors === 1 ? "error" : "errors"}`;
+    if (warnings) text += ` · ${warnings} ${warnings === 1 ? "warning" : "warnings"}`;
+
+    if (build && (build.outputs.length || build.diagnostics.length)) {
+      const details = node("details", undefined, "pack-acceptance-build");
+      const summary = node("summary", undefined, "pack-acceptance-build-summary");
+      summary.dataset.packFocus = "pack-build-details";
+      const disclosure = node("span", undefined, "pack-acceptance-disclosure");
+      const subject = build.outputs.length ? "files" : "diagnostics";
+      disclosure.append(node("span", `Show ${subject}`), node("span", `Hide ${subject}`));
+      summary.append(node("span", text), disclosure);
+      details.append(summary);
+      if (build.outputs.length) {
+        const files = node("ul", undefined, "pack-acceptance-files");
+        for (const output of build.outputs) {
+          const item = node("li");
+          item.append(node("span", output.path), node("span", `${output.byteCount} B`));
+          files.append(item);
         }
-        section.append(outputs);
+        details.append(files);
       }
-      if (snapshot.build.diagnostics.length > 0) {
-        const diagnostics = node("ul", undefined, "pack-finding-list");
-        for (const diagnostic of snapshot.build.diagnostics) {
-          const line = diagnostic.line === null
-            ? ""
-            : `:${diagnostic.line}${diagnostic.column === null ? "" : `:${diagnostic.column}`}`;
-          const location = diagnostic.path ? ` (${diagnostic.path}${line})` : "";
-          const item = node("li", `${diagnostic.severity}: ${diagnostic.message}${location}`);
-          item.dataset.severity = diagnostic.severity;
-          diagnostics.append(item);
+      if (build.diagnostics.length) {
+        const diagnostics = node("ul", undefined, "pack-acceptance-diagnostics");
+        for (const item of build.diagnostics) {
+          const line = item.line === null ? "" : `:${item.line}${item.column === null ? "" : `:${item.column}`}`;
+          const location = item.path ? ` (${item.path}${line})` : "";
+          const severity = item.severity === "error" ? "Error" : item.severity === "warning" ? "Warning" : "Info";
+          diagnostics.append(node("li", `${severity}: ${item.message}${location}`));
         }
-        section.append(diagnostics);
+        details.append(diagnostics);
       }
+      section.append(details);
+    } else {
+      section.append(node("p", text, "pack-acceptance-build-summary"));
     }
 
-    const acceptance = node("div", undefined, "pack-disabled-action");
-    acceptance.append(actionButton("Review Pack acceptance", () => { void reviewLibraryAcceptance(); }, {
+    const reason = build && build.status !== "succeeded" ? build.reason : "";
+    const tone = errors || build?.status === "failed" || build?.status === "timed-out" ? "error"
+      : warnings || build?.status === "blocked" ? "warning" : "neutral";
+    if (reason || errors || warnings) {
+      const message = reason || (errors ? "Review the build errors." : "Review the build warnings.");
+      section.append(node("p", message, `pack-notice pack-notice-${tone}`));
+    }
+  }
+
+  function renderPackActions(host: HTMLElement, snapshot: PackWorkspaceSnapshotV1): void {
+    const section = node("section", undefined, "pack-panel pack-acceptance-panel");
+    section.setAttribute("aria-labelledby", "pack-actions-title");
+    heading(section, "pack-actions-title", "Pack acceptance");
+    renderAcceptanceBuild(section, snapshot.build);
+
+    const preview = acceptancePreview;
+    const canAccept = preview?.canAccept && Boolean(preview.packageContentHash);
+    const ready = canAccept && sameBinding(preview.binding, packWorkspaceBinding(snapshot));
+    const checksHeading = node("header", undefined, "pack-acceptance-checks-heading");
+    checksHeading.append(node("h3", "Acceptance checks"));
+    checksHeading.append(actionButton("Review Pack acceptance", () => { void reviewLibraryAcceptance(); }, {
+      appearance: "subtle",
       disabled: Boolean(busy) || !snapshot.candidate,
       focusKey: "review-pack-acceptance",
     }));
-    if (acceptancePreview) {
-      if (acceptancePreview.canAccept && acceptancePreview.packageContentHash) {
-        acceptance.append(node(
-          "p",
-          `Ready to accept version ${snapshot.candidate?.output.identity.version}.`,
-          "pack-panel-hint",
-        ));
-        acceptance.append(actionButton("Accept this exact Pack version", () => { void acceptPack(); }, {
-          disabled: Boolean(busy) || !sameBinding(acceptancePreview.binding, packWorkspaceBinding(snapshot)),
-          appearance: "primary",
-          focusKey: "accept-pack",
-        }));
-      } else {
-        acceptance.append(node("p", "Pack acceptance is blocked.", "pack-notice-warning"));
-        const blockers = node("ul", undefined, "pack-finding-list");
-        for (const blocker of acceptancePreview.blockers) blockers.append(node("li", blocker));
-        acceptance.append(blockers);
+    section.append(checksHeading);
+
+    const checks = node("ul", undefined, "pack-acceptance-checks");
+    const addCheck = (status: string, tone: "neutral" | "positive" | "warning", title: string, reason: string): void => {
+      const row = node("li", undefined, "pack-acceptance-check");
+      const copy = node("div", undefined, "component-pack-queue-copy");
+      copy.append(node("strong", title), node("span", reason, "pack-acceptance-detail"));
+      row.append(node("span", status, `component-pack-badge ${tone}`), copy);
+      checks.append(row);
+    };
+    if (ready) {
+      addCheck("Passing", "positive", "Acceptance requirements",
+        `Ready to accept version ${snapshot.candidate?.output.identity.version}.`);
+    } else if (canAccept) {
+      addCheck("Not run", "neutral", "Acceptance review", "The Pack changed. Review the current version.");
+    } else if (preview) {
+      for (const blocker of preview.blockers) {
+        const check = Object.entries(acceptanceCheckTitles).find(([key]) => blocker.startsWith(`${key}: `));
+        addCheck("Blocked", "warning", check?.[1] ?? "Requirement", check ? blocker.slice(check[0].length + 2) : blocker);
       }
+      if (!preview.blockers.length) {
+        addCheck("Blocked", "warning", "Acceptance requirements", "The current version is not ready to accept.");
+      }
+    } else if (!acceptedPack || acceptedCandidate?.contentHash !== snapshot.candidate?.contentHash) {
+      addCheck("Not run", "neutral", "Acceptance review", "Validate the candidate or review the requirements.");
     }
     if (acceptedPack) {
-      acceptance.append(node(
-        "p",
-        `Accepted version ${acceptedPack.version}.`,
-        "pack-panel-hint",
-      ));
+      addCheck("Accepted", "positive", "Library version", `Accepted version ${acceptedPack.version}.`);
     }
-    section.append(acceptance);
+    checks.setAttribute("role", "list");
+    checks.setAttribute("aria-live", "polite");
+    section.append(checks);
+
+    const feedback = node("div", undefined, "pack-acceptance-feedback");
+    appendWorkspaceNotices(feedback, "acceptance");
+    if (feedback.children.length) section.append(feedback);
+
+    const actions = node("div", undefined, "pack-actions");
+    if (canAccept) {
+      actions.append(actionButton("Accept this exact Pack version", () => { void acceptPack(); }, {
+        disabled: Boolean(busy) || !ready,
+        appearance: ready ? "primary" : "secondary",
+        focusKey: "accept-pack",
+      }));
+    }
+    actions.append(actionButton("Validate candidate", () => { void validateCandidate(); }, {
+      disabled: Boolean(busy) || !snapshot.candidate || !selectedModelId,
+      appearance: ready ? "secondary" : "primary",
+      focusKey: "validate-pack-candidate",
+      title: !selectedModelId ? "Select an available model before validation." : undefined,
+    }));
+    section.append(actions);
     host.append(section);
   }
 
@@ -7071,26 +7217,27 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  async function refreshCurrent(): Promise<void> {
+  async function refreshCurrent(area: PackNoticeArea = "workspace"): Promise<void> {
     if (!current || busy) return;
     const token = operation();
     busy = "Refreshing workspace state…";
+    if (area === "acceptance") acceptanceBusy = busy;
     setNotice("");
     render();
     try {
       const latest = await options.api.getPackWorkspace();
       if (!operationIsCurrent(token)) return;
       if (!latest || latest.workspaceId !== token.workspaceId) {
-        setNotice("This Pack workspace is no longer open. Your local edits are preserved.", true);
+        setNotice("This Pack workspace is no longer open. Your local edits are preserved.", true, area);
         return;
       }
       if (canReplacePackWorkspaceSnapshot(current, latest)) installSnapshot(latest);
-      setNotice("Workspace state refreshed.");
+      setNotice("Workspace state refreshed.", false, area);
     } catch (error) {
-      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+      if (operationIsCurrent(token)) setNotice(errorText(error), true, area);
     } finally {
       if (operationIsCurrent(token)) {
-        busy = "";
+        busy = acceptanceBusy = "";
         render();
       }
     }

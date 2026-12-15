@@ -536,6 +536,7 @@ export const packEvidenceAutoMaskSchemaV1 = z.strictObject({
 export type PackEvidenceAutoMaskV1 = z.infer<typeof packEvidenceAutoMaskSchemaV1>;
 export const packEvidenceReceiptSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), evidenceId: packIdSchema, sourceId: packIdSchema, assetId: packIdSchema.nullable(),
+  groupId: packIdSchema.optional(),
   representation: z.enum(["screenshot", "dom", "styles", "icon", "font", "source", "document"]),
   filePath: packPathSchema, byteCount: z.number().int().nonnegative().max(32 * 1024 * 1024),
   sha256: packHashSchema, sourceRevision: packRevisionSchema, captureRevision: packRevisionSchema,
@@ -567,6 +568,20 @@ export const packEvidenceReceiptSchemaV1 = z.strictObject({
   }).optional(),
 });
 export type PackEvidenceReceiptV1 = z.infer<typeof packEvidenceReceiptSchemaV1>;
+
+/** Returns the sanitized origin for a public-url receipt, "" for an invalid URL, or null otherwise. */
+export function publicReceiptOrigin(receipt: Pick<PackEvidenceReceiptV1, "locator">): string | null {
+  if (receipt.locator.kind !== "public-url") return null;
+  try { return new URL(receipt.locator.value).origin; } catch { return ""; }
+}
+
+/** Sanitizes a site-supplied build ID: 1..128 chars from [A-Za-z0-9._+-], else null. */
+export function sanitizeSiteBuildId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  return /^[A-Za-z0-9._+-]{1,128}$/u.test(trimmed) ? trimmed : null;
+}
 
 /**
  * Author-reviewed evidence, or agent evidence that the host masked automatically (ADR 0030 amendment).

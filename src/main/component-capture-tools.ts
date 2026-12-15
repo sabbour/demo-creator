@@ -22,6 +22,7 @@ import {
 } from "./capture-frames.js";
 import { currentCaptureSignal, trackCaptureDrain, throwIfCaptureStopped } from "./pack-capture-coordinator.js";
 import { packFidelityPolicyDefaultsV1, packFidelityPolicyVersionV1 } from "../shared/pack-usability.js";
+import { sanitizeSiteBuildId } from "../shared/packs.js";
 
 export const componentCaptureToolNames = [
   "browser_component_styles",
@@ -391,7 +392,17 @@ export interface PairedComponentStructure {
     viewport: { width: number; height: number; scale: number };
   };
   data?: Record<string, unknown>;
+  siteBuildId?: string | null;
   gap?: string;
+}
+
+async function readSiteBuildId(page: Page): Promise<string | null> {
+  const raw = await boundedCaptureOperation(
+    page.evaluate(() => document.querySelector('meta[name="build-id"]')?.getAttribute("content") ?? null),
+    captureReadTimeoutMs,
+    "site build ID read",
+  ).catch(() => null);
+  return sanitizeSiteBuildId(raw);
 }
 
 export async function capturePairedComponentSnapshot<T>(input: {
@@ -402,10 +413,12 @@ export async function capturePairedComponentSnapshot<T>(input: {
   frameOptions?: CaptureFrameOptions;
 }): Promise<{ capture: T; structure: PairedComponentStructure }> {
   let before: ComponentCaptureObservation | null = null;
+  let beforeBuildId: string | null = null;
   let raw: string | null = null;
   let readGap: string | null = null;
   try {
     before = await input.observe(input.page, input.target);
+    beforeBuildId = await readSiteBuildId(input.page);
     const selector = before?.selector ?? input.target.selector;
     if (!selector) throw new Error("The selected browser region is no longer available.");
     raw = await captureComponentSnapshot(input.page, selector, "component", input.frameOptions);
@@ -415,13 +428,17 @@ export async function capturePairedComponentSnapshot<T>(input: {
 
   const capture = await input.capture();
   let after: ComponentCaptureObservation | null = null;
+  let afterBuildId: string | null = null;
   try {
-    if (before) after = await input.observe(input.page, input.target);
+    if (before) {
+      after = await input.observe(input.page, input.target);
+      afterBuildId = await readSiteBuildId(input.page);
+    }
   } catch (error) {
     readGap ??= error instanceof Error ? error.message : String(error);
   }
 
-  if (!before || !after || !sameObservation(before, after)) {
+  if (!before || !after || !sameObservation(before, after) || beforeBuildId !== afterBuildId) {
     return {
       capture,
       structure: {
@@ -449,11 +466,12 @@ export async function capturePairedComponentSnapshot<T>(input: {
         status: "gap",
         observation,
         data: compact,
+        siteBuildId: beforeBuildId,
         gap: "The structural read reached its limit. Refine the selected region and capture again.",
       },
     };
   }
-  return { capture, structure: { status: "paired", observation, data: compact } };
+  return { capture, structure: { status: "paired", observation, data: compact, siteBuildId: beforeBuildId } };
 }
 
 type ComponentCaptureReadType = "styles" | "fonts" | "snapshot" | "state" | "breakpoints" | "css";

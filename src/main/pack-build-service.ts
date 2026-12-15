@@ -151,6 +151,32 @@ function sourcePlugin(
   ]);
   let runtimePromise: Promise<Map<string, Uint8Array>> | undefined;
   const consumerExamples = componentExamplePaths;
+  const consumerMountBody = (renderExpression: string, componentIdExpression: string) => `
+  const root = createRoot(element);
+  let stopped = false;
+  let sequence = 0;
+  const unsubscribe = bridge.onCommand((command) => {
+    if (command && typeof command === "object" &&
+        JSON.stringify(command.binding) === JSON.stringify(binding) &&
+        command.kind === "close") stop();
+  });
+  const heartbeat = setInterval(() => {
+    if (!stopped) bridge.emitEvent({
+      schemaVersion: 1, binding, kind: "heartbeat", sequence: ++sequence,
+    });
+  }, 1000);
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(heartbeat);
+    unsubscribe();
+    root.unmount();
+  }
+  ${renderExpression}
+  bridge.emitEvent({
+    schemaVersion: 1, binding, kind: "ready", componentId: ${componentIdExpression},
+  });
+  return stop;`;
   const patternEntrySource = (
     template: z.infer<typeof packConsumerTemplateSchemaV2>,
   ) => [
@@ -158,17 +184,14 @@ function sourcePlugin(
     'import { createRoot } from "react-dom/client";',
     `import ConsumerExample, { PackPreviewConsumerExample } from "../${template.examplePath}";`,
     "export default ConsumerExample;",
-    `export function mountPackConsumerExample(bridge, binding, _index, componentFixtures, profileId, stateId) {
+    `export function mountPackConsumerExample(bridge, binding, _index, componentFixtures, profileId, stateId, componentId) {
   const element = document.getElementById("pack-preview-root");
-  if (!element) throw new Error("The Pack preview root is missing.");
-  const root = createRoot(element);
-  root.render(React.createElement(PackPreviewConsumerExample, {
+  if (!element) throw new Error("The Pack preview root is missing.");${consumerMountBody(
+    `root.render(React.createElement(PackPreviewConsumerExample, {
     componentFixtures, profileId, stateId,
-  }));
-  bridge.emitEvent({
-    schemaVersion: 1, binding, kind: "ready", componentId: ${JSON.stringify(template.patternId)},
-  });
-  return () => root.unmount();
+  }));`,
+    `typeof componentId === "string" && componentId.length > 0 ? componentId : ${JSON.stringify(template.patternId)}`,
+  )}
 }`,
   ].join("\n");
   const entrySource = (component: PackComponentManifest["components"][number]) => [
@@ -194,30 +217,10 @@ function sourcePlugin(
   const element = document.getElementById("pack-preview-root");
   if (!element) throw new Error("The Pack preview root is missing.");
   const Example = [${consumerExamples.map((_, index) => `ConsumerPreview${index}`).join(", ")}][index];
-  if (!Example) throw new Error("The Pack consumer preview is missing.");
-  const root = createRoot(element);
-  let stopped = false;
-  let sequence = 0;
-  const unsubscribe = bridge.onCommand((command) => {
-    if (JSON.stringify(command.binding) === JSON.stringify(binding) && command.kind === "close") stop();
-  });
-  const heartbeat = setInterval(() => {
-    if (!stopped) bridge.emitEvent({
-      schemaVersion: 1, binding, kind: "heartbeat", sequence: ++sequence,
-    });
-  }, 1000);
-  function stop() {
-    if (stopped) return;
-    stopped = true;
-    clearInterval(heartbeat);
-    unsubscribe();
-    root.unmount();
-  }
-  root.render(React.createElement(Example, { componentFixtures }));
-  bridge.emitEvent({
-    schemaVersion: 1, binding, kind: "ready", componentId: ${JSON.stringify(component.componentId)},
-  });
-  return stop;
+  if (!Example) throw new Error("The Pack consumer preview is missing.");${consumerMountBody(
+    "root.render(React.createElement(Example, { componentFixtures }));",
+    JSON.stringify(component.componentId),
+  )}
 }`,
     `export function mountPackSurface(bridge, binding, initialSnapshot) {
   const element = document.getElementById("pack-preview-root");

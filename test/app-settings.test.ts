@@ -602,3 +602,70 @@ test("Decision-1 connection record, packBrowserDriver, and unavailable safeStora
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("registerAppSettingsIpc invokes onDecisionConfigChanged when Decision settings, browser model default, or driver change", async () => {
+  const directory = await fixture();
+  try {
+    const store = new AppSettingsStore(directory);
+    const keys = new Map<string, string>();
+    const secretStore = {
+      isAvailable: () => true,
+      getKeyStatus: async (id: string) => ({ configured: keys.has(id), available: true, error: null }),
+      getKey: async (id: string) => keys.get(id) ?? null,
+      setKey: async (id: string, value: string) => { keys.set(id, value); },
+      removeKey: async (id: string) => { keys.delete(id); },
+    } as unknown as ModelEndpointSecretStore;
+
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
+    let invalidations = 0;
+    const unregister = registerAppSettingsIpc(
+      {
+        handle: (channel: string, handler: (...args: any[]) => Promise<unknown>) => {
+          handlers.set(channel, handler);
+        },
+        removeHandler: (channel: string) => { handlers.delete(channel); },
+      },
+      () => undefined,
+      store,
+      () => true,
+      () => true,
+      undefined,
+      () => false,
+      undefined,
+      { secretStore, onDecisionConfigChanged: () => { invalidations += 1; } },
+    );
+
+    await handlers.get(appSettingsChannels.setModelDefault)!({}, { role: "chat", modelId: "gpt-5" });
+    assert.equal(invalidations, 0);
+
+    await handlers.get(appSettingsChannels.setModelDefault)!({}, { role: "browser", modelId: "decision-1" });
+    assert.equal(invalidations, 1);
+
+    await handlers.get(appSettingsChannels.setPackBrowserDriver)!({}, "decision-1");
+    assert.equal(invalidations, 2);
+
+    await handlers.get(appSettingsChannels.saveDecisionConnection)!({}, {
+      connection: {
+        endpoint: "https://contoso.services.ai.azure.com",
+        deployment: "Microsoft-Decision-1.1",
+        auth: "apiKey",
+      },
+      apiKey: "secret-1",
+    });
+    assert.equal(invalidations, 3);
+
+    await handlers.get(appSettingsChannels.setDecisionConnectionKey)!({}, { apiKey: "secret-2" });
+    assert.equal(invalidations, 4);
+
+    await handlers.get(appSettingsChannels.removeDecisionConnectionKey)!({});
+    assert.equal(invalidations, 5);
+
+    await handlers.get(appSettingsChannels.removeDecisionConnection)!({});
+    assert.equal(invalidations, 6);
+
+    unregister();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+

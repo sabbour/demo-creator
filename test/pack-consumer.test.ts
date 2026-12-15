@@ -989,3 +989,178 @@ test("consumer kit rejects references from another scope and preserves dependenc
     new Map([...candidate.files, ...files].map((file) => [file.path, file.content])),
   ), /identity changed/u);
 });
+
+test("pattern preview bootstrap emits host ready, heartbeats, stops on close, and rejects invalid entry paths", async () => {
+  const { snapshot, candidate } = consumerCandidate();
+  const evidence = makeEvidenceMap(snapshot.selectedEvidence);
+  let draft: PackDraftPackageV1 | undefined;
+  const creator = new PackCreatorService(snapshot, {
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async () => candidate,
+    },
+    evidenceReader: { read: async (receipt) => evidence.get(receipt.evidenceId)! },
+    store: {
+      async saveDraft(_snapshot: PackWorkspaceSnapshotV1, value: PackDraftPackageV1) { draft = value; },
+    } as unknown as PackStore,
+  });
+  creator.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+  for (let attempt = 0; attempt < 100 &&
+      creator.currentSnapshot().request?.status !== "completed"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const generated = creator.currentSnapshot();
+  assert.equal(generated.request?.status, "completed", JSON.stringify(generated.findings));
+  await creator.saveDraft(makeBinding(generated));
+  const outcome = await new PackBuildService({
+    resolveDirectory: process.cwd(),
+    loadEsbuild: async () => esbuild,
+  }).build(generated, draft!, new AbortController().signal);
+  assert.equal(outcome.result.status, "succeeded", JSON.stringify(outcome.result));
+
+  const bootstrapBuild = await esbuild.build({
+    entryPoints: ["src/main/pack-preview-bootstrap.ts"],
+    bundle: true,
+    define: { "process.env.NODE_ENV": "\"production\"" },
+    platform: "browser",
+    format: "iife",
+    target: ["chrome132"],
+    write: false,
+  });
+  const bootstrapBytes = bootstrapBuild.outputFiles[0]!.contents;
+  const files = new Map(outcome.draftPackage.files.map((file) => [file.path, file.bytes]));
+  files.set("preview-bootstrap.js", bootstrapBytes);
+
+  const binding = {
+    workspaceId: "workspace-main",
+    workspaceRevision: 1,
+    requestId: "request-pattern",
+    candidateId: generated.candidate!.candidateId,
+    candidateRevision: generated.candidate!.revision,
+    candidateHash: generated.candidate!.contentHash,
+    buildHash: outcome.result.buildHash,
+    epoch: 1,
+  };
+
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const runBootstrap = async (config: Record<string, unknown>, holdMs = 0) => {
+      const page = await browser.newPage();
+      await page.route("http://offline.test/**", async (route) => {
+        const filePath = new URL(route.request().url()).pathname.slice(1);
+        const bytes = files.get(filePath);
+        if (!bytes) return route.fulfill({ status: 404, body: "missing" });
+        await route.fulfill({
+          status: 200,
+          contentType: filePath.endsWith(".css") ? "text/css" : "text/javascript",
+          body: Buffer.from(bytes),
+        });
+      });
+      await page.goto("http://offline.test/index.html").catch(() => undefined);
+      await page.setContent('<main id="pack-preview-root"></main>');
+      await page.evaluate((cfg) => {
+        (globalThis as Record<string, unknown>).__name = (value: unknown) => value;
+        const events: unknown[] = [];
+        const listeners = new Set<(command: unknown) => void>();
+        (window as unknown as Record<string, unknown>).__events = events;
+        (window as unknown as Record<string, unknown>).__dispatchCommand = (command: unknown) => {
+          for (const listener of listeners) listener(command);
+        };
+        (window as unknown as Record<string, unknown>).packPreviewConfig = cfg;
+        (window as unknown as Record<string, unknown>).packPreviewBridge = {
+          onCommand(listener: (command: unknown) => void) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          emitEvent(event: unknown) {
+            events.push(event);
+          },
+        };
+      }, config);
+      await page.addScriptTag({ url: "http://offline.test/preview-bootstrap.js", type: "module" });
+      if (holdMs > 0) {
+        await page.waitForFunction(() => {
+          const events = (window as unknown as { __events: Array<{ kind: string }> }).__events;
+          return events.filter((event) => event.kind === "heartbeat").length >= 2;
+        }, undefined, { timeout: 5000 });
+        await page.evaluate((b) => {
+          (window as unknown as { __dispatchCommand: (cmd: unknown) => void }).__dispatchCommand({
+            schemaVersion: 1,
+            binding: b,
+            kind: "close",
+          });
+        }, binding);
+        const countAtClose = await page.evaluate(() =>
+          (window as unknown as { __events: Array<{ kind: string }> }).__events.filter((e) => e.kind === "heartbeat").length);
+        await new Promise((resolve) => setTimeout(resolve, holdMs));
+        const countAfterWait = await page.evaluate(() =>
+          (window as unknown as { __events: Array<{ kind: string }> }).__events.filter((e) => e.kind === "heartbeat").length);
+        const events = await page.evaluate(() =>
+          (window as unknown as { __events: unknown[] }).__events);
+        await page.close();
+        return { events, countAtClose, countAfterWait };
+      }
+      await page.waitForFunction(() =>
+        (window as unknown as { __events: unknown[] }).__events.length > 0, undefined, { timeout: 5000 });
+      const events = await page.evaluate(() =>
+        (window as unknown as { __events: unknown[] }).__events);
+      await page.close();
+      return { events, countAtClose: 0, countAfterWait: 0 };
+    };
+
+    const patternResult = await runBootstrap({
+      binding,
+      componentId: "overview",
+      entryPath: "build/pattern-resource-list-template.js",
+      consumerExample: {
+        index: 1,
+        componentFixtures: { overview: { title: "Captured pattern" } },
+        profileId: "desktop-light",
+        stateId: "default",
+      },
+    }, 1500);
+    const firstEvent = patternResult.events[0] as { kind: string; componentId?: string };
+    assert.equal(firstEvent.kind, "ready");
+    assert.equal(firstEvent.componentId, "overview");
+    const heartbeats = patternResult.events.filter((event) =>
+      (event as { kind: string }).kind === "heartbeat") as Array<{ sequence: number }>;
+    assert.ok(heartbeats.length >= 2);
+    assert.equal(heartbeats[0]!.sequence, 1);
+    assert.equal(heartbeats[1]!.sequence, 2);
+    assert.equal(patternResult.countAfterWait, patternResult.countAtClose);
+
+    const badComponentResult = await runBootstrap({
+      binding,
+      componentId: "overview",
+      entryPath: "build/other.js",
+    });
+    const badComponentEvent = badComponentResult.events[0] as {
+      kind: string;
+      reason: { code: string; message: string };
+    };
+    assert.equal(badComponentEvent.kind, "closed");
+    assert.equal(badComponentEvent.reason.code, "preview-crash");
+    assert.match(badComponentEvent.reason.message, /invalid/i);
+
+    for (const badPatternEntry of ["build/overview.js", "build/pattern-1bad.js"]) {
+      const badPatternResult = await runBootstrap({
+        binding,
+        componentId: "overview",
+        entryPath: badPatternEntry,
+        consumerExample: {
+          index: 1,
+          componentFixtures: { overview: { title: "Captured pattern" } },
+        },
+      });
+      const badPatternEvent = badPatternResult.events[0] as {
+        kind: string;
+        reason: { code: string; message: string };
+      };
+      assert.equal(badPatternEvent.kind, "closed");
+      assert.equal(badPatternEvent.reason.code, "preview-crash");
+      assert.match(badPatternEvent.reason.message, /invalid/i);
+    }
+  } finally {
+    await browser.close();
+  }
+});

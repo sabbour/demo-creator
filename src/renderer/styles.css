@@ -6115,6 +6115,11 @@ summary:focus-visible {
   min-width: 0;
 }
 
+.sidebar .pack-nav-heading-has-preview > .fluent-react-root,
+.sidebar .pack-nav-heading-has-preview > .fluent-react-root > .fui-FluentProvider {
+  overflow: visible;
+}
+
 .sidebar .pack-nav-heading-has-preview .nav-icon {
   display: none;
 }
@@ -6143,10 +6148,13 @@ summary:focus-visible {
 }
 
 .sidebar .pack-list-thumbnail {
-  width: 18px;
-  height: 18px;
-  padding: 1px;
-  gap: 0;
+  width: var(--size200);
+  height: var(--size200);
+  justify-self: center;
+  padding: 0;
+  gap: 1px;
+  border: 0;
+  background: transparent;
 }
 
 .pack-list-thumbnail-cell {

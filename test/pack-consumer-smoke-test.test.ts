@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   PackConsumerSmokeTest,
+  buildStaticConsumerCheckRecipe,
   type PackConsumerSmokeAdapter,
 } from "../src/main/pack-consumer-smoke-test.js";
+import { createPackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-adapter.js";
 import type { PackDraftPackageV1 } from "../src/main/pack-store.js";
 import type { PackConsumerCheckRecipeV1 } from "../src/shared/pack-usability.js";
+import { packConsumerManifestSchemaV2 } from "../src/shared/pack-consumer.js";
 
 const sha256 = () => "a".repeat(64);
 const recipe: PackConsumerCheckRecipeV1 = {
@@ -104,10 +107,71 @@ function adapter(overrides: Partial<PackConsumerSmokeAdapter> = {}): PackConsume
   };
 }
 
+test("consumer smoke adapter sends recipe and request files without instructions", async () => {
+  let request = "";
+  const smoke = createPackConsumerSmokeAdapter({
+    model: {
+      async generateConsumerSmokeResponse(prompt: string) {
+        request = prompt;
+        return {
+          files: [{ path: "consumer/smoke.tsx", content: "export default function Smoke() { return null; }" }],
+        };
+      },
+    } as never,
+    builder: {} as never,
+    renderer: {} as never,
+    claimBinding: () => () => {},
+    sha256,
+  });
+  await smoke.runAgent({
+    modelId: "model-live",
+    recipe,
+    kit: {} as never,
+    workspace: {} as never,
+    readOnlyFiles: new Map([["consumer/manifest.json", new TextEncoder().encode("{}")]]),
+    signal: new AbortController().signal,
+    limits: { elapsedMs: 1_000, modelRequests: 1, toolCalls: 0 },
+  } as never);
+  const payload = JSON.parse(request);
+  assert.deepEqual(Object.keys(payload).sort(), ["files", "recipe"]);
+  assert.equal(payload.recipe.recipeId, recipe.recipeId);
+  assert.equal(payload.files[0]?.path, "consumer/manifest.json");
+});
+
 test("consumer smoke test passes and reuses identical identities for both datasets", async () => {
-  const result = await new PackConsumerSmokeTest(adapter()).run(draft, recipe, sha256);
+  const result = await new PackConsumerSmokeTest(adapter()).run(draft, recipe, sha256, "model-live");
   assert.equal(result.status, "passed");
   assert.deepEqual(result.limitsUsed, { elapsedMs: result.timings.elapsedMs, modelRequests: 1, toolCalls: 1 });
+});
+
+test("consumer smoke test accepts fixture text within a visible line", async () => {
+  const result = await new PackConsumerSmokeTest(adapter({
+    async render({ inputIndex }) {
+      return {
+        identities: [identity],
+        visibleText: [`Synthetic content ${inputIndex ? "beta" : "alpha"} is ready`],
+      };
+    },
+  })).run(draft, recipe, sha256, "model-live");
+  assert.equal(result.status, "passed");
+});
+
+test("consumer smoke recipe uses a neutral fixture key", () => {
+  const raw = JSON.parse(new TextDecoder().decode(
+    draft.files.find((file) => file.path === "consumer/manifest.json")!.bytes,
+  ));
+  raw.templates[0].api.props = [{
+    name: "slots",
+    type: "{ [regionId: string]: React.ReactNode }",
+    required: false,
+    description: "Template regions.",
+  }];
+  const generated = buildStaticConsumerCheckRecipe(
+    packConsumerManifestSchemaV2.parse(raw),
+    "fixture",
+  );
+  assert.deepEqual(Object.keys(generated.inputs[0]!.values), ["content"]);
+  assert.ok(!("slots" in generated.inputs[0]!.values));
 });
 
 for (const [field, value, message] of [
@@ -123,7 +187,7 @@ for (const [field, value, message] of [
             toolCalls: field === "toolCalls" ? value : 1 },
         };
       },
-    })).run(draft, recipe, sha256);
+    })).run(draft, recipe, sha256, "model-live");
     assert.equal(result.status, "failed");
     assert.match(result.failureReasons.join(" "), new RegExp(message, "iu"));
   });
@@ -140,7 +204,7 @@ test("consumer smoke test stops hanging work and always cleans resources", async
     async closePreview() { cleanup.push("preview"); },
     async cleanup() { cleanup.push("files"); },
   }));
-  const pending = runner.run(draft, recipe, sha256);
+  const pending = runner.run(draft, recipe, sha256, "model-live");
   runner.stop();
   const result = await pending;
   assert.equal(result.status, "stopped");
@@ -159,7 +223,7 @@ test("consumer smoke test rejects unused imports and hand-built controls", async
           usage: { modelRequests: 1, toolCalls: 1 },
         };
       },
-    })).run(draft, recipe, sha256);
+    })).run(draft, recipe, sha256, "model-live");
     assert.equal(result.status, "failed");
   }
 });
@@ -181,7 +245,7 @@ test("consumer smoke test ignores forged identity files without DOM identities",
         visibleText: [inputIndex ? "beta" : "alpha"],
       };
     },
-  })).run(draft, recipe, sha256);
+  })).run(draft, recipe, sha256, "model-live");
   assert.equal(result.status, "failed");
   assert.match(result.failureReasons.join(" "), /did not render identity/u);
 });
@@ -196,8 +260,22 @@ test("consumer smoke test sends no raster or font bytes to the model", async () 
         usage: { modelRequests: 1, toolCalls: 1 },
       };
     },
-  })).run(draft, recipe, sha256);
+  })).run(draft, recipe, sha256, "model-live");
   assert.equal(result.status, "passed");
   assert.ok(!modelPaths.some((path) => /\.(?:png|woff2?|ttf)$/u.test(path)));
+});
+
+test("consumer smoke test returns unavailable without a model", async () => {
+  let agentCalls = 0;
+  const result = await new PackConsumerSmokeTest(adapter({
+    async runAgent() {
+      agentCalls++;
+      throw new Error("The model must not run.");
+    },
+  })).run(draft, recipe, sha256, "");
+  assert.equal(result.status, "unavailable");
+  assert.deepEqual(result.failureReasons,
+    ["Select an available model before the consumer smoke test."]);
+  assert.equal(agentCalls, 0);
 });
 

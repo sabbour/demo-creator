@@ -1371,7 +1371,9 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
       });
     }
   }
-  const complete = await service.buildForComponentAgent(makeBinding(snapshot), false);
+  const complete = await service.buildForComponentAgent(
+    makeBinding(snapshot), false, undefined, undefined, undefined, { modelId: "model-live" },
+  );
   assert.equal(builds, buildsBefore + 1, "Completion must not rebuild and invalidate fidelity evidence.");
   assert.deepEqual(complete.patternFidelity?.map((item) => [item.patternId, item.evidenceId]), [
     ["overview-0", "evidence-primary"], ["overview-0", "evidence-second"], ["overview-1", "evidence-second"],

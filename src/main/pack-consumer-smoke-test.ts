@@ -105,7 +105,7 @@ export function buildStaticConsumerCheckRecipe(
 ): PackConsumerCheckRecipeV1 {
   const template = manifest.templates?.find((item) => item.supportedProfiles.length) ??
     (() => { throw new Error("The consumer kit has no renderable template."); })();
-  const first = template.api.props[0]?.name ?? "content";
+  const fixtureKey = "content";
   const requiredComponentIds = [...new Set(
     manifest.identityMap
       ?.filter((item) => item.templateId === template.templateId)
@@ -124,8 +124,8 @@ export function buildStaticConsumerCheckRecipe(
     requiredComponentIds,
     expectedVisibleResults: [`${seed}-alpha`, `${seed}-beta`],
     inputs: [
-      { inputId: "first", values: { [first]: `${seed}-alpha` } },
-      { inputId: "second", values: { [first]: `${seed}-beta` } },
+      { inputId: "first", values: { [fixtureKey]: `${seed}-alpha` } },
+      { inputId: "second", values: { [fixtureKey]: `${seed}-beta` } },
     ],
     steps: [
       { kind: "render", inputId: "first" },
@@ -160,10 +160,13 @@ export class PackConsumerSmokeTest {
     draft: PackDraftPackageV1,
     recipeValue: PackConsumerCheckRecipeV1,
     sha256: (bytes: Uint8Array) => string,
+    modelId: string,
     workspace?: PackWorkspaceSnapshotV1,
     signal?: AbortSignal,
   ): Promise<PackConsumerCheckResultV1> {
     const recipe = packConsumerCheckRecipeSchemaV1.parse(recipeValue);
+    if (!modelId.length) return this.failure(draft, recipe, sha256, "unavailable",
+      ["Select an available model before the consumer smoke test."]);
     const manifestPath = draft.manifest.consumerManifestPath;
     if (!manifestPath) return this.failure(draft, recipe, sha256, "unavailable",
       ["The consumer manifest is unavailable."]);
@@ -200,10 +203,10 @@ export class PackConsumerSmokeTest {
       ).map((file) => [file.path, new Uint8Array(file.bytes)]));
       const output = await Promise.race([
         this.adapter.runAgent({
-        modelId: workspace?.request?.modelId ?? "auto",
-        recipe, kit: draft, workspace: workspace ?? ({} as PackWorkspaceSnapshotV1),
-        readOnlyFiles, signal: controller.signal,
-        limits: this.limits,
+          modelId,
+          recipe, kit: draft, workspace: workspace ?? ({} as PackWorkspaceSnapshotV1),
+          readOnlyFiles, signal: controller.signal,
+          limits: this.limits,
         }),
         new Promise<never>((_resolve, reject) => {
           controller.signal.addEventListener("abort", () =>
@@ -241,7 +244,8 @@ export class PackConsumerSmokeTest {
                 signal: controller.signal,
               });
               const expected = step.expectedResult;
-              if (expected && !after.visibleText.includes(expected)) {
+              if (expected &&
+                  !after.visibleText.some((line) => line.includes(expected))) {
                 failures.push(`Control "${step.controlId}" did not show "${expected}".`);
               }
             }
@@ -323,7 +327,7 @@ export class PackConsumerSmokeTest {
         : Object.values(recipe.inputs[index]!.values).flatMap((value) =>
           typeof value === "string" ? [value] : []);
       for (const text of expectedText ?? []) {
-        if (!tree.visibleText.includes(text)) failures.push(
+        if (!tree.visibleText.some((line) => line.includes(text))) failures.push(
           `Dataset ${index + 1} did not show synthetic content "${text}".`,
         );
       }

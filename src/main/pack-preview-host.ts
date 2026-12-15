@@ -40,6 +40,7 @@ import {
   type PackPreviewIsolationPortV1,
 } from "./mxc-pack-preview-isolation.js";
 import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
+import { selectPackPreviewBuildOutputs } from "./pack-preview-output-selection.js";
 
 export interface PackPreviewResourceV1 {
   path: string;
@@ -397,10 +398,7 @@ export class PackPreviewHost {
           output.path === input.entryPath && output.role === "built-js" && output.mime === "text/javascript")) {
       throw new PackPreviewIsolationError("The Pack preview component entry is missing.");
     }
-    const selectedOutputs = build.outputs.filter((output) =>
-      output.path === input.entryPath ||
-      output.path === input.entryPath.replace(/\.js$/u, ".css") ||
-      output.path.startsWith("build/chunk-"));
+    const selectedOutputs = selectPackPreviewBuildOutputs(build.outputs, input.entryPath);
     if (selectedOutputs.some((output) =>
       !input.resources.some((resource) =>
         resource.path === output.path &&
@@ -631,7 +629,7 @@ export class PackPreviewHost {
         return;
       }
       active.heartbeatSequence = event.sequence;
-    } else if (!active.ready) {
+    } else if (event.kind !== "closed" && !active.ready) {
       this.discardCleanup(active, "policy");
       return;
     }

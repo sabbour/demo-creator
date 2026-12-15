@@ -639,7 +639,7 @@ export function sessionOptions(
       directories: [],
       definitions: [
         ...(agentRuntime ? [agentRuntime.profile] : []),
-        {
+        ...(agentRuntime?.agentName === "prototype" ? [] : [{
           name: "prototype",
           displayName: "Prototype",
           description: "Builds reviewable interactive Prototype candidates from exact Pack consumer kits.",
@@ -649,7 +649,7 @@ export function sessionOptions(
             "Return the exact JSON candidate contract requested by the host. The host owns private staging, offline build, checks, preview, Stop, review, and Apply.",
           ].join(" "),
           infer: false,
-        },
+        }]),
       ],
       ...(agentRuntime ? { selected: agentRuntime.agentName } : {}),
       localDiscoveryOnly: true,
@@ -2508,7 +2508,7 @@ export class CopilotService {
       "",
       z.strictObject({
         files: z.array(z.strictObject({
-          path: z.string().min(1).max(256),
+          path: z.enum(["consumer/smoke.tsx", "consumer/smoke.css"]),
           content: z.string().max(256_000),
         })).min(1).max(32),
       }),
@@ -2524,7 +2524,7 @@ export class CopilotService {
       undefined,
       false,
       onActivity,
-      "demo-story-single",
+      "pack-consumer-smoke",
       undefined,
       true,
     );
@@ -3802,7 +3802,8 @@ export class CopilotService {
           normalized = normalize(result);
           break;
         } catch (error) {
-          const formatProblem = packChatTask && !formatRepaired && !this.abortRequested
+          const formatProblem = (packChatTask || taskName === "pack-consumer-smoke") &&
+            !formatRepaired && !this.abortRequested
             ? responseFormatProblem(error)
             : undefined;
           if (formatProblem) {

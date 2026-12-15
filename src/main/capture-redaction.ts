@@ -553,6 +553,15 @@ function redactRemainingAccountSegment(
   return `${leading}${fitSyntheticPersonName(trimmed)}${trailing}`;
 }
 
+const ACCOUNT_OR_CLOUD_SIGNAL_REGEX = new RegExp(
+  `\\b${TENANT_CLOUD_DOMAIN_SOURCE}\\b|[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}|\\b(?:signed\\s+in\\s+as|logged\\s+in\\s+as)\\b`,
+  "iu",
+);
+
+export function hasAccountOrCloudSignal(text: string): boolean {
+  return ACCOUNT_OR_CLOUD_SIGNAL_REGEX.test(text);
+}
+
 export function scrubSnapshotText(
   raw: string,
   options: RedactTextOptions = {},
@@ -565,12 +574,9 @@ export function scrubSnapshotText(
   // Handle multi-line account/tenant labels (such as "Alex Q. Person\nMicrosoft\nmicrosoft.onmicrosoft.com") line by line.
   if (/[\r\n]/u.test(raw)) {
     const lines = raw.split(/\r?\n/u);
-    const hasAccountOrCloudSignal = Boolean(options.isAccountControl) ||
-      lines.some((line) =>
-        new RegExp(`\\b${TENANT_CLOUD_DOMAIN_SOURCE}\\b`, "iu").test(line) ||
-        /[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/u.test(line) ||
-        /\b(?:signed\s+in\s+as|logged\s+in\s+as)\b/iu.test(line));
-    if (hasAccountOrCloudSignal) {
+    const hasSignal = Boolean(options.isAccountControl) ||
+      lines.some((line) => hasAccountOrCloudSignal(line));
+    if (hasSignal) {
       let sawPersonaLine = false;
       const redactedLines = lines.map((line) => {
         const trimmedLine = line.trim();

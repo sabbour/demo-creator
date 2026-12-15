@@ -93,6 +93,7 @@ import {
   type PackPreviewRendererHostOpenV1,
 } from "./pack-preview-renderer-host.js";
 import { createPackConsumerSmokeAdapter } from "./pack-consumer-smoke-adapter.js";
+import { createPackIsolationAcceptanceRunnerV1 } from "./pack-isolation-acceptance.js";
 import type { PackPreviewEventV1 } from "../shared/pack-runtime.js";
 import {
   MxcPackPreviewIsolation,
@@ -548,7 +549,10 @@ registerAppSettingsIpc(
       }
     }
   },
-  { secretStore: modelEndpointSecrets },
+  {
+    secretStore: modelEndpointSecrets,
+    onDecisionConfigChanged: invalidatePackDecisionClient,
+  },
 );
 registerAgentAlerts({
   ipcMain,
@@ -690,31 +694,71 @@ const browserAgentControls = new Map<number, BrowserAgentControl>();
 const browserSessions = new Map<number, BrowserSession>();
 const agentCursorOverlays = new Map<number, AgentCursorOverlay>();
 const browserOriginApprovals = new BrowserOriginApprovalManager();
-async function resolvePackDecisionClient() {
-  const [defaults, legacyDriver] = await Promise.all([
-    appSettingsStore.getModelDefaults(),
-    appSettingsStore.getPackBrowserDriver(),
-  ]);
-  const selectedDriver = defaults.defaults.browser === "standard" ||
-    defaults.defaults.browser === "decision-1"
-    ? defaults.defaults.browser
-    : legacyDriver.driver;
-  const driver = selectedDriver === "decision-1" ? "decision-1" : "standard";
-  if (driver !== "decision-1") return null;
-  const [configured, key] = await Promise.all([
-    appSettingsStore.getDecisionConnection(),
-    modelEndpointSecrets.getKey(DECISION_SECRET_KEY_ID).catch(() => null),
-  ]);
-  if (!configured.connection || !key) return null;
-  return {
-    modelId: configured.connection.deployment,
-    mode: "active" as const,
-    client: new FoundryDecisionClient({
-      endpoint: configured.connection.endpoint,
-      model: configured.connection.deployment,
-      apiKey: key,
-    }),
-  };
+type ResolvedPackDecisionClient = {
+  modelId: string;
+  mode: "active";
+  client: FoundryDecisionClient;
+} | null;
+let cachedPackDecisionClient: ResolvedPackDecisionClient | undefined;
+let inFlightPackDecisionClient: Promise<ResolvedPackDecisionClient> | null = null;
+let packDecisionClientGeneration = 0;
+
+function invalidatePackDecisionClient(): void {
+  packDecisionClientGeneration += 1;
+  cachedPackDecisionClient = undefined;
+  inFlightPackDecisionClient = null;
+}
+
+async function resolvePackDecisionClient(): Promise<ResolvedPackDecisionClient> {
+  if (cachedPackDecisionClient !== undefined) return cachedPackDecisionClient;
+  if (inFlightPackDecisionClient) return inFlightPackDecisionClient;
+  const generation = packDecisionClientGeneration;
+  let keyReadFailed = false;
+  const pending = (async (): Promise<ResolvedPackDecisionClient> => {
+    const [defaults, legacyDriver] = await Promise.all([
+      appSettingsStore.getModelDefaults(),
+      appSettingsStore.getPackBrowserDriver(),
+    ]);
+    const selectedDriver = defaults.defaults.browser === "standard" ||
+      defaults.defaults.browser === "decision-1"
+      ? defaults.defaults.browser
+      : legacyDriver.driver;
+    const driver = selectedDriver === "decision-1" ? "decision-1" : "standard";
+    if (driver !== "decision-1") return null;
+    const [configured, key] = await Promise.all([
+      appSettingsStore.getDecisionConnection(),
+      modelEndpointSecrets.getKey(DECISION_SECRET_KEY_ID).catch(() => {
+        keyReadFailed = true;
+        return null;
+      }),
+    ]);
+    if (!configured.connection) {
+      keyReadFailed = false;
+      return null;
+    }
+    if (!key) return null;
+    return {
+      modelId: configured.connection.deployment,
+      mode: "active" as const,
+      client: new FoundryDecisionClient({
+        endpoint: configured.connection.endpoint,
+        model: configured.connection.deployment,
+        apiKey: key,
+      }),
+    };
+  })();
+  inFlightPackDecisionClient = pending;
+  try {
+    const resolved = await pending;
+    if (!keyReadFailed && generation === packDecisionClientGeneration) {
+      cachedPackDecisionClient = resolved;
+    }
+    return resolved;
+  } finally {
+    if (inFlightPackDecisionClient === pending) {
+      inFlightPackDecisionClient = null;
+    }
+  }
 }
 copilot.setBrowserToolsProvider((taskName) => {
   if (!mainWindow) return [];
@@ -747,6 +791,7 @@ copilot.setBrowserToolsProvider((taskName) => {
             ...(options?.signal ? { signal: options.signal } : {}),
             ...(options?.isExpired ? { isExpired: options.isExpired } : {}),
             ...(options?.onApprovalWait ? { onApprovalWait: options.onApprovalWait } : {}),
+            ...(options?.remainingDeadlineMs ? { remainingDeadlineMs: options.remainingDeadlineMs } : {}),
             ...(options?.riskVerdict ? { riskVerdict: options.riskVerdict } : {}),
           }),
       },
@@ -903,6 +948,7 @@ const appRuntimeRoot = app.isPackaged ? `${appPath}.unpacked` : appPath;
 let sendPackPreviewEvent = (_event: unknown): void => undefined;
 let packagedEmbeddedPreviewBinding: PackPreviewRendererHostOpenV1["binding"] | undefined;
 const consumerSmokeBindings = new Set<string>();
+const isolationAcceptanceBindings = new Set<string>();
 const packPreviewRendererHost = new PackPreviewRendererHost({
   preloadPath: path.join(appRuntimeRoot, "dist", "preload", "pack-preview.cjs"),
   getDeviceScale: () => mainWindow && !mainWindow.isDestroyed()
@@ -973,6 +1019,7 @@ const packPreviewRendererHost = new PackPreviewRendererHost({
     packagedEmbeddedPreviewBinding !== undefined &&
     JSON.stringify(binding) === JSON.stringify(packagedEmbeddedPreviewBinding)) ||
     consumerSmokeBindings.has(JSON.stringify(binding)) ||
+    isolationAcceptanceBindings.has(JSON.stringify(binding)) ||
     packWorkspaces.isPreviewCurrent(binding),
   onEvent: (event) => sendPackPreviewEvent(event),
   onNativeSandboxProbe: process.env.MXC_PACKAGED_RENDERER_SANDBOX_PROBE === "1"
@@ -1167,6 +1214,21 @@ packWorkspaces = new PackCreatorWorkspaceService({
   workspaceAgent: packBuilder,
   library: packLibrary,
   previewHost: packPreviewHost,
+  acceptanceChecks: {
+    runIsolation: createPackIsolationAcceptanceRunnerV1({
+      isolation: packPreviewLauncher,
+      isLeaseCurrent: (lease) => (lease.mode === "sandboxed" || lease.mode === "split-sandboxed" || lease.mode === "non-sandboxed") &&
+        lease.preferenceRevision !== undefined &&
+        packPreviewSettings.isLeaseCurrent(lease.mode, lease.preferenceRevision),
+      claimBinding: (binding) => {
+        const key = JSON.stringify(binding);
+        isolationAcceptanceBindings.add(key);
+        return () => isolationAcceptanceBindings.delete(key);
+      },
+      closeExistingPreview: () => packPreviewHost.close(),
+      sha256: (bytes) => createHash("sha256").update(bytes).digest("hex"),
+    }),
+  },
   consumerCheckAdapter: createPackConsumerSmokeAdapter({
     model: copilot,
     builder: packBuilder,

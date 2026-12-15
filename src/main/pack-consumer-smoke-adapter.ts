@@ -20,12 +20,74 @@ import type {
 import { packPathSchema } from "../shared/packs.js";
 import type { PackPreviewBindingV1 } from "../shared/pack-runtime.js";
 import { validatePackPackageBytesForFormat } from "../shared/pack-validation.js";
+import { selectPackPreviewBuildOutputs } from "./pack-preview-output-selection.js";
 
 interface RenderContext {
   component: PackComponentV1;
   binding: PackPreviewBindingV1;
   handle: Awaited<ReturnType<PackPreviewRendererHost["open"]>>;
   release(): void;
+}
+
+class ConsumerSmokeInspectionDeadlineError extends Error {}
+
+function inspectBefore<T>(
+  operation: Promise<T>,
+  signal: AbortSignal,
+  deadline: number,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("The consumer check stopped."));
+      return;
+    }
+    const stop = () => {
+      clearTimeout(timer);
+      reject(new Error("The consumer check stopped."));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      reject(new ConsumerSmokeInspectionDeadlineError());
+    }, Math.max(0, deadline - Date.now()));
+    timer.unref?.();
+    signal.addEventListener("abort", stop, { once: true });
+    operation.then(
+      (value) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+        reject(error);
+      },
+    );
+  });
+}
+
+function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("The consumer check stopped."));
+      return;
+    }
+    const stop = () => {
+      clearTimeout(timer);
+      reject(new Error("The consumer check stopped."));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, milliseconds);
+    timer.unref?.();
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+function expectedStrings(values: Readonly<Record<string, unknown>>): string[] {
+  return Object.values(values).flatMap((value) =>
+    typeof value === "string" ? [value] : []);
 }
 
 function fileRole(path: string): "source" | "style" | "tokens" {
@@ -90,6 +152,52 @@ export function createPackConsumerSmokeAdapter(options: {
     currentOutput = undefined;
   };
 
+  const inspectConsumer = async (
+    binding: PackPreviewBindingV1,
+    expectedText: readonly string[],
+    signal: AbortSignal,
+  ): Promise<PackConsumerSmokeRenderedTree> => {
+    const deadline = Date.now() + 10_000;
+    let lastError: unknown;
+    let lastTree: PackConsumerSmokeRenderedTree | undefined;
+    while (Date.now() < deadline) {
+      if (signal.aborted) {
+        lastError = new Error("The consumer check stopped.");
+        break;
+      }
+      try {
+        const tree = await inspectBefore(
+          options.renderer.inspectConsumer(binding),
+          signal,
+          deadline,
+        );
+        lastTree = tree;
+        if (expectedText.every((text) =>
+          tree.visibleText.some((line) => line.includes(text)))) {
+          return tree;
+        }
+      } catch (error) {
+        if (error instanceof ConsumerSmokeInspectionDeadlineError) break;
+        lastError = error;
+        if (signal.aborted) break;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        await wait(Math.min(100, remaining), signal);
+      } catch (error) {
+        lastError = error;
+        break;
+      }
+    }
+    if (!signal.aborted && lastTree) return lastTree;
+    throw new PackConsumerSmokeUnavailableError(
+      lastError instanceof Error
+        ? lastError.message
+        : "The isolated consumer render inspection failed.",
+    );
+  };
+
   return {
     async runAgent({ modelId, recipe, kit, workspace, readOnlyFiles, signal, limits }) {
       const controller = new AbortController();
@@ -104,12 +212,6 @@ export function createPackConsumerSmokeAdapter(options: {
               path,
               content: new TextDecoder().decode(bytes),
             })),
-            instructions: [
-              "Return one default-exported React TSX composition at consumer/smoke.tsx.",
-              "Import and render the selected Pack template and only its exact pinned exports.",
-              "Read the two synthetic fixtures from props.fixture.",
-              "Return no identity or rendering claims; Main inspects the isolated DOM.",
-            ].join(" "),
           }),
           modelId,
           controller.signal,
@@ -185,6 +287,13 @@ export function createPackConsumerSmokeAdapter(options: {
         const candidateOutput: PackCandidateOutputV1 = {
           ...candidate.output,
           components: [...candidate.output.components, component],
+          findings: [...candidate.output.findings, {
+            code: "required-evidence",
+            severity: "warning",
+            message: "The consumer smoke composition has no reviewed capture evidence.",
+            componentId: "consumer-smoke",
+            path: null,
+          }],
           files: [
             ...candidate.output.files,
             ...kit.files.filter((file) =>
@@ -252,10 +361,10 @@ export function createPackConsumerSmokeAdapter(options: {
         );
         const files = new Map(outcome.draftPackage.files.map((file) => [file.path, file.bytes]));
         const records = new Map(outcome.draftPackage.manifest.files.map((file) => [file.path, file]));
-        const resources = outcome.result.outputs
-          .filter((file) => file.path === `build/${component.componentId}.js` ||
-            file.path.startsWith(`build/${component.componentId}.`) ||
-            file.path.startsWith("build/chunk-"))
+        const resources = selectPackPreviewBuildOutputs(
+          outcome.result.outputs,
+          outputRecord.path,
+        )
           .map((file) => {
             const bytes = files.get(file.path);
             const record = records.get(file.path);
@@ -322,24 +431,23 @@ export function createPackConsumerSmokeAdapter(options: {
           assets: [],
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      try {
-        return await options.renderer.inspectConsumer(context.binding);
-      } catch (error) {
-        throw new PackConsumerSmokeUnavailableError(
-          error instanceof Error ? error.message : "The isolated consumer render inspection failed.",
-        );
-      }
+      return inspectConsumer(
+        context.binding,
+        expectedStrings(recipe.inputs[inputIndex]!.values),
+        signal,
+      );
     },
 
-    async drive({ output, controlId }) {
+    async drive({ recipe, output, stepIndex, controlId, signal }) {
       const context = rendered.get(output);
       if (!context) throw new PackConsumerSmokeUnavailableError(
         "The consumer preview is unavailable before control drive.",
       );
       await options.renderer.driveConsumerControl(context.binding, controlId);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      return options.renderer.inspectConsumer(context.binding);
+      const step = recipe.steps[stepIndex];
+      const expected = step && "expectedResult" in step ? step.expectedResult : undefined;
+      const expectedText = expected ? [expected] : [];
+      return inspectConsumer(context.binding, expectedText, signal);
     },
 
     async cleanup() { await close(); },

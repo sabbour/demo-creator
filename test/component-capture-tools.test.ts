@@ -19,6 +19,7 @@ import {
   encodeRgbaPng,
   withTextCheck,
 } from "../src/main/component-capture-tools.js";
+import { previewStructureScript } from "../src/main/pack-preview-renderer-host.js";
 
 test("paired component capture links open-state structure to its image operation and redacts private values", async () => {
   const browser = await chromium.launch({ headless: true });
@@ -1091,6 +1092,86 @@ test("pattern structural comparison fails on region, placement, and form order",
   assert.ok(result.differences.some((item) => item.field === "form-action"));
 });
 
+const previewStructure = async (html: string) => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent(html);
+    return await page.evaluate(previewStructureScript) as Record<string, unknown>;
+  } finally {
+    await browser.close();
+  }
+};
+
+test("preview structure assigns a wrapped component and its submit action to the Pack placement", async () => {
+  const actual = await previewStructure(`<div data-pack-placement="placement-3" data-pack-component="equipment-fields">
+    <main data-region-role="main">
+      <section data-component-id="equipment-fields">
+        <input><select><option>One</option></select><button type="submit">Save</button>
+      </section>
+    </main>
+  </div>`) as {
+    placements: Array<{ placementId: string; componentId: string }>;
+    form: { actions: Array<{ placementId: string; role: string; order: number }> };
+  };
+  assert.deepEqual(actual.form.actions, [
+    { placementId: "placement-3", role: "primary", order: 0 },
+  ]);
+  assert.equal(
+    actual.placements.find((placement) => placement.placementId === "placement-3")?.componentId,
+    "equipment-fields",
+  );
+});
+
+test("preview structure avoids collisions between wrapper and explicit placement IDs", async () => {
+  const actual = await previewStructure(`<div data-pack-placement="placement-3" data-pack-component="equipment-fields">
+    <main data-region-role="main">
+      <section data-component-id="equipment-fields">
+        <input><button type="submit" data-placement-id="placement-3">Save</button>
+      </section>
+    </main>
+  </div>`) as Record<string, any>;
+  const placement = actual.placements.find((item: { placementId: string }) =>
+    item.placementId === "placement-3");
+  assert.equal(actual.placements.filter((item: { placementId: string }) =>
+    item.placementId === "placement-3").length, 1);
+  assert.equal(placement.componentId, "equipment-fields");
+  assert.equal(comparePatternStructure({
+    regions: actual.regions,
+    placements: [{
+      ...placement,
+      order: 0,
+    }],
+    form: {
+      groups: [],
+      actions: [{ placementId: "placement-3", role: "primary", order: 0 }],
+      steps: [],
+    },
+  }, actual).status, "matched");
+});
+
+test("preview structure marks the submit text action as primary regardless of DOM order", async () => {
+  const actual = await previewStructure(`<main data-region-role="main">
+    <button type="button">Cancel</button><button type="submit">Save</button>
+  </main>`) as {
+    form: { actions: Array<{ placementId: string; role: string; order: number }> };
+  };
+  assert.deepEqual(actual.form.actions.map(({ role }) => role), ["secondary", "primary"]);
+});
+
+test("preview structure limits group fields to input owners", async () => {
+  const actual = await previewStructure(`<main data-region-role="main">
+    <div data-pack-placement="placement-3" data-pack-component="equipment-fields">
+      <fieldset id="equipment">
+        <section data-component-id="equipment-fields"><input><button type="submit">Save</button></section>
+      </fieldset>
+    </div>
+  </main>`) as {
+    form: { groups: Array<{ groupId: string; fieldPlacementIds: string[] }> };
+  };
+  assert.deepEqual(actual.form.groups[0]?.fieldPlacementIds, ["placement-3"]);
+});
+
 test("pattern structural comparison names missing, misplaced, and misordered items with boxes", () => {
   const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
   const expected = {
@@ -1386,6 +1467,54 @@ test("CAP-28 inspects separate opener without tainting by unrelated crop descend
     assert.equal(cEvidenceCalls, 1);
     assert.equal(cObservedWhileOpen, true);
     assert.equal(await page.evaluate(() => (window as unknown as { __cClicks?: number }).__cClicks ?? 0), 0);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("capturePairedComponentSnapshot reads and sanitizes meta build-id and rejects mid-capture build-id change", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
+    await page.setContent(`<!doctype html><html><head><meta name="build-id" content="rel-2026.12.15+1"></head><body><section id="box">Ready</section></body></html>`);
+    const observe = async () => ({
+      snapshot: { browserId: "b1", tabId: "t1", documentKey: "doc-1", revision: 1 },
+      selector: "#box",
+      viewport: { width: 320, height: 240, scale: 1 },
+      scopeKey: "top",
+    });
+    const valid = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#box" },
+      observe,
+      capture: async () => "ok",
+    });
+    assert.equal(valid.structure.status, "paired");
+    assert.equal(valid.structure.siteBuildId, "rel-2026.12.15+1");
+
+    await page.setContent(`<!doctype html><html><head><meta name="build-id" content="bad build id!"></head><body><section id="box">Ready</section></body></html>`);
+    const invalid = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#box" },
+      observe,
+      capture: async () => "ok",
+    });
+    assert.equal(invalid.structure.status, "paired");
+    assert.equal(invalid.structure.siteBuildId, null);
+
+    await page.setContent(`<!doctype html><html><head><meta name="build-id" content="build-a"></head><body><section id="box">Ready</section></body></html>`);
+    const changed = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#box" },
+      observe,
+      capture: async () => {
+        await page.evaluate(() => {
+          document.querySelector('meta[name="build-id"]')?.setAttribute("content", "build-b");
+        });
+        return "ok";
+      },
+    });
+    assert.equal(changed.structure.status, "gap");
   } finally {
     await browser.close();
   }

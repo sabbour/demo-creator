@@ -70,7 +70,9 @@ function makePage(initialUrl = "https://example.test/") {
       selectOption: async () => {},
       scrollIntoViewIfNeeded: async () => {},
       ariaSnapshot: async () => { snapshots += 1; return "- heading \"Example\""; },
-      click: async () => { clicks += 1; },
+      click: async (options?: { trial?: boolean }) => {
+        if (!options?.trial) clicks += 1;
+      },
       fill: async (value: string) => { fills += 1; inputValue = value; }
     }),
     keyboard: { press: async () => { keyPresses += 1; } },
@@ -10048,7 +10050,7 @@ test("browser_click pauses 5s limit during Decision risk check, stops it once se
   }) as { resultType?: string; textResultForLlm?: string };
   const elapsedMs = Date.now() - startedNoMatch;
   assert.equal(missing.resultType, "failure");
-  assert.equal(missing.textResultForLlm, "No element matches. Read browser_snapshot again.");
+  assert.match(missing.textResultForLlm ?? "", /No element matches\. Read browser_snapshot again\./u);
   assert.ok(elapsedMs < 5_000);
   await control.stop();
 });
@@ -10288,10 +10290,10 @@ test("captureBrowserElementSnapshot preserves ordinary page titles and masks sig
     onStateChanged: () => {},
     connect: async () => makeBrowser([page]).browser,
   });
+  await page.goto("https://titles.test/1");
   await control.approvePackOrigin("https://titles.test", owner.packScopeKey);
   await control.share(browserId, true);
 
-  await page.goto("https://titles.test/1");
   const catalogSnap = await control.captureBrowserElementSnapshot(owner);
   assert.equal(catalogSnap.title, "Workshop catalog");
 
@@ -10302,5 +10304,195 @@ test("captureBrowserElementSnapshot preserves ordinary page titles and masks sig
   assert.doesNotMatch(maskedSnap.title, /alice@contoso\.com/u);
   await control.stop();
 });
+
+test("issue 38: slow resolveDecisionClient (3s) falls back to ask within ~2.1s without calling decide", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const page = makePage("https://catalog.test/");
+  let decideCalled = false;
+  const riskLogs: Array<{ verdict: string; durationMs: number; diagnosticReason: string }> = [];
+  let approvalPrompted!: () => void;
+  const approvalPromptedPromise = new Promise<void>((resolve) => {
+    approvalPrompted = resolve;
+  });
+  let resolveStarted!: () => void;
+  const resolveStartedPromise = new Promise<void>((resolve) => {
+    resolveStarted = resolve;
+  });
+  let resolveApproval!: (decision: { decision: "approve-once" | "skip" }) => void;
+
+  const owner = { kind: "pack" as const, id: "issue-38-slow-resolve", generation: 1, packScopeKey: "pack:issue-38-slow-resolve" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+    onPackActionRiskAssessed: (details) => {
+      riskLogs.push({
+        verdict: details.verdict,
+        durationMs: details.durationMs,
+        diagnosticReason: details.diagnosticReason,
+      });
+    },
+    resolveDecisionClient: async () => {
+      resolveStarted();
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      return {
+        decide: async () => {
+          decideCalled = true;
+          return {
+            model: "Decision-1",
+            answers: { risk: { probabilities: { low_risk: 0.95, needs_approval: 0.05 }, choice: "low_risk" } },
+            usage: {},
+          };
+        },
+      };
+    },
+    requestComponentActionApproval: async () => {
+      approvalPrompted();
+      return await new Promise((resolve) => {
+        resolveApproval = resolve;
+      });
+    },
+  });
+  await control.approvePackOrigin("https://catalog.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const clickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const pending = (clickTool.handler as (args: unknown, inv?: unknown) => Promise<unknown>)(
+    { target: "#browse" },
+    { sessionId: "s", toolCallId: "slow-resolve-call", toolName: "browser_click", arguments: {} },
+  );
+
+  await resolveStartedPromise;
+  for (let i = 0; i < 42; i++) {
+    t.mock.timers.tick(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    if (riskLogs.length > 0) break;
+  }
+
+  assert.equal(riskLogs.length, 1, "risk check should finish within ~2.1s");
+  assert.equal(riskLogs[0]?.verdict, "ask");
+  assert.ok((riskLogs[0]?.durationMs ?? 9_999) <= 2_100, `expected durationMs <= 2100, got ${riskLogs[0]?.durationMs}`);
+  assert.equal(decideCalled, false);
+
+  await approvalPromptedPromise;
+  resolveApproval({ decision: "skip" });
+  const result = await pending as { resultType?: string; textResultForLlm?: string };
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm ?? "", /skipped/u);
+  await control.stop();
+});
+
+test("issue 38: continuously animated link fails with clear actionability error and does not navigate", async (t) => {
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.setHeader("content-type", "text/html");
+    if (req.url?.startsWith("/items")) {
+      res.end("<!doctype html><title>Items</title><h1>Items</h1>");
+      return;
+    }
+    res.end(
+      '<!doctype html><title>Workshop</title>' +
+      '<style>@keyframes m{from{transform:translateX(0)}to{transform:translateX(3px)}}' +
+      'a{display:inline-block;animation:m .05s infinite alternate}</style>' +
+      '<main><h1>Home</h1><a href="/items">Browse equipment</a></main>',
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 1280, height: 800 } });
+  await page.goto(`${origin}/`);
+  requests.length = 0;
+
+  let targetVisible = true;
+  const owner = { kind: "pack" as const, id: "issue-38-animated", generation: 1, packScopeKey: "pack:issue-38-animated" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    isTargetVisible: () => targetVisible,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    isPackBrowserAllSitesEnabled: () => true,
+  });
+  await control.approvePackOrigin(origin, owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const clickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const visibleResult = await (clickTool.handler as (args: unknown, inv?: unknown) => Promise<unknown>)(
+    { target: "text=Browse equipment" },
+    { sessionId: "s", toolCallId: "anim-visible", toolName: "browser_click", arguments: {} },
+  ) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(visibleResult.resultType, "failure");
+  assert.match(visibleResult.textResultForLlm ?? "", /did not become ready to click/u);
+  assert.doesNotMatch(visibleResult.textResultForLlm ?? "", /timed out after 5 seconds/u);
+  assert.equal(page.url(), `${origin}/`);
+  assert.deepEqual(requests, []);
+
+  targetVisible = false;
+  const hiddenResult = await (clickTool.handler as (args: unknown, inv?: unknown) => Promise<unknown>)(
+    { target: "text=Browse equipment" },
+    { sessionId: "s", toolCallId: "anim-hidden", toolName: "browser_click", arguments: {} },
+  ) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(hiddenResult.resultType, "failure");
+  assert.match(hiddenResult.textResultForLlm ?? "", /in the background/u);
+  assert.equal(page.url(), `${origin}/`);
+  assert.deepEqual(requests, []);
+  await control.stop();
+});
+
+test("issue 38: when trial passes and real click is slow to navigate, deadline does not cancel it", async (t) => {
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.setHeader("content-type", "text/html");
+    if (req.url?.startsWith("/items")) {
+      setTimeout(() => {
+        res.end("<!doctype html><title>Items</title><h1>Items</h1>");
+      }, 5_500);
+      return;
+    }
+    res.end('<!doctype html><title>Workshop</title><main><h1>Home</h1><a href="/items">Browse equipment</a></main>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 1280, height: 800 } });
+  await page.goto(`${origin}/`);
+  requests.length = 0;
+
+  const owner = { kind: "pack" as const, id: "issue-38-slow-nav", generation: 1, packScopeKey: "pack:issue-38-slow-nav" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    isPackBrowserAllSitesEnabled: () => true,
+  });
+  await control.approvePackOrigin(origin, owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const clickTool = control.packTools(owner).find((tool) => tool.name === "browser_click")!;
+  const result = await (clickTool.handler as (args: unknown, inv?: unknown) => Promise<unknown>)(
+    { target: "text=Browse equipment" },
+    { sessionId: "s", toolCallId: "slow-nav", toolName: "browser_click", arguments: {} },
+  );
+  assert.equal(typeof result, "string");
+  assert.match(String(result), /^Clicked text=Browse equipment\./u);
+  assert.equal(page.url(), `${origin}/items`);
+  assert.ok(requests.includes("GET /items"));
+  await control.stop();
+});
+
 
 

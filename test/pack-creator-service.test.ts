@@ -1,10 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import * as esbuild from "esbuild";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
-import type { PackEvidenceReceiptV1 } from "../src/shared/packs.js";
+import type { PackEvidenceReceiptV1, PackValidationInputHashesV1 } from "../src/shared/packs.js";
 import { PackCreatorService, type PackCreatorServiceDependencies } from "../src/main/pack-creator-service.js";
-import type { PackBuildService, PackBuildOutcomeV1 } from "../src/main/pack-build-service.js";
+import { PackBuildService, type PackBuildOutcomeV1 } from "../src/main/pack-build-service.js";
 import { PackPreviewIsolationError } from "../src/main/pack-preview-host.js";
+import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
+import { createPackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-adapter.js";
+import { computePackValidationInputHashesV1, packEvidenceGapsV1 } from "../src/shared/pack-validation.js";
+import type { PackConsumerCheckRecipeV1 } from "../src/shared/pack-usability.js";
+import {
+  packCoveragePageTypes,
+  packCoveragePlanSchemaV1,
+  packCoverageStates,
+} from "../src/shared/pack-creator.js";
+import {
+  componentFidelityInputKey,
+} from "../src/shared/pack-component-coverage.js";
+import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
 import {
   makeBinding,
@@ -44,6 +58,7 @@ function createService(options: {
   builder?: Pick<PackBuildService, "build">;
   library?: PackCreatorServiceDependencies["library"];
   previewHost?: PackCreatorServiceDependencies["previewHost"];
+  consumerCheckAdapter?: PackConsumerSmokeAdapter;
 } = {}) {
   const snapshot = options.snapshot ?? makeWorkspace(options.receipts);
   const reads: string[] = [];
@@ -97,6 +112,7 @@ function createService(options: {
     ...(options.builder ? { builder: options.builder } : {}),
     ...(options.library ? { library: options.library } : {}),
     ...(options.previewHost ? { previewHost: options.previewHost } : {}),
+    ...(options.consumerCheckAdapter ? { consumerCheckAdapter: options.consumerCheckAdapter } : {}),
   });
   return {
     service,
@@ -110,6 +126,572 @@ function createService(options: {
     setResponsePromise(value: Promise<unknown>) { resolveResponse = value; },
   };
 }
+
+test("consumer smoke render identifies the synthetic component as missing evidence", async () => {
+  const workspace = makeWorkspace();
+  const { service, saved } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  service.start({
+    binding: makeBinding(service.currentSnapshot()),
+    review: makeReview(service.currentSnapshot()),
+  });
+  const generated = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(generated));
+  const draftPackage = saved[0]!.draft as PackDraftPackageV1;
+  let receivedSnapshot: PackWorkspaceSnapshotV1 | undefined;
+  let receivedDraft: PackDraftPackageV1 | undefined;
+  const builder = {
+    async build(snapshot: PackWorkspaceSnapshotV1, draft: PackDraftPackageV1) {
+      receivedSnapshot = snapshot;
+      receivedDraft = draft;
+      return {
+        result: { status: "failed", reason: "stop" },
+      } as PackBuildOutcomeV1;
+    },
+  };
+  const adapter = createPackConsumerSmokeAdapter({
+    model: {} as never,
+    builder,
+    renderer: {} as never,
+    claimBinding: () => () => {},
+    sha256,
+  });
+  const recipe: PackConsumerCheckRecipeV1 = {
+    schemaVersion: 1,
+    kind: "static",
+    recipeId: "static",
+    seed: "seed",
+    templateId: "overview",
+    profileId: "desktop-light",
+    requiredComponentIds: ["overview"],
+    expectedVisibleResults: ["one", "two"],
+    inputs: [
+      { inputId: "one", values: { title: "one" } },
+      { inputId: "two", values: { title: "two" } },
+    ],
+    steps: [
+      { kind: "render", inputId: "one" },
+      { kind: "render", inputId: "two" },
+    ],
+  };
+
+  await assert.rejects(
+    adapter.render({
+      kit: draftPackage,
+      workspace: service.currentSnapshot(),
+      recipe,
+      output: {
+        files: [{
+          path: "consumer/smoke.tsx",
+          content: "export default function Smoke() { return <main>Smoke</main>; }",
+        }],
+        usage: { modelRequests: 1, toolCalls: 0 },
+      },
+      inputIndex: 0,
+      signal: new AbortController().signal,
+    }),
+    /The isolated consumer render could not build: stop/u,
+  );
+
+  assert.ok(receivedDraft);
+  const component = receivedSnapshot?.candidate?.output.components.find(
+    (item) => item.componentId === "consumer-smoke",
+  );
+  assert.deepEqual(component?.evidenceIds, []);
+  assert.deepEqual(component?.assetIds, []);
+  assert.deepEqual(
+    receivedSnapshot?.candidate?.output.findings.filter(
+      (finding) => finding.code === "required-evidence" &&
+        finding.componentId === "consumer-smoke",
+    ),
+    [{
+      code: "required-evidence",
+      severity: "warning",
+      message: "The consumer smoke composition has no reviewed capture evidence.",
+      componentId: "consumer-smoke",
+      path: null,
+    }],
+  );
+});
+
+test("consumer smoke adapter filters source maps and retries until preview inspection is ready", async () => {
+  const workspace = makeWorkspace();
+  const { service, saved } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  service.start({
+    binding: makeBinding(service.currentSnapshot()),
+    review: makeReview(service.currentSnapshot()),
+  });
+  const generated = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(generated));
+  const draftPackage = saved[0]!.draft as PackDraftPackageV1;
+  let previewResources: string[] = [];
+  let inspections = 0;
+  const adapter = createPackConsumerSmokeAdapter({
+    model: {} as never,
+    builder: new PackBuildService({
+      resolveDirectory: process.cwd(),
+      loadEsbuild: async () => esbuild,
+    }),
+    renderer: {
+      async open(input) {
+        previewResources = input.resources.map((resource) => resource.path);
+        return {
+          binding: input.binding,
+          send() {},
+          setLayout() {},
+          async close() {},
+        };
+      },
+      async inspectConsumer() {
+        inspections++;
+        if (inspections === 1) throw new Error("isolated consumer preview is unavailable");
+        return { identities: [], visibleText: ["Smoke"] };
+      },
+      async driveConsumerControl() {},
+    },
+    claimBinding: () => () => {},
+    sha256,
+  });
+
+  const recipe = {
+    schemaVersion: 1,
+    kind: "static",
+    recipeId: "static",
+    seed: "seed",
+    templateId: "overview",
+    profileId: "desktop-light",
+    requiredComponentIds: ["overview"],
+    expectedVisibleResults: ["Smoke"],
+    inputs: [{ inputId: "one", values: { content: "Smoke" } }],
+    steps: [{ kind: "render", inputId: "one" }],
+  } satisfies PackConsumerCheckRecipeV1;
+  const output = {
+    files: [
+      {
+        path: "consumer/smoke.tsx",
+        content: 'import "./smoke.css"; export default function Smoke() { return <main>Smoke</main>; }',
+      },
+      {
+        path: "consumer/smoke.css",
+        content: "main { display: block; }",
+      },
+    ],
+    usage: { modelRequests: 1, toolCalls: 0 },
+  };
+  const rendered = await adapter.render({
+    kit: draftPackage,
+    workspace: generated,
+    recipe,
+    output,
+    inputIndex: 0,
+    signal: new AbortController().signal,
+  });
+
+  assert.deepEqual(rendered.visibleText, ["Smoke"]);
+  assert.equal(inspections, 2);
+  assert.ok(previewResources.includes("build/consumer-smoke.js"));
+  assert.ok(previewResources.includes("build/consumer-smoke.css"));
+  assert.ok(!previewResources.includes("build/consumer-smoke.js.map"));
+});
+
+test("consumer smoke adapter waits for the next dataset DOM after render", async () => {
+  const workspace = makeWorkspace();
+  const { service, saved } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  service.start({
+    binding: makeBinding(service.currentSnapshot()),
+    review: makeReview(service.currentSnapshot()),
+  });
+  const generated = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(generated));
+  const draftPackage = saved[0]!.draft as PackDraftPackageV1;
+  let requestedText = "";
+  let renderedText = "one";
+  let inspectionsSinceSend = 0;
+  const adapter = createPackConsumerSmokeAdapter({
+    model: {} as never,
+    builder: new PackBuildService({
+      resolveDirectory: process.cwd(),
+      loadEsbuild: async () => esbuild,
+    }),
+    renderer: {
+      async open(input) {
+        return {
+          binding: input.binding,
+          send(command) {
+            if (command.kind !== "render" || typeof command.snapshot.fixture !== "object" ||
+                command.snapshot.fixture === null || Array.isArray(command.snapshot.fixture)) return;
+            const content = command.snapshot.fixture.content;
+            requestedText = typeof content === "string" ? content : "";
+            inspectionsSinceSend = 0;
+          },
+          setLayout() {},
+          async close() {},
+        };
+      },
+      async inspectConsumer() {
+        inspectionsSinceSend++;
+        if (inspectionsSinceSend > 1) renderedText = requestedText;
+        return { identities: [], visibleText: [renderedText] };
+      },
+      async driveConsumerControl() {},
+    },
+    claimBinding: () => () => {},
+    sha256,
+  });
+  const recipe = {
+    schemaVersion: 1,
+    kind: "static",
+    recipeId: "static",
+    seed: "seed",
+    templateId: "overview",
+    profileId: "desktop-light",
+    requiredComponentIds: ["overview"],
+    expectedVisibleResults: ["one", "two"],
+    inputs: [
+      { inputId: "one", values: { content: "one" } },
+      { inputId: "two", values: { content: "two" } },
+    ],
+    steps: [
+      { kind: "render", inputId: "one" },
+      { kind: "render", inputId: "two" },
+    ],
+  } satisfies PackConsumerCheckRecipeV1;
+  const output = {
+    files: [{
+      path: "consumer/smoke.tsx",
+      content: "export default function Smoke() { return <main>Smoke</main>; }",
+    }],
+    usage: { modelRequests: 1, toolCalls: 0 },
+  };
+
+  const first = await adapter.render({
+    kit: draftPackage,
+    workspace: generated,
+    recipe,
+    output,
+    inputIndex: 0,
+    signal: new AbortController().signal,
+  });
+  const renderedAgain = await adapter.render({
+    kit: draftPackage,
+    workspace: generated,
+    recipe,
+    output,
+    inputIndex: 1,
+    signal: new AbortController().signal,
+  });
+
+  assert.ok(first.visibleText.some((line) => line.includes("one")));
+  assert.ok(renderedAgain.visibleText.some((line) => line.includes("two")));
+});
+
+test("a deferred component build skips the consumer model and saves a later host check", async () => {
+  let agentCalls = 0;
+  const adapter: PackConsumerSmokeAdapter = {
+    async runAgent({ recipe }) {
+      agentCalls++;
+      return {
+        files: [{
+          path: "consumer/smoke.tsx",
+          content: 'import Template from "kit-template"; export default () => <Template />;',
+        }],
+        usage: { modelRequests: 1, toolCalls: 1 },
+      };
+    },
+    async render({ recipe, inputIndex, kit }) {
+      const text = Object.values(recipe.inputs[inputIndex]!.values)
+        .filter((value): value is string => typeof value === "string");
+      const manifest = JSON.parse(new TextDecoder().decode(
+        kit.files.find((file) => file.path === kit.manifest.consumerManifestPath)!.bytes,
+      ));
+      return { identities: manifest.identityMap, visibleText: text };
+    },
+  };
+  const receipt = {
+    ...makeReceipt(),
+    representation: "screenshot" as const,
+    renderProfile: makeWorkspace().brief.requestedCompatibility.renderProfiles[0]!,
+    provenance: {
+      kind: "public-web" as const,
+      url: "https://example.test/overview",
+      workspaceId: "workspace-main",
+      workspaceRevision: 0,
+      workspaceGeneration: 1,
+      browserId: "e6312725-7228-4a2d-bcb9-8485808d8432",
+      browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateId: "default",
+        stateDescription: "Default view",
+      },
+    },
+  };
+  const workspace = makeWorkspace();
+  const candidate = makeCandidate(workspace);
+  candidate.files.push({
+    path: "DESIGN.md",
+    role: "design",
+    content: "## Page and form patterns\n\n- Overview.",
+  }, {
+    path: "design/values.json",
+    role: "tokens",
+    content: JSON.stringify({
+      schemaVersion: 1,
+      categories: {
+        spacing: [{
+          role: "gap",
+          value: "16px",
+          evidenceId: receipt.evidenceId,
+        }],
+      },
+    }),
+  }, {
+    path: "design/patterns.json",
+    role: "layout",
+    content: JSON.stringify({
+      schemaVersion: 1,
+      patterns: [{
+        patternId: "overview-page",
+        name: "Overview",
+        type: "detail-overview",
+        componentIds: ["overview"],
+        tokenIds: [],
+        evidence: [{
+          sourceUrl: receipt.provenance.url,
+          evidenceId: receipt.evidenceId,
+          profileId: "desktop-light",
+          stateId: "default",
+        }],
+        layouts: [{
+          profileId: "desktop-light",
+          stateId: "default",
+          breakpoint: { minWidth: 320, maxWidth: 1280 },
+          regions: [{
+            regionId: "content",
+            role: "content",
+            parentRegionId: null,
+            order: 0,
+            bounds: { x: 0, y: 0, width: 320, height: 200 },
+            columns: 1,
+            alignment: "stretch",
+            density: "comfortable",
+            scroll: "none",
+            sticky: false,
+            spacingTokenIds: [],
+            componentPlacementIds: ["overview-placement"],
+          }],
+          placements: [{
+            placementId: "overview-placement",
+            componentId: "overview",
+            regionId: "content",
+            variantId: null,
+            stateId: "default",
+            order: 0,
+            bounds: { x: 0, y: 0, width: 320, height: 200 },
+          }],
+          form: null,
+        }],
+      }],
+    }),
+  });
+  const { service } = createService({
+    snapshot: workspace,
+    response: candidate,
+    consumerCheckAdapter: adapter,
+  });
+  service.start({
+    binding: makeBinding(service.currentSnapshot()),
+    review: makeReview(service.currentSnapshot()),
+  });
+  const generated = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(generated));
+  const internals = service as unknown as {
+    snapshot: PackWorkspaceSnapshotV1;
+    draftPackage: PackDraftPackageV1;
+  };
+  const build: NonNullable<PackWorkspaceSnapshotV1["build"]> = {
+    schemaVersion: 1,
+    status: "succeeded",
+    binding: internals.draftPackage.manifest.build.binding,
+    runtime: internals.draftPackage.manifest.build.runtime,
+    options: internals.draftPackage.manifest.build.options,
+    diagnostics: [],
+    outputs: [{
+      path: "build/overview.js",
+      role: "built-js",
+      mime: "text/javascript",
+      sha256: "a".repeat(64),
+      byteCount: 1,
+    }],
+    buildHash: "b".repeat(64),
+  };
+  internals.snapshot = { ...internals.snapshot, build };
+  internals.draftPackage = {
+    ...internals.draftPackage,
+    manifest: {
+      ...internals.draftPackage.manifest,
+      consumerManifestPath: "consumer/manifest.json",
+    },
+    files: internals.draftPackage.files.map((file) => file.path === "consumer/manifest.json"
+      ? {
+          ...file,
+          bytes: new TextEncoder().encode(JSON.stringify({
+            schemaVersion: 2,
+            packId: "sample-pack",
+            packVersion: "0.1.0",
+            dependencies: [],
+            dependencyIcons: [],
+            componentIconUsage: [],
+            templateIconUsage: [],
+            dependencyComponents: [],
+            dependencyTokens: [],
+            components: [{
+              componentId: "overview",
+              sourcePath: "src/Overview.tsx",
+              exportName: "Overview",
+              usage: "Overview",
+              supportedProfiles: ["desktop-light"],
+              api: { props: [], slots: [], events: [], variants: [], states: [] },
+              examplePath: "consumer/example.tsx",
+            }],
+            templates: [{
+              templateId: "overview",
+              patternId: "overview",
+              sourcePath: "consumer/overview.tsx",
+              exportName: "OverviewTemplate",
+              usage: "Overview template",
+              supportedProfiles: ["desktop-light"],
+              api: { props: [], slots: [], events: [], variants: [], states: [] },
+              slots: [],
+              examplePath: "consumer/example.tsx",
+            }],
+            identityMap: [{
+              identityId: "overview-desktop-light-overview",
+              templateId: "overview",
+              componentId: "overview",
+              placementId: "overview-placement",
+              regionId: "content",
+              exportName: "Overview",
+            }],
+            tokenFiles: { css: "consumer/tokens.css", json: "consumer/tokens.json" },
+            tokens: [],
+            patterns: "design/patterns.json",
+            guide: "consumer/guide.md",
+            readme: "consumer/README.md",
+          })),
+        }
+      : file),
+  };
+  const plan = packCoveragePlanSchemaV1.parse({
+    schemaVersion: 1,
+    buildingBlocks: packComponentBuildingBlockTaxonomy.map((blockId) => blockId === "detail-overview-page"
+      ? {
+        blockId,
+        status: "supported",
+        componentIds: ["overview"],
+        patternIds: ["overview-page"],
+        evidenceIds: [receipt.evidenceId],
+        reason: null,
+      }
+      : {
+        blockId,
+        status: "absent",
+        componentIds: [],
+        patternIds: [],
+        evidenceIds: [receipt.evidenceId],
+        reason: "Not present.",
+      }),
+    pages: Object.fromEntries(Object.keys(packCoveragePageTypes).map((page) => [
+      page,
+      page === "detail-overview"
+        ? { status: "planned", patternIds: ["overview-page"] }
+        : { status: "not-present", reason: "Not present.", evidenceIds: [receipt.evidenceId] },
+    ])),
+    components: [{
+      componentId: "overview",
+      states: Object.fromEntries(packCoverageStates.map((state) => [state, state === "default"
+        ? { status: "capture", stateId: "default" }
+        : { status: "not-applicable", reason: "Not applicable.", evidenceIds: [] }])),
+    }],
+  });
+  const fidelityCase = {
+    evidenceId: receipt.evidenceId,
+    componentId: "overview",
+    profileId: "desktop-light",
+    stateId: "default",
+  } as const;
+  const patternCase = {
+    evidenceId: receipt.evidenceId,
+    patternId: "overview-page",
+    profileId: "desktop-light",
+    stateId: "default",
+  } as const;
+  const completeSnapshot = {
+    ...internals.snapshot,
+    selectedEvidence: [receipt],
+    coveragePlan: plan,
+  };
+  internals.snapshot = {
+    ...completeSnapshot,
+    fidelity: [{
+      ...fidelityCase,
+      status: "matched",
+      threshold: 0.05,
+      differingPixelRatio: 0,
+      differingPixels: 0,
+      comparedPixels: 1,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      evidencePaths: [],
+      reason: null,
+      comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(completeSnapshot, fidelityCase),
+    }],
+    patternFidelity: [{
+      ...patternCase,
+      status: "matched",
+      threshold: 0.05,
+      differingPixelRatio: 0,
+      evidencePaths: [],
+      reason: null,
+      comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(completeSnapshot, patternCase),
+      structureDifferences: [],
+    }],
+  };
+  const current = internals.snapshot;
+  const built = await service.buildForComponentAgent(
+    makeBinding(current),
+    false,
+    undefined,
+    undefined,
+    undefined,
+    { deferConsumerCheck: true },
+  );
+  assert.equal(built.build?.status, "succeeded");
+  assert.equal(agentCalls, 0);
+  await assert.rejects(
+    service.runConsumerCheck(makeBinding(built), "unavailable-model"),
+    (error: unknown) => error instanceof Error &&
+      "code" in error && error.code === "model-failure" &&
+      error.message === "Select an available model before the consumer smoke test.",
+  );
+  assert.equal(agentCalls, 0);
+  const checked = await service.runConsumerCheck(makeBinding(built), "model-live");
+  assert.equal(checked.consumerCheck?.status, "passed");
+  assert.equal(agentCalls, 1);
+});
 
 test("stale preview cleanup failures are reported without changing the new workspace", async () => {
   for (const hasHandle of [false, true]) {
@@ -657,6 +1239,199 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
     role: "source",
     content: 'export const shared = "overview";',
   });
+
+  test("candidate validation keeps matching passing fidelity results", async () => {
+    const workspace = makeWorkspace();
+    const { service } = createService({
+      snapshot: workspace,
+      response: makeCandidate(workspace),
+    });
+    service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+    const generated = await waitFor(service, "completed");
+    const internals = service as unknown as {
+      snapshot: PackWorkspaceSnapshotV1;
+      draftPackage: PackDraftPackageV1;
+    };
+    const item = {
+      evidenceId: "evidence-primary",
+      componentId: "overview",
+      profileId: "desktop-light",
+      stateId: "default",
+    } as const;
+    const fidelity = [{
+      ...item,
+      status: "matched" as const,
+      threshold: 0.05,
+      differingPixelRatio: 0,
+      differingPixels: 0,
+      comparedPixels: 1,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      evidencePaths: [],
+      reason: null,
+      comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(generated, item),
+    }];
+    internals.snapshot = { ...generated, fidelity };
+    const fidelityHashes = Object.fromEntries(
+      Object.entries(computePackValidationInputHashesV1(internals.draftPackage.manifest, sha256)).reverse(),
+    ) as PackValidationInputHashesV1;
+    const report = new TextEncoder().encode(JSON.stringify({
+      schemaVersion: 1,
+      validationId: "validation-fidelity",
+      check: "fidelity",
+      testId: "pack-fidelity-v1",
+      testVersion: "1.0.0",
+      status: "passing",
+      inputHashes: fidelityHashes,
+      scope: "product-capture",
+      fidelityThreshold: 0.05,
+      reason: null,
+      effectiveMode: null,
+      evidence: [],
+      details: {},
+    }));
+    internals.draftPackage.files.push(
+      { path: "checks/fidelity.json", bytes: report },
+    );
+    internals.draftPackage.manifest.files.push(
+      {
+        path: "checks/fidelity.json", role: "test-evidence", mime: "application/json",
+        byteCount: report.byteLength, sha256: sha256(report),
+      },
+    );
+    internals.draftPackage.manifest.validation = internals.draftPackage.manifest.validation.map((record) =>
+      record.check === "fidelity" ? {
+        ...record,
+        status: "passing",
+        reason: null,
+        evidencePaths: ["checks/fidelity.json"],
+        inputHashes: fidelityHashes,
+        fidelityThreshold: 0.05,
+      } : record);
+    const validated = await service.validateCandidate(makeBinding(internals.snapshot));
+    assert.equal(validated.fidelity?.length, 1);
+    assert.equal(validated.patternFidelity?.length ?? 0, 0);
+    assert.equal(
+      (service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage
+        .manifest.validation.find((record) => record.check === "fidelity")?.status,
+      "passing",
+    );
+    const nextPackage = (service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
+    const retryRevision = validated.revision;
+    const retryHash = sha256(new TextEncoder().encode(nextPackage.manifestYaml));
+    const retryBytes = nextPackage.files.map((file) => [file.path, sha256(file.bytes)]);
+    const retried = await service.validateCandidate(makeBinding(validated));
+    assert.equal(retried.revision, retryRevision);
+    const currentPackage = (service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
+    assert.equal(sha256(new TextEncoder().encode(currentPackage.manifestYaml)), retryHash);
+    assert.deepEqual(currentPackage.files.map((file) => [file.path, sha256(file.bytes)]), retryBytes);
+  });
+
+  test("candidate validation keeps current comparison evidence when fidelity is rebuilt", async () => {
+    const workspace = makeWorkspace();
+    const { service, saved } = createService({
+      snapshot: workspace,
+      response: makeCandidate(workspace),
+    });
+    service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+    const generated = await waitFor(service, "completed");
+    const internals = service as unknown as {
+      snapshot: PackWorkspaceSnapshotV1;
+      draftPackage: PackDraftPackageV1;
+    };
+    const item = {
+      evidenceId: "evidence-primary",
+      componentId: "overview",
+      profileId: "desktop-light",
+      stateId: "default",
+    } as const;
+    const comparisonPath = "checks/fidelity/retained-comparison.json";
+    const comparisonBytes = new TextEncoder().encode(JSON.stringify({ result: "matched" }));
+    internals.draftPackage.files.push({ path: comparisonPath, bytes: comparisonBytes });
+    internals.draftPackage.manifest.files.push({
+      path: comparisonPath,
+      role: "test-evidence",
+      mime: "application/json",
+      byteCount: comparisonBytes.byteLength,
+      sha256: sha256(comparisonBytes),
+    });
+    internals.snapshot = {
+      ...generated,
+      fidelity: [{
+        ...item,
+        status: "matched",
+        threshold: 0.05,
+        differingPixelRatio: 0,
+        differingPixels: 0,
+        comparedPixels: 1,
+        maskedPixelRatio: 0,
+        dimensionDelta: { width: 0, height: 0 },
+        evidencePaths: [comparisonPath, "checks/fidelity.json"],
+        reason: null,
+        comparedAt: new Date().toISOString(),
+        inputKey: componentFidelityInputKey(generated, item),
+      }],
+    };
+    internals.draftPackage.manifest.validation = internals.draftPackage.manifest.validation.map((record) =>
+      record.check === "fidelity" ? {
+        ...record,
+        status: "blocked",
+        reason: "The aggregate fidelity check is incomplete.",
+        evidencePaths: [comparisonPath],
+      } : record);
+
+    const validated = await service.validateCandidate(makeBinding(internals.snapshot));
+    const packageAfterValidation =
+      (service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
+    assert.deepEqual(
+      packageAfterValidation.files.find((file) => file.path === comparisonPath)?.bytes,
+      comparisonBytes,
+    );
+    assert.ok(packageAfterValidation.manifest.files.some((file) => file.path === comparisonPath));
+    const fidelityRecord = packageAfterValidation.manifest.validation.find((record) =>
+      record.check === "fidelity");
+    assert.equal(fidelityRecord?.status, "blocked");
+    assert.ok(fidelityRecord?.evidencePaths.includes(comparisonPath));
+    assert.ok(fidelityRecord?.evidencePaths.includes("checks/fidelity.json"));
+
+    await service.saveDraft(makeBinding(validated));
+    assert.equal(saved.length, 1);
+    const savedPackage = saved[0]!.draft as PackDraftPackageV1;
+    assert.ok(savedPackage.manifest.files.some((file) =>
+      file.path === comparisonPath && file.sha256 === sha256(comparisonBytes)));
+  });
+
+  test("source edit after a successful build leaves validation and acceptance stale", async () => {
+    const workspace = makeWorkspace();
+    const { service } = createService({
+      snapshot: workspace,
+      response: makeCandidate(workspace),
+      builder: new PackBuildService({
+        resolveDirectory: process.cwd(),
+        loadEsbuild: async () => esbuild,
+      }),
+    });
+    service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+    const generated = await waitFor(service, "completed");
+    const built = await service.build(makeBinding(generated));
+    assert.equal(built.build?.status, "succeeded");
+    const edited = service.replaceCandidate({
+      ...built.candidate!.output,
+      files: built.candidate!.output.files.map((file) =>
+        file.path === "src/Overview.tsx"
+          ? { ...file, content: 'export default function Overview() { return <main>Edited</main>; }' }
+          : file),
+    }, makeBinding(built));
+    assert.equal(edited.build, null);
+
+    const validated = await service.validateCandidate(makeBinding(edited));
+    assert.equal(validated.build, null);
+    const preview = service.libraryAcceptanceData(makeBinding(validated));
+    assert.equal(preview.canAccept, false);
+    assert.ok(preview.blockers.includes("A successful Pack build is required."));
+  });
+
   const snapshot = base;
   const item = {
     componentId: "overview",
@@ -811,4 +1586,81 @@ test("saveReference with an existing candidate adds the reference, clears stale 
   assert.equal(updated.preview.status, "not-run");
   assert.equal(JSON.stringify(updated.candidate!.output), originalOutput);
   assert.ok(saved.at(-1)?.draft, "saving a reference with a candidate persists through the draft path");
+});
+
+test("evidence check passes for complete reviewed capture groups with one site build ID and origin, and blocks on mismatch", async () => {
+  const workspace = makeWorkspace();
+  const profile = workspace.brief.requestedCompatibility.renderProfiles[0]!;
+  const makeGroup = (groupId: string, url: string, buildId: string, review: "reviewed" | "pending" = "reviewed"): PackEvidenceReceiptV1[] => {
+    const base = {
+      sourceId: workspace.brief.sourceIds[0]!,
+      assetId: null,
+      groupId,
+      sourceRevision: workspace.revision,
+      captureRevision: 1,
+      locator: { kind: "public-url" as const, value: url },
+      capturedAt: "2026-12-15T00:00:00Z",
+      productBuild: buildId,
+      renderProfile: profile,
+      provenance: {
+        kind: "public-web" as const,
+        url,
+        workspaceId: workspace.workspaceId,
+        workspaceRevision: workspace.revision,
+        workspaceGeneration: 1,
+        browserId: "44444444-4444-4444-8444-444444444444",
+        browserOwnerGeneration: 1,
+        navigationGeneration: 1,
+      },
+      supplyPurposes: ["local-review" as const],
+    };
+    return [
+      { ...makeReceipt(groupId), ...base, representation: "screenshot", filePath: `references/${groupId}.png`, redaction: "not-required", review },
+      { ...makeReceipt(`${groupId}-dom`), ...base, representation: "dom", filePath: `references/${groupId}.dom.json`, redaction: "reviewed", review },
+      { ...makeReceipt(`${groupId}-styles`), ...base, representation: "styles", filePath: `references/${groupId}.styles.json`, redaction: "reviewed", review },
+    ];
+  };
+
+  const passingGroup = makeGroup("evidence-group-1", "http://127.0.0.1:55997/items", "workshop-2026.12.15");
+  const candidate = makeCandidate(workspace);
+  const passingOutput = {
+    ...candidate,
+    selectedEvidenceIds: passingGroup.map((item) => item.evidenceId),
+    components: candidate.components.map((component) => ({ ...component, evidenceIds: ["evidence-group-1"] })),
+  };
+  const passingWorkspace = {
+    ...workspace,
+    selectedEvidence: [],
+  };
+  const { service, saved } = createService({
+    snapshot: passingWorkspace,
+  });
+  for (const receipt of passingGroup) {
+    service.attachDraftEvidence(receipt, {
+      bytes: evidenceBytes("Selected evidence only."),
+      mimeType: receipt.representation === "screenshot" ? "image/png" : "application/json",
+    }, makeBinding(service.currentSnapshot()));
+  }
+  service.replaceCandidate(passingOutput, makeBinding(service.currentSnapshot()));
+  await service.saveDraft(makeBinding(service.currentSnapshot()));
+  const passingManifest = (saved.at(-1)!.draft as { manifest: Parameters<typeof packEvidenceGapsV1>[0] }).manifest;
+  assert.deepEqual(packEvidenceGapsV1(passingManifest), []);
+
+  const mismatchedBuildGroup = makeGroup("evidence-group-2", "http://127.0.0.1:55997/items/new", "workshop-other");
+  assert.ok(packEvidenceGapsV1({
+    ...passingManifest,
+    references: [...passingGroup, ...mismatchedBuildGroup],
+  }).length > 0);
+
+  const mismatchedOriginGroup = makeGroup("evidence-group-3", "http://127.0.0.1:55998/items", "workshop-2026.12.15");
+  assert.ok(packEvidenceGapsV1({
+    ...passingManifest,
+    references: [...passingGroup, ...mismatchedOriginGroup],
+  }).length > 0);
+
+  const ungrouped = passingGroup.map(({ groupId: _groupId, ...rest }) => rest);
+  assert.ok(packEvidenceGapsV1({
+    ...passingManifest,
+    references: ungrouped,
+  }).length > 0);
 });

@@ -5,13 +5,14 @@ import { parse as parseYaml } from "yaml";
 import { a2uiCatalogId, welcomeProjectSetupTemplate } from "../shared/a2ui.js";
 import { guardAgentToolLoops } from "./agent-tool-loop-guard.js";
 
-export type AgentProfileName = "pack" | "pack-component" | "demo" | "chief-director";
+export type AgentProfileName = "pack" | "pack-component" | "prototype" | "demo" | "chief-director";
 
 export type AgentTaskName =
   | "pack-intake"
   | "pack-components-chat"
   | "pack-icons-chat"
   | "pack-candidate"
+  | "pack-consumer-smoke"
   | "demo-welcome-setup"
   | "demo-story-single"
   | "demo-story-batch"
@@ -156,6 +157,13 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     browserSkill: "pack-shared-browser",
     allowedBrowserTools: packComponentBrowserTools,
     laterToolsNote: "Use `browser_component_snapshot` for scrubbed component structure and `pack_capture_evidence` for reviewed image evidence.",
+  },
+  "pack-consumer-smoke": {
+    agent: "prototype",
+    taskFile: "pack-consumer-smoke.md",
+    baseSkills: [],
+    browserSkill: null,
+    allowedBrowserTools: [],
   },
   "demo-welcome-setup": {
     agent: "demo",

@@ -128,6 +128,7 @@ export interface PackBrowserExploreOptions {
         signal?: AbortSignal;
         isExpired?: () => boolean;
         onApprovalWait?: { start(): void; end(): void };
+        remainingDeadlineMs?: () => number;
         riskVerdict?: PackBrowserActionRiskVerdict;
       },
     ) => Promise<string>;
@@ -520,7 +521,13 @@ export async function explorePackBrowser(
               ? { operation: "SELECT", targetId: target.value }
               : { operation: "CLICK", targetId: target.value },
           undefined,
-          { signal: signals, isExpired: () => remaining(deadline, now) <= 0, onApprovalWait, riskVerdict },
+          {
+            signal: signals,
+            isExpired: () => remaining(deadline, () => (pausedAt !== null ? pausedAt : now())) <= 0,
+            onApprovalWait,
+            remainingDeadlineMs: () => remaining(deadline, () => (pausedAt !== null ? pausedAt : now())),
+            riskVerdict,
+          },
         );
       } catch (error) {
         if (options.signal?.aborted) {

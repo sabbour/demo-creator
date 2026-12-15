@@ -153,6 +153,23 @@ test("resolves agent-runtime from app root regardless of cwd and from resourcesP
   }
 });
 
+test("assembles isolated Pack consumer smoke instructions", () => {
+  const runtime = assembleAgentTaskRuntime("pack-consumer-smoke", {
+    agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+  });
+  assert.equal(runtime.agentName, "prototype");
+  assert.equal(runtime.profile.name, "prototype");
+  assert.equal(runtime.profile.displayName, "Prototype");
+  assert.match(runtime.profile.prompt, /exact Pack consumer kits/u);
+  assert.deepEqual(runtime.skillNames, []);
+  assert.deepEqual(runtime.tools, []);
+  assert.match(runtime.taskInstructions, /consumer\/smoke\.tsx/u);
+  assert.doesNotMatch(
+    [runtime.profile.prompt, runtime.taskInstructions].join("\n"),
+    /story|a2uiMessages|Canvas|fidelity/iu,
+  );
+});
+
 test("ignores profile front matter configuration and scopes tools and skills per agent and task", async () => {
   const dir = await makeTestDirectory();
   const runtimeDir = path.join(dir.path, "agent-runtime");

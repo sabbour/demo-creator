@@ -27,7 +27,7 @@ See [Icon Pack capacity](#icon-pack-capacity-proposed).
 This specification is for Pack Creator, pipeline, and runtime contributors.
 It defines the missing Pack format and Demo compatibility prerequisite in
 [M2](./milestone-roadmap.md#m2--capture-packs-and-preview).
-[Product Packs](./product-packs.md#pack-creator-workflow-proposed) owns creation
+[Product Packs](./product-packs.md#pack-creator-workflow-accepted) owns creation
 and author review. This document owns the serialized artifact, validation,
 version compatibility, and later exchange rules. No implementation or
 validation evidence is claimed for the approved and accepted scope.
@@ -61,6 +61,9 @@ intended behavior, not an implemented schema.
 
 The [simplified Pack flow](./product-packs.md#simplified-pack-flow)
 supersedes manual acceptance and rights records for local prototype builds.
+For Component Packs, follow the proposed
+[acceptance workflow](./product-packs.md#component-pack-acceptance-workflow--proposed)
+for the final library write.
 Keep the versioned package, strict schemas, and exact Demo references.
 [Pack Exchange](#pack-exchange-accepted) reverses the earlier
 proposal to drop Pack publishing. Local builds still do not publish.
@@ -116,16 +119,30 @@ Select the strict reader from the version and kind, not from missing
 files or paths. The legacy Component Pack and icon-only branches keep
 their existing schemas and hash rules.
 
-Store capture screenshots and pixel-based comparison artifacts in local
-evidence. The format 3 manifest records the sanitized evidence ID,
-SHA-256 hash, and review state without a file path for those artifacts.
-Validation records link the metadata by ID and record the check result
-and input hashes. Reject missing metadata links, capture paths in the
-metadata, and capture pixels in the package. Asset receipts, including
-those for reusable icons, still link to packaged bytes. During the build,
-verify local evidence bytes against their receipts. During import, check
-the evidence metadata and its links without retrieving local pixels.
-Import does not repeat the capture comparison.
+Keep screenshot, document object model (DOM), and computed-style payloads
+in local evidence. Keep pixel-based comparison artifacts local too. Format 3
+carries sanitized receipt metadata, not payloads or local paths. For each
+capture receipt, record its ID, representation, byte count, SHA-256 hash,
+review state, and group ID. The group ID equals the screenshot receipt ID.
+Bind all three receipts to one sanitized source, capture time, document and
+navigation revision, state, and render profile. Store the shared fields once
+in the group record. Each receipt uses the group's recorded `productBuild`.
+Bind that identity to the manifest's `productBuild`. Record the identity kind,
+sanitized origin, and site ID or fingerprint. For a fingerprint, include the
+capture session ID. Keep the local inventory, resource payloads, and private
+URL details out of the Pack. See
+[capture groups](./product-packs.md#capture-groups--proposed) and
+[product build identity](./product-packs.md#product-build-identity--proposed).
+
+Shared validation requires exactly one receipt of each representation per
+group and a complete reviewed group for each required case and profile.
+Reject missing or inconsistent links, mixed build identities, and incomplete
+review. Validation records link metadata by ID and record check results and
+input hashes. During the build, verify the local bytes against each receipt.
+During import, validate the metadata links without reading local payloads or
+repeating the comparison. Reject capture paths in the metadata and capture
+payloads in the package. Asset receipts, including those for reusable icons,
+still link to packaged bytes.
 
 For [PACK-58](./product-packs.md#pack-58--check-the-public-kit-before-completion),
 record each pin's Pack kind, Pack ID, exact version, and content
@@ -144,8 +161,8 @@ exclusion rules.
 | Operation | Compatibility rule |
 | --- | --- |
 | Load an accepted legacy Component Pack | Read it with the format 1 reader. Preserve the package bytes, hash, and pins. |
-| Rebuild a legacy draft | Verify its local receipts and move its capture pixels to local evidence before writing format 3. If required local evidence is missing or fails validation, report the gap. Keep the saved draft available for recovery. Use a new version if the old version is already accepted. |
-| Import a format 3 Component Pack | Validate the version and kind, metadata links, and packaged bytes. Capture files are neither required nor allowed. Readers that do not support format 3 reject it as unsupported. |
+| Rebuild a legacy draft | Verify its local receipts and move its capture pixels to local evidence before writing format 3. Report missing or invalid groups as gaps and require a new capture for the affected case. Keep the saved draft available. Use a new version if the old version is already accepted. |
+| Import a format 3 Component Pack | Validate the version and kind, capture group metadata links, and packaged bytes. The package must not contain capture payloads. Readers that do not support format 3 reject it as unsupported. |
 | Export or publish a legacy Component Pack | Reject a version with capture pixels regardless of its evidence source label. Require a clean new version. A version without capture pixels keeps the existing export and publication checks. |
 
 ### Exact pins and compatibility
@@ -586,9 +603,10 @@ require a reader that supports the new capacity.
   server app. Its URL must use HTTP or HTTPS, and it must not contain a user
   name or password. This is the same scheme and credential rule that
   navigation in the reference browser uses.
-  The receipt uses source ID `public-web` and the product-build value
-  "Web reference capture". Receipts saved earlier
-  keep source ID `bing-public-web`.
+  The receipt uses source ID `public-web`. Legacy and non-Component reference
+  receipts use the product-build value `"Web reference capture"`. Earlier
+  receipts keep source ID `bing-public-web`. Format 3 Component capture
+  receipts use their group's recorded build identity, not that constant.
 - The package contract refines
   [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
   Demo publishing and delivery permissions remain in
@@ -636,6 +654,7 @@ delete the repository or retry a write without approval.
 | An explicit upgrade invalidates dependent compilation/gates without replacing old published artifacts. | Change one pin, inspect its dependency set, reject incompatibility, then accept a compatible version. | Planned |
 | Structured creation saves an editable canonical Pack candidate without a Demo project. | With an offline injected SDK response, emit the strict response, materialize receipt-owned assets, serialize safe YAML, validate all listed files/IDs/hashes, close and reopen locally, then change a fixture/control/source file and revalidate. Reject extra fields, unsupported source/imports, invented receipts, unsafe paths, and stale acceptance. | Planned; offline implementation validation, not native/model/Azure acceptance |
 | Generated Pack code runs only inside the verified preview boundary. | Run the packaged native acceptance tests in ADR 0017, including adversarial code, denial of network and host access, display ownership, bounded bridge and transport, stale bindings, and process-tree cleanup. | Planned |
+| Format 3 preserves capture group metadata without capture payloads. | Build and import a package with reviewed groups. Inspect the package for receipt links and the absence of local paths, capture payloads, resource payloads, and private URL details. Remove a receipt, link one to a different group, or change its review state or build identity. Replace a Format 3 receipt's build identity with `"Web reference capture"`. Verify rejection in each case. Verify that legacy and non-Component reference receipts retain the constant. Change the local bytes before a build and verify that the receipt fails. | Planned |
 | Interrupted builds preserve the last ready version. | Interrupt writes before the ready record or alter a same-version file. Preserve the prior version and its Demo pins. | Planned |
 | An icon-only artifact uses existing asset records with no components or authorable files. | Download icons and build and preview the Pack. Reopen it and compare each asset's site, page URL, original, and derivative. Use the exact ready version in a demo. Reject empty collections, fake receipts, forbidden code files, unknown kinds or versions, and invalid transforms. | Planned |
 | Icon builds enforce applicable checks and preserve component safety. | Fail each icon safety or integrity check and alter an input hash. The new version stays unavailable and the last ready version remains usable. Apply the existing v1 path and hash checks to component Packs. | Planned |

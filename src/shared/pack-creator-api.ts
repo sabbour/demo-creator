@@ -172,6 +172,10 @@ export const packBrowserCapturePreviewSchemaV1 = z.strictObject({
   bytes: z.custom<Uint8Array>((value) =>
     value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= 8 * 1024 * 1024,
   ),
+  productBuild: packTextSchema.nullable().optional(),
+  domPreview: z.string().max(packLimitsV1.textBytes).optional(),
+  stylesPreview: z.string().max(packLimitsV1.textBytes).optional(),
+  captureGroupGap: packTextSchema.optional(),
 });
 export type PackBrowserCapturePreviewV1 = z.infer<typeof packBrowserCapturePreviewSchemaV1>;
 
@@ -204,6 +208,7 @@ export const packBrowserEvidenceReviewSchemaV1 = z.strictObject({
     value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= 8 * 1024 * 1024,
   ).optional(),
   allowModelContext: z.boolean(),
+  groupTextReviewed: z.boolean().optional(),
 }).refine((value) =>
   value.redaction === "reviewed" ? value.redactedBytes !== undefined : value.redactedBytes === undefined,
   { message: "Reviewed redaction needs the redacted capture bytes.", path: ["redactedBytes"] },
@@ -216,5 +221,6 @@ export const packAgentEvidenceDecisionSchemaV1 = z.strictObject({
   evidenceId: packIdSchema,
   sha256: packHashSchema,
   decision: z.enum(["accept", "reject"]),
+  groupTextReviewed: z.boolean().optional(),
 });
 export type PackAgentEvidenceDecisionV1 = z.infer<typeof packAgentEvidenceDecisionSchemaV1>;

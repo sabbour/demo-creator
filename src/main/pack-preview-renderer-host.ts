@@ -30,6 +30,7 @@ import {
 import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
 import { packPreviewConsumerExampleSchemaV1 } from "../shared/pack-preview-process.js";
 import { cropPng, inwardPixelCrop } from "./capture-auto-mask.js";
+import { selectPackPreviewBuildOutputs } from "./pack-preview-output-selection.js";
 
 export interface PreviewTextRun {
   text: string;
@@ -348,7 +349,7 @@ interface PackPreviewWebContentsViewPort {
 }
 
 /** Reads regions, placements, and form items with their boxes from the rendered preview. */
-const previewStructureScript = `(() => {
+export const previewStructureScript = `(() => {
   const visible = (element) => {
     const style = getComputedStyle(element);
     const box = element.getBoundingClientRect();
@@ -386,28 +387,69 @@ const previewStructureScript = `(() => {
     }
     return null;
   };
-  const placementElements = Array.from(document.querySelectorAll(
-    "[data-component-id], [data-demo-target], button, input, select, textarea, [contenteditable]",
+  const wrappers = Array.from(document.querySelectorAll(
+    "[data-pack-placement][data-pack-component]",
   )).filter(visible).slice(0, 96);
-  const placements = placementElements.map((element, index) => ({
-    placementId: element.getAttribute("data-placement-id") || "placement-" + (index + 1),
-    componentId: element.getAttribute("data-component-id") ||
-      element.getAttribute("data-demo-target") || element.localName,
-    regionId: owner(element),
-    order: index,
-    bounds: boxOf(element),
-  }));
+  const wrapperIds = new Set(wrappers.map((wrapper) =>
+    wrapper.getAttribute("data-pack-placement")).filter(Boolean));
+  const wrapperTargets = new Map();
+  for (const wrapper of wrappers) {
+    const componentId = wrapper.getAttribute("data-pack-component");
+    const target = Array.from(wrapper.querySelectorAll("[data-component-id]"))
+      .find((element) => visible(element) &&
+        element.closest("[data-pack-placement][data-pack-component]") === wrapper &&
+        element.getAttribute("data-component-id") === componentId);
+    if (target) wrapperTargets.set(target, wrapper);
+  }
+  const placementElements = Array.from(document.querySelectorAll(
+    "[data-component-id], [data-demo-target], button, [role='button'], input, select, textarea, [contenteditable]",
+  )).filter(visible).slice(0, 96);
+  const usedPlacementIds = new Set();
+  const placementIds = new Map();
+  const placements = placementElements.map((element, index) => {
+    const wrapper = wrapperTargets.get(element);
+    const explicitId = element.getAttribute("data-placement-id");
+    const wrapperId = wrapper?.getAttribute("data-pack-placement");
+    const placementId = wrapperId && !usedPlacementIds.has(wrapperId)
+      ? wrapperId
+      : explicitId && !wrapperIds.has(explicitId) && !usedPlacementIds.has(explicitId)
+        ? explicitId
+        : "auto:" + (index + 1);
+    usedPlacementIds.add(placementId);
+    placementIds.set(element, placementId);
+    return {
+      placementId,
+      componentId: element.getAttribute("data-component-id") ||
+        element.getAttribute("data-demo-target") || element.localName,
+      regionId: owner(element),
+      order: index,
+      bounds: boxOf(element),
+    };
+  });
+  const controlOwner = (element) => {
+    const wrapper = element.closest("[data-pack-placement][data-pack-component]");
+    if (wrapper) return wrapper.getAttribute("data-pack-placement") || null;
+    return placementIds.get(element) || element.getAttribute("data-placement-id") || null;
+  };
+  const actionElements = placementElements
+    .filter((element) => element.matches("button, [role='button']"))
+    .map((element, index) => ({ element, index, box: boxOf(element) }))
+    .sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x || a.index - b.index);
   const form = {
     groups: Array.from(document.querySelectorAll("fieldset, [data-form-group]"))
       .filter(visible).slice(0, 24).map((element, index) => ({
         groupId: element.id || "group-" + (index + 1),
-        fieldPlacementIds: placements.filter((placement, placementIndex) => element.contains(
-          placementElements[placementIndex],
-        )).map((placement) => placement.placementId),
+        fieldPlacementIds: Array.from(new Set(Array.from(element.querySelectorAll(
+          "input, select, textarea, [contenteditable]",
+        )).filter(visible).map(controlOwner).filter(Boolean))),
       })),
-    actions: placements.filter((placement) => placement.componentId === "button" ||
-      String(placement.componentId).startsWith("button-"))
-      .map((placement, index) => ({ placementId: placement.placementId, role: index === 0 ? "primary" : "secondary", order: index })),
+    actions: actionElements.map(({ element }, index) => ({
+      placementId: controlOwner(element),
+      role: element.matches("[type='submit'], [data-primary='true']") ||
+        (element.textContent || "").match(/\b(create|save|next|apply|continue)\b/iu)
+        ? "primary" : "secondary",
+      order: index,
+    })),
     steps: Array.from(document.querySelectorAll("[data-wizard-step], [aria-current='step']"))
       .filter(visible).slice(0, 24).map((element, index) => ({
         stepId: element.id || "step-" + (index + 1),
@@ -1015,10 +1057,7 @@ export class PackPreviewRendererHost {
           output.path === entryPath && output.role === "built-js" && output.mime === "text/javascript")) {
       throw new PackPreviewRendererHostError("The Pack preview component entry is missing.");
     }
-    const selectedOutputs = build.outputs.filter((output) =>
-      output.path === entryPath ||
-      output.path === entryPath.replace(/\.js$/u, ".css") ||
-      output.path.startsWith("build/chunk-"));
+    const selectedOutputs = selectPackPreviewBuildOutputs(build.outputs, entryPath);
     if (selectedOutputs.some((output) =>
       !input.resources.some((resource) =>
         resource.path === output.path &&

@@ -28,6 +28,7 @@ import {
   packValidationArtifactSchemaV1,
   packValidationChecksV1,
   isAcceptedPackEvidenceReview,
+  publicReceiptOrigin,
   type PackComponentV1,
   type PackCandidateOutputV1,
   type PackEvidenceReceiptV1,
@@ -97,6 +98,7 @@ import {
   type PackPreviewHostOpenV1,
   type PackPreviewResourceV1,
 } from "./pack-preview-host.js";
+import { selectPackPreviewBuildOutputs } from "./pack-preview-output-selection.js";
 import {
   componentCaptureLimits,
   type ComponentScreenshotComparison,
@@ -113,6 +115,7 @@ import { packConsumerCheckCheckerVersion } from "../shared/pack-usability.js";
 
 export interface PackCreatorModel {
   isModelAvailable(modelId: string): boolean;
+  waitForRequestIdle?(signal?: AbortSignal): Promise<void>;
   getTaskInstructions?(taskName: "pack-candidate" | "pack-components-chat" | "pack-icons-chat" | "pack-intake"): string;
   generatePackCandidate(
     prompt: string,
@@ -298,6 +301,14 @@ function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+function sameValidationInputHashes(
+  left: PackValidationInputHashesV1,
+  right: PackValidationInputHashesV1,
+): boolean {
+  const keys = Object.keys({ ...left, ...right }) as Array<keyof PackValidationInputHashesV1>;
+  return keys.every((key) => left[key] === right[key]);
+}
+
 function finding(
   code: PackFindingV1["code"],
   message: string,
@@ -361,21 +372,27 @@ function fileRecord(path: string, role: PackFileV1["role"], mime: PackFileV1["mi
 
 function productBuildFromEvidence(
   references: ReadonlyArray<Pick<PackEvidenceReceiptV1,
-    "representation" | "review" | "provenance" | "productBuild">>,
+    "representation" | "review" | "provenance" | "productBuild" | "locator">>,
 ): PackComponentManifest["productBuild"] {
-  const builds = references.filter((receipt) =>
-    receipt.representation === "screenshot" && isAcceptedPackEvidenceReview(receipt) &&
-    receipt.provenance?.kind === "public-web").map((receipt) => receipt.productBuild.trim());
+  const productReceipts = references.filter((receipt) =>
+    ["screenshot", "dom", "styles"].includes(receipt.representation) &&
+    isAcceptedPackEvidenceReview(receipt) &&
+    receipt.provenance?.kind === "public-web");
+  const builds = productReceipts.map((receipt) => receipt.productBuild.trim());
+  const origins = productReceipts
+    .map((receipt) => publicReceiptOrigin(receipt))
+    .filter((origin): origin is string => origin !== null);
   if (builds.length > 0 && builds[0] &&
       builds[0] !== "Product build not recorded." &&
-      builds.every((value) => value === builds[0])) {
+      builds.every((value) => value === builds[0]) &&
+      (origins.length === 0 || (origins[0] !== "" && origins.every((value) => value === origins[0])))) {
     return { status: "captured", value: builds[0] };
   }
   return {
     status: "missing",
     reason: references.length
-      ? "Record one matching product build from the selected reference captures."
-      : "Capture product reference evidence with a recorded build.",
+      ? "Build not recorded. Capture product evidence with one matching site build ID and origin."
+      : "Build not recorded. Capture product reference evidence with a site build ID.",
   };
 }
 
@@ -700,6 +717,8 @@ export class PackCreatorService {
   private activeAcceptance: ActiveAcceptance | undefined;
   private consumerCheck: PackConsumerSmokeTest | null = null;
   private activeValidation: ActiveValidation | undefined;
+  private validationFingerprint: string | null = null;
+  private lastValidationBinding: string | null = null;
   private activePreview: ActivePreview | undefined;
   private savingReference = false;
   private persisted: PackStoreExpectedV1;
@@ -874,6 +893,7 @@ export class PackCreatorService {
     evidenceId: string,
     review: "reviewed" | "rejected",
     binding: PackWorkspaceBindingV1,
+    options?: { groupTextReviewed?: boolean },
   ): PackWorkspaceSnapshotV1 {
     this.assertNoOperation("Wait for the current Pack operation before reviewing evidence.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before reviewing evidence.");
@@ -884,15 +904,28 @@ export class PackCreatorService {
     const selectedIndex = this.snapshot.selectedEvidence.findIndex((item) => item.evidenceId === evidenceId);
     const current = prepared?.receipt;
     if (!prepared || !current || selectedIndex < 0 || current.representation !== "screenshot" ||
-        current.review === "rejected" || (review === "reviewed" && current.review === "reviewed")) {
+        current.review === "rejected" || (review === "reviewed" && current.review === "reviewed" && !options?.groupTextReviewed)) {
       throw new PackCreatorError("required-evidence", "This Pack capture cannot take that review decision.");
     }
-    const receipt = packEvidenceReceiptSchemaV1.parse({ ...current, review });
-    this.evidenceMaterials.set(evidenceId, { ...prepared, receipt });
-    const selectedEvidence = this.snapshot.selectedEvidence.map((item, index) =>
-      index === selectedIndex ? receipt : item);
-    const fidelity = (this.snapshot.fidelity ?? []).filter((item) => item.evidenceId !== evidenceId);
-    const patternFidelity = (this.snapshot.patternFidelity ?? []).filter((item) => item.evidenceId !== evidenceId);
+    const groupKey = current.groupId ?? current.evidenceId;
+    const targetIds = new Set<string>([evidenceId]);
+    if (review === "rejected" || options?.groupTextReviewed) {
+      for (const item of this.snapshot.selectedEvidence) {
+        if (item.groupId === groupKey && (item.representation === "dom" || item.representation === "styles")) {
+          targetIds.add(item.evidenceId);
+        }
+      }
+    }
+    const selectedEvidence = this.snapshot.selectedEvidence.map((item) => {
+      if (!targetIds.has(item.evidenceId)) return item;
+      const itemPrepared = this.evidenceMaterials.get(item.evidenceId);
+      if (!itemPrepared || itemPrepared.receipt.review === "rejected") return item;
+      const nextReceipt = packEvidenceReceiptSchemaV1.parse({ ...itemPrepared.receipt, review });
+      this.evidenceMaterials.set(item.evidenceId, { ...itemPrepared, receipt: nextReceipt });
+      return nextReceipt;
+    });
+    const fidelity = (this.snapshot.fidelity ?? []).filter((item) => !targetIds.has(item.evidenceId));
+    const patternFidelity = (this.snapshot.patternFidelity ?? []).filter((item) => !targetIds.has(item.evidenceId));
     const candidate = this.snapshot.candidate;
     if (candidate) {
       this.draftPackage = buildDraftPackage(
@@ -1519,6 +1552,7 @@ export class PackCreatorService {
     signal?: AbortSignal,
     onToolStatus?: PackChatToolWorkerStatusListenerV1,
     onExecutionStarted?: () => void,
+    options?: { deferConsumerCheck?: boolean; modelId?: string },
   ): Promise<PackWorkspaceSnapshotV1> {
     if (signal?.aborted || !same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Component Pack build stopped or the workspace changed.");
@@ -1537,8 +1571,14 @@ export class PackCreatorService {
       const coverage = componentPackCoverage(this.snapshot);
       const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
       if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
-      if (this.snapshot.build?.status === "succeeded") {
-        await this.requireConsumerCheck(binding, signal);
+      if (this.snapshot.build?.status === "succeeded" && !options?.deferConsumerCheck) {
+        if (!options?.modelId) {
+          throw new PackCreatorError(
+            "model-failure",
+            "Select an available model before the consumer smoke test.",
+          );
+        }
+        await this.requireConsumerCheck(binding, options.modelId, signal);
       }
     }
     // Exact comparison results are reusable across builds when their inputs did not change.
@@ -1570,7 +1610,10 @@ export class PackCreatorService {
     active.controller.abort();
   }
 
-  async validateCandidate(binding: PackWorkspaceBindingV1): Promise<PackWorkspaceSnapshotV1> {
+  async validateCandidate(
+    binding: PackWorkspaceBindingV1,
+    externalSignal?: AbortSignal,
+  ): Promise<PackWorkspaceSnapshotV1> {
     this.assertNoOperation("Wait for the current Pack operation before validating the candidate.");
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack candidate changed before validation.");
@@ -1590,7 +1633,33 @@ export class PackCreatorService {
       candidateHash: candidate.contentHash,
     };
     this.activeValidation = active;
+    const abort = () => active.controller.abort();
+    externalSignal?.addEventListener("abort", abort, { once: true });
+    if (externalSignal?.aborted) active.controller.abort();
     try {
+      const currentFingerprint = this.sha256(new TextEncoder().encode(JSON.stringify([
+        current.manifestYaml,
+        current.files.map((file) => [file.path, this.sha256(file.bytes)]),
+        (this.snapshot.fidelity ?? []).map((item) => item.inputKey),
+        (this.snapshot.patternFidelity ?? []).map((item) => item.inputKey),
+      ])));
+      const bindingFingerprint = JSON.stringify(binding);
+      if (this.validationFingerprint === currentFingerprint &&
+          this.lastValidationBinding === bindingFingerprint) return this.currentSnapshot();
+      const priorFidelity = current.manifest.validation.find((record) =>
+        record.check === "fidelity");
+      const retainedFidelity = this.snapshot.fidelity?.filter((result) =>
+        result.inputKey === componentFidelityInputKey(this.snapshot, result)) ?? [];
+      const retainedPatternFidelity = this.snapshot.patternFidelity?.filter((result) =>
+        result.inputKey === componentFidelityInputKey(this.snapshot, result)) ?? [];
+      const retainedFidelityEvidencePaths = [...new Set([
+        ...retainedFidelity.flatMap((result) => result.evidencePaths),
+        ...retainedPatternFidelity.flatMap((result) => result.evidencePaths),
+      ])];
+      const reusableFidelityEvidencePaths = new Set([
+        ...retainedFidelityEvidencePaths,
+        "checks/fidelity.json",
+      ]);
       const files = current.files.filter((file) => !file.path.startsWith("checks/"));
       const manifest = structuredClone(current.manifest);
       manifest.status = "draft";
@@ -1604,6 +1673,34 @@ export class PackCreatorService {
       }));
       const inputHashes = computePackValidationInputHashesV1(manifest, this.sha256);
       manifest.validation = manifest.validation.map((record) => ({ ...record, inputHashes }));
+      const canReuseFidelity = priorFidelity?.status === "passing" &&
+        sameValidationInputHashes(priorFidelity.inputHashes, inputHashes) &&
+        retainedFidelity.length === (this.snapshot.fidelity?.length ?? 0) &&
+        retainedPatternFidelity.length === (this.snapshot.patternFidelity?.length ?? 0) &&
+        priorFidelity.evidencePaths.length === reusableFidelityEvidencePaths.size &&
+        priorFidelity.evidencePaths.every((path) => reusableFidelityEvidencePaths.has(path));
+      if (canReuseFidelity) {
+        for (const file of current.files) {
+          if (reusableFidelityEvidencePaths.has(file.path)) {
+            files.push({ ...file, bytes: new Uint8Array(file.bytes) });
+          }
+        }
+        for (const path of reusableFidelityEvidencePaths) {
+          const record = current.manifest.files.find((item) => item.path === path);
+          if (record) manifest.files.push({ ...record });
+        }
+      } else {
+        for (const path of retainedFidelityEvidencePaths) {
+          if (path === "checks/fidelity.json") continue;
+          const file = current.files.find((item) => item.path === path);
+          const record = current.manifest.files.find((item) => item.path === path);
+          if (file && record) {
+            files.push({ ...file, bytes: new Uint8Array(file.bytes) });
+            manifest.files.push({ ...record });
+          }
+        }
+      }
+      manifest.files = [...new Map(manifest.files.map((record) => [record.path, record])).values()];
       const outcomes = new Map<string, ProducedAcceptanceCheckV1>();
       const builtPaths = manifest.build.status === "succeeded"
         ? manifest.build.outputs.map((output) => output.path)
@@ -1681,6 +1778,9 @@ export class PackCreatorService {
         details: { productBuild: manifest.productBuild, profileIds, capturedProfileIds: [...captureProfileIds] },
       });
       for (const check of ["fidelity", "isolation"] as const) {
+        if (check === "fidelity" && canReuseFidelity) {
+          continue;
+        }
         const runner = this.dependencies.acceptanceChecks?.[check === "fidelity" ? "runFidelity" : "runIsolation"];
         if (!runner) {
           outcomes.set(check, {
@@ -1692,7 +1792,10 @@ export class PackCreatorService {
             fidelityThreshold: null,
             effectiveMode: null,
             evidence: [],
-            evidencePaths: check === "fidelity" ? referencePaths : builtPaths,
+            evidencePaths: check === "fidelity"
+              ? [...referencePaths, ...retainedFidelityEvidencePaths.filter((path) =>
+                path !== "checks/fidelity.json")]
+              : builtPaths,
             details: {},
           });
           continue;
@@ -1729,26 +1832,55 @@ export class PackCreatorService {
           fidelityThreshold: threshold,
           effectiveMode,
           evidence: outputEvidence,
-          evidencePaths: check === "fidelity" ? referencePaths : builtPaths,
+          evidencePaths: check === "fidelity"
+            ? [...referencePaths, ...retainedFidelityEvidencePaths.filter((path) =>
+              path !== "checks/fidelity.json")]
+            : builtPaths,
           details,
         });
       }
       if (!this.isCurrentValidation(active)) return this.currentSnapshot();
-      const validation = manifest.validation.map((record) =>
-        addValidationReport(manifest, files, record.check, outcomes.get(record.check)!, this.sha256));
+      const validation = manifest.validation.map((record) => {
+        if (record.check === "fidelity" && canReuseFidelity) return { ...priorFidelity };
+        return addValidationReport(manifest, files, record.check, outcomes.get(record.check)!, this.sha256);
+      });
       const allPassing = validation.every((record) => record.status === "passing");
       manifest.validation = validation;
       manifest.status = allPassing ? "executable-candidate" : "draft";
       manifest.blockedReasons = validation.flatMap((record) =>
         record.status === "passing" || !record.reason ? [] : [record.reason]);
       const draftPackage = finishDraftPackage(manifest, files, this.sha256);
+      const unchanged = draftPackage.manifestYaml === current.manifestYaml &&
+        same(draftPackage.files.map((file) => [file.path, this.sha256(file.bytes)]),
+          current.files.map((file) => [file.path, this.sha256(file.bytes)]));
+      if (unchanged) return this.currentSnapshot();
+      const nextSnapshot = this.snapshotAfterDraftRevision();
+      const validatedSnapshot = validatePackWorkspaceSnapshot({
+        ...nextSnapshot,
+        fidelity: retainedFidelity,
+        patternFidelity: retainedPatternFidelity,
+      }, this.sha256);
       this.publishDraftAndSnapshot(draftPackage, {
-        ...this.snapshotAfterDraftRevision(),
-        fidelity: [],
-        patternFidelity: [],
+        ...validatedSnapshot,
+        fidelity: validatedSnapshot.fidelity?.map((result) => ({
+          ...result,
+          inputKey: componentFidelityInputKey(validatedSnapshot, result),
+        })),
+        patternFidelity: validatedSnapshot.patternFidelity?.map((result) => ({
+          ...result,
+          inputKey: componentFidelityInputKey(validatedSnapshot, result),
+        })),
       });
+      this.validationFingerprint = this.sha256(new TextEncoder().encode(JSON.stringify([
+        draftPackage.manifestYaml,
+        draftPackage.files.map((file) => [file.path, this.sha256(file.bytes)]),
+        (this.snapshot.fidelity ?? []).map((item) => item.inputKey),
+        (this.snapshot.patternFidelity ?? []).map((item) => item.inputKey),
+      ])));
+      this.lastValidationBinding = JSON.stringify(this.currentBinding());
       return this.currentSnapshot();
     } finally {
+      externalSignal?.removeEventListener("abort", abort);
       if (this.activeValidation === active) this.activeValidation = undefined;
     }
   }
@@ -2199,18 +2331,41 @@ export class PackCreatorService {
     return null;
   }
 
+  consumerCheckPending(): boolean {
+    const coverage = componentPackCoverage(this.snapshot);
+    return this.snapshot.build?.status === "succeeded" &&
+      !coverage.blockers.length &&
+      !coverage.fidelityMissing.length &&
+      !coverage.residualGaps.length &&
+      this.consumerCheckGap() !== null;
+  }
+
+  consumerKitDigest() {
+    return this.draftPackage
+      ? resolvedConsumerKitDigest(this.draftPackage, this.sha256)
+      : null;
+  }
+
   async runConsumerCheck(
     binding: PackWorkspaceBindingV1,
+    modelId: string,
     signal?: AbortSignal,
   ): Promise<PackWorkspaceSnapshotV1> {
-    await this.requireConsumerCheck(binding, signal);
+    await this.requireConsumerCheck(binding, modelId, signal);
     return this.currentSnapshot();
   }
 
   private async requireConsumerCheck(
     binding: PackWorkspaceBindingV1,
+    modelId: string,
     signal?: AbortSignal,
   ): Promise<void> {
+    if (!modelId || !this.dependencies.model.isModelAvailable(modelId)) {
+      throw new PackCreatorError(
+        "model-failure",
+        "Select an available model before the consumer smoke test.",
+      );
+    }
     if (!this.consumerCheck) {
       throw new PackCreatorError(
         "required-evidence",
@@ -2230,7 +2385,7 @@ export class PackCreatorService {
       `pack-${resolvedConsumerKitDigest(this.draftPackage, this.sha256).sha256.slice(0, 16)}`;
     const recipe = buildStaticConsumerCheckRecipe(manifest, seed);
     const result = await this.consumerCheck.run(
-      this.draftPackage, recipe, this.sha256, this.currentSnapshot(), signal,
+      this.draftPackage, recipe, this.sha256, modelId, this.currentSnapshot(), signal,
     );
     if (!same(binding, this.currentBinding())) return;
     if (result.status === "passed" &&
@@ -2821,13 +2976,8 @@ export class PackCreatorService {
 
     const packageFilesByPath = new Map(draftPackage.files.map((file) => [file.path, file]));
     const recordsByPath = new Map(draftPackage.manifest.files.map((record) => [record.path, record]));
-    const selectedOutputs = build.outputs.filter((output) =>
-      (consumerExample
-        ? output.path === consumerExample.entryPath ||
-          output.path === consumerExample.entryPath.replace(/\.js$/u, ".css")
-        : output.path === `build/${component.componentId}.js` ||
-          output.path === `build/${component.componentId}.css`) ||
-      output.path.startsWith("build/chunk-"));
+    const entryPath = consumerExample?.entryPath ?? `build/${component.componentId}.js`;
+    const selectedOutputs = selectPackPreviewBuildOutputs(build.outputs, entryPath);
     const resources: PackPreviewResourceV1[] = selectedOutputs.map((output) => {
       const file = packageFilesByPath.get(output.path);
       const record = recordsByPath.get(output.path);

@@ -60,6 +60,7 @@ export interface AppSettingsModelIpcOptions {
   pinnedFetch?: PinnedFetch;
   pinnedRequestOptions?: Partial<PinnedRequestOptions>;
   decisionTestClient?: DecisionTestClient;
+  onDecisionConfigChanged?: () => void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -282,9 +283,13 @@ export function registerAppSettingsIpc(
         !isModelAvailable(request.modelId)) {
       throw new Error("Choose an available model.");
     }
-    return modelDefaultsStatusSchema.parse(
+    const status = modelDefaultsStatusSchema.parse(
       await settings.setModelDefault(request.role, request.modelId),
     );
+    if (request.role === "browser") {
+      modelOptions.onDecisionConfigChanged?.();
+    }
+    return status;
   });
   ipc.handle(appSettingsChannels.getVoicePreferences, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
@@ -468,6 +473,7 @@ export function registerAppSettingsIpc(
     const keyStatus = saved.auth === "apiKey"
       ? await getDecisionKeyStatus()
       : { configured: false, available: true, error: null };
+    modelOptions.onDecisionConfigChanged?.();
     return decisionConnectionStateSchema.parse({
       connection: saved,
       keyStatus,
@@ -482,6 +488,7 @@ export function registerAppSettingsIpc(
     if (modelOptions.secretStore) {
       await modelOptions.secretStore.removeKey(DECISION_SECRET_KEY_ID);
     }
+    modelOptions.onDecisionConfigChanged?.();
     return decisionConnectionStateSchema.parse({
       connection: null,
       keyStatus: await getDecisionKeyStatus(),
@@ -501,6 +508,7 @@ export function registerAppSettingsIpc(
     const { apiKey } = z.object({ apiKey: z.string().min(1).max(4096) }).strict().parse(args[0]);
     if (!modelOptions.secretStore) throw new Error(safeStorageUnavailableMessage);
     await modelOptions.secretStore.setKey(DECISION_SECRET_KEY_ID, apiKey);
+    modelOptions.onDecisionConfigChanged?.();
     return modelEndpointKeyStatusSchema.parse(await getDecisionKeyStatus());
   });
 
@@ -510,6 +518,7 @@ export function registerAppSettingsIpc(
     if (modelOptions.secretStore) {
       await modelOptions.secretStore.removeKey(DECISION_SECRET_KEY_ID);
     }
+    modelOptions.onDecisionConfigChanged?.();
     return modelEndpointKeyStatusSchema.parse(await getDecisionKeyStatus());
   });
 
@@ -554,7 +563,9 @@ export function registerAppSettingsIpc(
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Browser driver settings need one driver value.");
     const driver = packBrowserDriverSchema.parse(args[0]);
-    return packBrowserDriverStatusSchema.parse(await settings.setPackBrowserDriver(driver));
+    const status = packBrowserDriverStatusSchema.parse(await settings.setPackBrowserDriver(driver));
+    modelOptions.onDecisionConfigChanged?.();
+    return status;
   });
 
   return () => {

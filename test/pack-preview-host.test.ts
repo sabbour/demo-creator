@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   packPreviewChannels,
   type PackPreviewBindingV1,
+  type PackPreviewEventV1,
 } from "../src/shared/pack-runtime.js";
 import {
   packRuntimeProfileV1,
@@ -22,6 +23,7 @@ import {
   type PackPreviewWindowOptionsV1,
 } from "../src/main/pack-preview-renderer-host.js";
 import {
+  encodePackPreviewProcessFrame,
   PackPreviewProcessDecoderV1,
   type PackPreviewProcessHeaderV1,
   type PackPreviewProcessLeaseV1,
@@ -377,6 +379,39 @@ test("preview rejects stale builds and resources that do not match build hashes"
   badBuildHash.binding = { ...badBuildHash.binding, buildHash: "f".repeat(64) };
   await assert.rejects(harness.host.open(badBuildHash), /build hash/i);
   assert.equal(harness.sessions.length, 0);
+});
+
+test("preview rejects a source-map resource outside the selected build output", async () => {
+  const input = fixture();
+  const mapBytes = new TextEncoder().encode("{\"version\":3}");
+  const mapOutput = {
+    path: "build/overview.js.map",
+    role: "source-map" as const,
+    mime: "application/json" as const,
+    byteCount: mapBytes.byteLength,
+    sha256: hash(mapBytes),
+  };
+  const build = input.build as Extract<PackBuildResultV1, { status: "succeeded" }>;
+  const outputs = [...build.outputs, mapOutput];
+  const buildHash = hash(new TextEncoder().encode(JSON.stringify([
+    build.binding,
+    outputs.map((output) => [output.path, output.byteCount, output.sha256]),
+  ])));
+  input.build = { ...build, outputs, buildHash };
+  input.binding = { ...input.binding, buildHash };
+  input.resources = [
+    ...input.resources,
+    {
+      path: mapOutput.path,
+      mimeType: mapOutput.mime,
+      sha256: mapOutput.sha256,
+      bytes: mapBytes,
+    },
+  ];
+  await assert.rejects(
+    makeHarness().host.open(input),
+    /resources do not match the selected build output/i,
+  );
 });
 
 test("preview uses a sandboxed window, scoped resources, strict CSP, and denies external requests", async () => {
@@ -1204,4 +1239,91 @@ test("failed cleanup preserves that the component load request may have run", as
     return true;
   });
   await assert.rejects(host.open(fixture()), /current Pack preview/i);
+});
+
+test("pre-ready closed event preserves preview-crash finding while other pre-ready events close for policy", async () => {
+  const sendPreReadyEvent = async (event: PackPreviewEventV1) => {
+    const input = fixture();
+    const events: PackPreviewEventV1[] = [];
+    const closedReasons: string[] = [];
+    let closedResolve!: () => void;
+    const closedDone = new Promise<void>((resolve) => { closedResolve = resolve; });
+    const frame = encodePackPreviewProcessFrame({
+      schemaVersion: 1,
+      binding: input.binding,
+      kind: "event",
+      event,
+    });
+    let sent = false;
+    const host = new IsolatedPackPreviewHost({
+      isolation: {
+        async launch(request) {
+          return {
+            binding: request.binding,
+            generation: request.generation,
+            identity: "pre-ready-helper",
+            pipe: {
+              async read() {
+                if (!sent) {
+                  sent = true;
+                  return frame;
+                }
+                return new Promise<Uint8Array | null>(() => undefined);
+              },
+              async write() {},
+              async close() {},
+            },
+            async terminateAndWait() { return true; },
+          };
+        },
+      },
+      isCurrent: () => true,
+      onEvent: (received) => events.push(received),
+      onClosed: (reason) => {
+        closedReasons.push(reason);
+        closedResolve();
+      },
+      setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+      clearInterval: () => undefined,
+    });
+    await host.open(input);
+    await closedDone;
+    return { events, closedReasons };
+  };
+
+  const baseBinding = fixture().binding;
+  const crashResult = await sendPreReadyEvent({
+    schemaVersion: 1,
+    binding: baseBinding,
+    kind: "closed",
+    reason: {
+      code: "preview-crash",
+      severity: "error",
+      message: "The Pack component did not load: synthetic crash",
+      componentId: "overview",
+      path: null,
+    },
+  });
+  assert.equal(crashResult.events.length, 1);
+  assert.equal(crashResult.events[0]?.kind, "closed");
+  if (crashResult.events[0]?.kind === "closed") {
+    assert.equal(crashResult.events[0].reason?.code, "preview-crash");
+    assert.match(crashResult.events[0].reason?.message ?? "", /synthetic crash/);
+  }
+  assert.deepEqual(crashResult.closedReasons, ["crash"]);
+
+  const policyResult = await sendPreReadyEvent({
+    schemaVersion: 1,
+    binding: baseBinding,
+    kind: "findings",
+    findings: [{
+      code: "preview-crash",
+      severity: "error",
+      message: "Premature findings",
+      componentId: "overview",
+      path: null,
+    }],
+  });
+  assert.deepEqual(policyResult.events, []);
+  assert.deepEqual(policyResult.closedReasons, ["policy"]);
 });

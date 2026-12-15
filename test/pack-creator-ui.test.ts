@@ -683,6 +683,7 @@ before(async () => {
             control.textContent = label;
             control.type = String(props.type ?? "button");
             control.disabled = Boolean(props.disabled);
+            control.dataset.appearance = String(props.appearance ?? "secondary");
             if (typeof props.title === "string") control.setAttribute("title", props.title);
             return new MockFluentButtonHost(activeDocument, control);
           },
@@ -1556,7 +1557,7 @@ test("Pack renderer mounts child task list and selected transcript in Pack histo
   const code = render.getText(file);
   assert.match(code, /renderPackTaskList\(taskConversation\.state/u);
   assert.match(code, /renderPackTaskTranscript\(taskConversation\.state/u);
-  assert.match(code, /taskTranscript \? \[\] : messages/u);
+  assert.match(code, /taskTranscript \? 0 : messages\.length/u);
 });
 
 test("accepted Pack retry collapses its previous failure only for the same owner", () => {
@@ -3230,35 +3231,49 @@ test("Pack preview controls share the current-session mode and show the warning 
   assert.equal(warning(settingsControl.host), undefined);
 });
 
-test("build status reports backend result without claiming a preview", () => {
-  const hash = "0".repeat(64);
-  const blocked = packBuildResultSchemaV1.parse({
-    schemaVersion: 1,
-    binding: {
-      candidateId: "candidate-ui",
-      candidateRevision: 1,
-      candidateHash: hash,
-      sourceHash: hash,
-      styleHash: hash,
-      assetHash: hash,
-      runtimeManifestHash: hash,
-    },
-    runtime: packRuntimeProfileV1,
-    options: {
-      platform: "browser",
-      format: "esm",
-      target: "chrome132",
-      jsx: "automatic",
-      production: true,
-      splitting: false,
-    },
-    diagnostics: [],
-    status: "blocked",
-    outputs: [],
-    reason: "Fixture build is blocked.",
+test("Pack acceptance summarizes the build and discloses files without hiding errors", async () => {
+  const initial = withBuiltCandidate(makeSnapshot("workspace-build-summary", 2));
+  assert.ok(initial.build?.status === "succeeded");
+  const [file] = initial.build.outputs;
+  assert.ok(file);
+  const build: NonNullable<PackWorkspaceSnapshotV1["build"]> = {
+    ...initial.build,
+    outputs: [
+      { ...file, byteCount: 500_000 },
+      { ...file, path: "dist/controls.js", byteCount: 112_000 },
+    ],
+  };
+  const mounted = createMounted({
+    getPackWorkspace: async () => ({ ...initial, build }),
+    showLegacyAuthoringDetails: false,
   });
-  assert.equal(packCreatorUi.packBuildStatusText(null), "Build has not run.");
-  assert.equal(packCreatorUi.packBuildStatusText(blocked), "Build blocked: Fixture build is blocked.");
+  await flushPromises();
+  const panel = mounted.root.querySelector(".component-pack-acceptance");
+  assert.ok(panel);
+  const disclosure = panel.querySelector("details");
+  assert.ok(disclosure);
+  assert.equal(disclosure.open, false);
+  assert.match(disclosure.querySelector("summary")?.textContent ?? "", /Build succeeded · 2 files · 612 KB.*Show files/u);
+  assert.deepEqual(disclosure.querySelectorAll("li").map((item) => item.children[0]?.textContent),
+    ["dist/overview.js", "dist/controls.js"]);
+
+  mounted.emit({
+    ...initial, revision: initial.revision + 1,
+    build: {
+      schemaVersion: 1, binding: build.binding, runtime: build.runtime, options: build.options,
+      status: "failed", outputs: [], reason: "Fix the build errors.",
+      diagnostics: [
+        { severity: "error", message: "Invalid expression.", path: "src/overview.tsx", line: 2, column: 0 },
+        { severity: "warning", message: "Unused style.", path: null, line: null, column: null },
+      ],
+    },
+  });
+  const failed = mounted.root.querySelector(".component-pack-acceptance");
+  assert.ok(failed);
+  assert.match(failed.querySelector("summary")?.textContent ?? "", /Build failed · 1 error · 1 warning/u);
+  assert.equal(failed.querySelector(".pack-notice-error")?.textContent, "Fix the build errors.");
+  assert.match(failed.querySelector("details")?.textContent ?? "", /Error: Invalid expression\. \(src\/overview\.tsx:2:0\)/u);
+  mounted.dispose();
 });
 
 test("New Pack starts a Chat intake without a blocking product or surface form", async () => {
@@ -5221,6 +5236,14 @@ test("the Pack editor does not present test browser sources as product reference
 });
 
 test("capture setup shows accepted Chat values and saves Canvas edits", async (t) => {
+  const [packCreatorSource, componentEditorSource] = await Promise.all([
+    readFile("src/renderer/pack-creator.ts", "utf8"),
+    readFile("src/renderer/component-pack-editor/editor.ts", "utf8"),
+  ]);
+  assert.equal(
+    `${packCreatorSource}\n${componentEditorSource}`.match(/pack-capture-group-text/g)?.length,
+    4,
+  );
   const snapshot = makeSnapshot("workspace-capture-state", 2, null);
   snapshot.brief.sourceIds = ["reference-ui"];
   let chatState = makeCaptureChatState(snapshot);
@@ -5683,10 +5706,20 @@ test("an accepted Pack saves its exact identity to a cue before opening the matc
   });
   await flushPromises();
 
+  const primaryActions = () => mounted.root.querySelector(".component-pack-acceptance")?.querySelectorAll("button")
+    .filter((button) => button.dataset.appearance === "primary")
+    .map((button) => button.textContent);
+  assert.deepEqual(primaryActions(), ["Validate candidate"]);
   findButton(mounted.root, "Review Pack acceptance").click();
   await flushPromises();
+  assert.deepEqual(primaryActions(), ["Accept this exact Pack version"]);
+  assert.equal(findButton(mounted.root, "Validate candidate").dataset.appearance, "secondary");
+  assert.match(mounted.root.querySelector(".component-pack-acceptance")?.textContent ?? "",
+    /Passing.*Ready to accept version 0\.1\.0/u);
   findButton(mounted.root, "Accept this exact Pack version").click();
   await flushPromises();
+  assert.deepEqual(primaryActions(), ["Validate candidate"]);
+  assert.match(mounted.root.querySelector(".component-pack-acceptance")?.textContent ?? "", /Accepted version 0\.1\.0/u);
   assert.deepEqual(libraryChanges, ["accepted"]);
   findButton(mounted.root, "Save Pack reference to cue").click();
   await flushPromises();
@@ -5712,6 +5745,139 @@ test("an accepted Pack saves its exact identity to a cue before opening the matc
   findButton(mounted.root, "Close preview").click();
   await flushPromises();
   assert.match(mounted.root.textContent, /Pack component preview closed\./);
+  mounted.dispose();
+});
+
+test("component Pack screen validates the candidate with the selected model", async () => {
+  const initial = withBuiltCandidate(makeSnapshot("workspace-validate", 2, null));
+  const preview = makeAcceptancePreview(initial, {
+    workspaceId: initial.workspaceId,
+    expectedWorkspaceRevision: initial.revision,
+    requestId: null,
+    candidateId: initial.candidate!.candidateId,
+    expectedCandidateRevision: initial.candidate!.revision,
+    candidateHash: initial.candidate!.contentHash,
+    browserEpoch: null,
+  });
+  preview.canAccept = false;
+  preview.blockers = [
+    "isolation: No native isolation acceptance runner is available.",
+    "Version check: Save the Pack draft.",
+  ];
+  const review = deferred<PackLibraryAcceptancePreviewV1>();
+  const commands: PackCreatorCommandV1[] = [];
+  const mounted = createMounted({
+    getPackWorkspace: async () => initial,
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      selectedModelId: "model-live",
+      models: [{
+        id: "model-live",
+        name: "Model live",
+        vendorGroup: "Other",
+        supportsReasoningEffort: false,
+        supportedReasoningEfforts: [],
+      }],
+    }),
+    showLegacyAuthoringDetails: false,
+    sendPackCreatorCommand: async (command) => {
+      commands.push(command);
+      return initial;
+    },
+    getPackLibraryAcceptanceData: () => review.promise,
+  });
+  await flushPromises();
+  assert.match(mounted.root.querySelector(".component-pack-acceptance")?.textContent ?? "", /Not run.*Acceptance review/u);
+  findButton(mounted.root, "Validate candidate").click();
+  assert.match(mounted.root.querySelector(".component-pack-acceptance")?.textContent ?? "", /Validating the Pack candidate/u);
+  await flushPromises();
+  assert.match(mounted.root.querySelector(".component-pack-acceptance")?.textContent ?? "", /Checking Pack acceptance requirements/u);
+  assert.ok(findButton(mounted.root, "Validate candidate").disabled);
+  review.resolve(preview);
+  await flushPromises();
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0]?.kind, "validate-candidate");
+  if (commands[0]?.kind === "validate-candidate") {
+    assert.equal(commands[0].modelId, "model-live");
+  }
+  const checks = mounted.root.querySelector(".component-pack-acceptance")?.querySelectorAll("li")
+    .filter((row) => row.querySelector(".component-pack-badge"));
+  assert.deepEqual(checks?.map((row) => row.querySelector(".component-pack-badge")?.textContent), ["Blocked", "Blocked"]);
+  assert.equal(checks?.[0]?.querySelector("strong")?.textContent, "Isolation");
+  assert.equal(checks?.[0]?.querySelector(".pack-acceptance-detail")?.textContent, "No native isolation acceptance runner is available.");
+  assert.equal(checks?.[1]?.querySelector("strong")?.textContent, "Requirement");
+  assert.equal(checks?.[1]?.querySelector(".pack-acceptance-detail")?.textContent, "Version check: Save the Pack draft.");
+  assert.equal(findButton(mounted.root, "Validate candidate").dataset.appearance, "primary");
+  assert.ok(findButton(mounted.root, "Review Pack acceptance"));
+  mounted.dispose();
+});
+
+test("Pack acceptance errors and reload stay with the acceptance actions", async () => {
+  const initial = withBuiltCandidate(makeSnapshot("workspace-acceptance-errors", 2));
+  let sharedNotice = "";
+  let reloads = 0;
+  let failReview = true;
+  let failReload = false;
+  const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready", ready: true, message: "", selectedModelId: "model-live",
+      models: [{
+        id: "model-live", name: "Model live", vendorGroup: "Other",
+        supportsReasoningEffort: false, supportedReasoningEfforts: [],
+      }],
+    }),
+    getPackWorkspace: async () => {
+      reloads++;
+      if (failReload) throw new Error("Cannot reload the workspace.");
+      return initial;
+    },
+    getPackLibraryAcceptanceData: async (binding) => {
+      if (failReview) throw new Error("Cannot review acceptance.");
+      return makeAcceptancePreview(initial, binding);
+    },
+    sendPackCreatorCommand: async () => { throw new Error("Cannot validate the candidate."); },
+    acceptPackLibrary: async () => { throw new Error("Cannot accept this version."); },
+    setWorkspaceNotice: (content) => { sharedNotice = content?.textContent ?? ""; },
+    showLegacyAuthoringDetails: false,
+  });
+  await flushPromises();
+  const checkInlineError = (text: string) => {
+    const panel = mounted.root.querySelector(".component-pack-acceptance");
+    assert.ok(panel);
+    const error = panel.querySelector(".pack-notice-error");
+    assert.equal(error?.textContent, text);
+    assert.equal(error?.getAttribute("role"), "alert");
+    assert.equal(sharedNotice, "");
+    const reload = findButton(panel, "Reload workspace state");
+    assert.equal(reload.dataset.packFocus, "refresh-workspace");
+    return reload;
+  };
+
+  findButton(mounted.root, "Validate candidate").click();
+  await flushPromises();
+  const reload = checkInlineError("Cannot validate the candidate.");
+  reload.click();
+  await flushPromises();
+  assert.equal(reloads, 2);
+  assert.match(mounted.root.querySelector(".component-pack-acceptance")?.textContent ?? "", /Workspace state refreshed/u);
+
+  findButton(mounted.root, "Review Pack acceptance").click();
+  await flushPromises();
+  checkInlineError("Cannot review acceptance.");
+  failReview = false;
+  findButton(mounted.root, "Review Pack acceptance").click();
+  await flushPromises();
+  findButton(mounted.root, "Accept this exact Pack version").click();
+  await flushPromises();
+  checkInlineError("Cannot accept this version.");
+
+  failReload = true;
+  findButton(mounted.root, "Refresh").click();
+  await flushPromises();
+  assert.match(sharedNotice, /Cannot reload the workspace\..*Reload workspace state/u);
+  assert.equal(mounted.root.querySelector(".component-pack-acceptance")?.querySelector(".pack-notice-error"), null);
   mounted.dispose();
 });
 

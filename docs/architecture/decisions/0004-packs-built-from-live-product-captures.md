@@ -54,6 +54,11 @@ Decision drivers:
    permitted existing surface code/assets can seed a candidate, but do not
    replace current product evidence or acceptance.
 
+For Component Pack acceptance, a screenshot-only check would reduce capture
+work but lose the reviewed structure and style evidence. Keep all six checks.
+Save the three representations together and verify that they describe the
+same observation.
+
 ## Decision
 
 Choose option 4. Each product pack contains shell components and primitives,
@@ -111,6 +116,35 @@ Pack-owned evidence remains separate from project References;
 the [production reference workflow](../../specs/demo-authoring-pipeline.md#references-in-demo-production-proposed)
 owns purposeful selection, traceability, refresh and invalidation.
 
+### Component Pack acceptance amendment — Proposed
+
+Keep schema, build, controls, evidence, fidelity, and isolation as separate
+checks. Main binds each reviewed screenshot, DOM, and styles group to one
+observation and one product build identity. The
+[Pack format](../../specs/product-pack-format.md#component-pack-format-3-evidence--proposed)
+stores sanitized metadata. The capture payloads stay local. Use the
+[product build identity rule](../../specs/product-packs.md#product-build-identity--proposed)
+for a site ID or a session fingerprint. The fingerprint includes the observed
+document, script, and stylesheet response hashes. Main keeps the session with
+the draft and freezes its inventory before validation. A new capture
+invalidates the frozen fingerprint and its bound results. Do not treat a page
+hash as a release ID.
+
+Wire the native runner from `app.ts` through `PackCreatorWorkspaceService`.
+Use the worker and renderer boundary in [ADR 0017](./0017-isolated-pack-preview-helper.md).
+Bind the actual worker result, preview readiness, and confirmed cleanup to
+the build hash. A non-isolated result does not pass.
+
+Use one [acceptance workflow](../../specs/product-packs.md#component-pack-acceptance-workflow--proposed)
+for the Pack screen and Autopilot. Main validates and saves the candidate
+before running the consumer smoke test on the buildable saved kit under
+[ADR 0046](./0046-verify-component-pack-usability-before-completion.md).
+Evidence and isolation findings block acceptance, not the smoke test.
+Main checks the current binding and saved package hash again before the
+library write. Require all six checks and a passing smoke result for that
+exact saved package. The author controls acceptance through the Pack screen
+or through their Autopilot choice.
+
 ## Consequences
 
 - Fidelity is measured, not judged, and a pack shows when the real product
@@ -123,6 +157,9 @@ owns purposeful selection, traceability, refresh and invalidation.
   author review stays necessary.
 - A source revision or product change makes dependent fidelity evidence
   stale; acceptance is hash-bound and must be refreshed for a new version.
+- The proposed amendment keeps capture payloads available for local review
+  and excludes them from distribution. It requires a new capture when the
+  saved evidence cannot establish a complete, reviewed group.
 - Scenario narration, names, metrics and outcomes stay edition-owned. Pack
   test fixtures are labelled test data, not inferred product facts.
 - Pipeline owns Pack creation; Experience contributes the standalone workspace.
@@ -141,3 +178,4 @@ owns purposeful selection, traceability, refresh and invalidation.
 - [ADR 0005: Capture live references with an app-owned browser profile](./0005-app-owned-capture-browser-profile.md)
 - [ADR 0014: Authenticated reference capture](./0014-authenticated-reference-capture.md)
 - [ADR 0017: Show an isolated interactive Pack gallery](./0017-isolated-pack-preview-helper.md)
+- [ADR 0046: Verify Component Pack usability before completion](./0046-verify-component-pack-usability-before-completion.md)

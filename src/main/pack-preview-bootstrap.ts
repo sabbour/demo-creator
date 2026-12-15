@@ -49,9 +49,14 @@ declare global {
 async function startPackPreview(): Promise<void> {
   const bridge = window.packPreviewBridge;
   const config = window.packPreviewConfig;
-  if (!bridge || !config ||
-      config.entryPath !== `build/${config.componentId}.js` ||
-      !/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(config.componentId)) {
+  if (!bridge || !config) {
+    throw new Error("The Pack preview bootstrap data is invalid.");
+  }
+  const validComponentId = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(config.componentId);
+  const validEntryPath = config.consumerExample
+    ? /^build\/pattern-[A-Za-z][A-Za-z0-9._-]*\.js$/u.test(config.entryPath)
+    : config.entryPath === `build/${config.componentId}.js`;
+  if (!validComponentId || !validEntryPath) {
     throw new Error("The Pack preview bootstrap data is invalid.");
   }
   const moduleUrl = new URL(
@@ -73,6 +78,7 @@ async function startPackPreview(): Promise<void> {
       componentFixtures: Record<string, unknown>,
       profileId?: string,
       stateId?: string,
+      componentId?: string,
     ) => void;
   };
   if (config.consumerExample) {
@@ -86,6 +92,7 @@ async function startPackPreview(): Promise<void> {
       config.consumerExample.componentFixtures,
       config.consumerExample.profileId,
       config.consumerExample.stateId,
+      config.componentId,
     );
     unsubscribe();
     return;

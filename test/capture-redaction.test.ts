@@ -571,6 +571,17 @@ test("multi-line tenant labels, *.onmicrosoft.com domains, and same-site frame a
     }) as string;
     assertClean(snapshotOut, "browser_snapshot");
 
+    await control.approvePackOrigin(ORIGIN, "intake:pack-frame");
+    const navigateTool = control.packTools({ kind: "pack", id: "pack-frame", generation: 1, packScopeKey: "intake:pack-frame" })
+      .find((t) => t.name === "browser_navigate")!;
+    const navOut = await navigateTool.handler!({ url: mainUrl }, {
+      sessionId: "s1",
+      toolCallId: "tc-nav",
+      toolName: "browser_navigate",
+      arguments: { url: mainUrl },
+    }) as string;
+    assertClean(navOut, "browser_navigate");
+
     // 2. Standalone accessibility snapshot with collapsed and multi-line account button labels
     const ariaOut = redactAccessibilitySnapshot({
       title: "Portal - Alex Q. Person | Microsoft",
