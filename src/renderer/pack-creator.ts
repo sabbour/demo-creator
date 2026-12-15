@@ -943,6 +943,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     usedByProjectCount: number;
     scope: "item" | "saved-versions";
   } | null = null;
+  let deletingPackInProgress = false;
   let acceptedPackSummaries = new Map<string, { name: string; kind: string }>();
   let acceptedPackDetails: AcceptedPackBrowserItemV1 | null = null;
   let acceptedPackLoadingId: string | null = null;
@@ -3700,13 +3701,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   ): HTMLElement {
     const control = node("button", undefined, "pack-library-delete");
     control.type = "button";
-    const activeWork = (current?.workspaceId === id && current.request?.status === "generating") ||
-      (iconSnapshot?.workspaceId === id && iconSnapshot.creationTask?.status === "running");
-    control.disabled = Boolean(busy) || Boolean(activeWork);
+    const targetHasActiveWorkspaceWork = Boolean(
+      busy && (current?.workspaceId === id || iconSnapshot?.workspaceId === id),
+    );
+    control.disabled = deletingPackInProgress || targetHasActiveWorkspaceWork;
     control.dataset.packFocus = `delete-pack-${id}`;
     const label = scope === "saved-versions" ? `Delete saved versions of ${name}` : `Delete ${name}`;
     control.setAttribute("aria-label", label);
-    control.title = activeWork ? "Resolve or stop active work before deleting this Pack." : label;
+    control.title = label;
     control.append(fluentIcon("delete", "pack-sheet-glyph"));
     control.addEventListener("click", () => {
       deletingPackId = { id, name, usedByProjectCount, scope };
@@ -3730,7 +3732,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     const actions = node("div", undefined, "pack-library-delete-actions");
     const remove = actionButton("Delete", () => { void deletePack(deletingPackId!); }, {
-      disabled: Boolean(busy),
+      disabled: deletingPackInProgress,
       focusKey: `confirm-delete-pack-${id}`,
     });
     remove.className = "pack-library-delete-danger";
@@ -3743,8 +3745,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   async function deletePack(target: { id: string; name: string; usedByProjectCount: number }): Promise<void> {
-    if (busy) return;
-    busy = `Deleting ${target.name}…`;
+    if (deletingPackInProgress ||
+        (busy && (current?.workspaceId === target.id || iconSnapshot?.workspaceId === target.id))) return;
+    deletingPackInProgress = true;
     setNotice("");
     render();
     try {
@@ -3773,7 +3776,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     } catch (error) {
       setNotice(errorText(error), true);
     } finally {
-      busy = "";
+      deletingPackInProgress = false;
       render();
     }
   }

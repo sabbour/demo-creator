@@ -373,6 +373,7 @@ interface BrowserSessionRecord {
   overlayEpoch: number;
   driverPausedForOverlay: boolean;
   pendingCaptures: Set<Promise<ReferenceBrowserCapture>>;
+  pendingBackgroundCaptures: Set<Promise<ReferenceBrowserCapture>>;
   inputGateEstablished: boolean;
   closed: boolean;
   hostCloseAcknowledged: boolean;
@@ -951,6 +952,7 @@ export class ReferenceBrowserController {
       overlayEpoch: 0,
       driverPausedForOverlay: false,
       pendingCaptures: new Set(),
+      pendingBackgroundCaptures: new Set(),
       inputGateEstablished: false,
       closed: false,
       hostCloseAcknowledged: false,
@@ -2822,9 +2824,11 @@ export class ReferenceBrowserController {
           (!host.cancelPopupCreation || !await withDeadline(
             host.cancelPopupCreation(), operationDeadlineMs, "The sign-in window did not close in time."
           ))) throw new Error("The sign-in window could not be closed.");
-      await withDeadline(this.drainPendingCaptures(session), operationDeadlineMs,
+      await withDeadline(
+        this.drainPendingCaptures(session, this.isPackBackgroundEligible(session)),
+        operationDeadlineMs,
         "The browser overlay handoff timed out.");
-      if (session.driver) {
+      if (session.driver && !this.isPackBackgroundEligible(session)) {
         await withDeadline(session.driver.drain(), operationDeadlineMs,
           "The browser overlay handoff timed out.");
       }
@@ -2936,6 +2940,7 @@ export class ReferenceBrowserController {
       true
     );
     session.pendingCaptures.add(operation);
+    if (background) session.pendingBackgroundCaptures.add(operation);
     try {
       const capture = await operation;
       if (this.windows.get(window.id) !== session.browserId ||
@@ -2956,6 +2961,7 @@ export class ReferenceBrowserController {
       };
     } finally {
       session.pendingCaptures.delete(operation);
+      session.pendingBackgroundCaptures.delete(operation);
     }
   }
 
@@ -3693,10 +3699,13 @@ export class ReferenceBrowserController {
   ): boolean {
     const visibleOk = (allowBackground && this.isPackBackgroundEligible(session)) ||
       (!session.overlayLatchHeld && !session.overlayHidden && session.visible);
+    const overlayCurrent = allowBackground && this.isPackBackgroundEligible(session)
+      ? true
+      : session.overlayEpoch === overlayEpoch;
     return !session.closed &&
       session.generation === generation &&
       session.controlEpoch === controlEpoch &&
-      session.overlayEpoch === overlayEpoch &&
+      overlayCurrent &&
       visibleOk &&
       this.isCurrent(session);
   }
@@ -3716,8 +3725,14 @@ export class ReferenceBrowserController {
     assertNativeReady(requireHost(session).state());
   }
 
-  private async drainPendingCaptures(session: BrowserSessionRecord): Promise<void> {
-    await Promise.all([...session.pendingCaptures].map((capture) =>
+  private async drainPendingCaptures(
+    session: BrowserSessionRecord,
+    preserveBackgroundCaptures = false,
+  ): Promise<void> {
+    await Promise.all([...session.pendingCaptures]
+      .filter((capture) =>
+        !preserveBackgroundCaptures || !session.pendingBackgroundCaptures.has(capture))
+      .map((capture) =>
       capture.then(() => undefined, () => undefined)
     ));
   }

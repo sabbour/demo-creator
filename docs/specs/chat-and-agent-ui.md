@@ -720,6 +720,53 @@ conversation. The next turn follows the existing Send and approval rules.
 See [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-chat-control-and-activity--proposed)
 for the implementation plan.
 
+### Pack Chat steering during a run — Proposed
+
+The author can send a short correction to a running Pack workspace request
+without stopping it. Today the composer is disabled during a Pack Chat
+request, `#chat-send` becomes Stop, and Main rejects a second request with
+"A Pack Chat request is already running." This amendment changes only Pack
+Chat in a Pack workspace (`pack-workspace`). Pack setup, Story Chat, Welcome
+Chat, and Resource Chat keep CHAT-74 unchanged.
+
+The bundled Copilot SDK supports this delivery. `MessageOptions.mode`
+`"immediate"` injects a message into the in-flight run. The runtime reports
+it on the `user.message` event with `delivery: "steering"` and echoes the
+send's `clientTurnId`. A steering message that arrives after the current
+model request is promoted to a follow-up run with the same schema and
+originating message ID. The SDK rejects a schema on an immediate message.
+
+- **CHAT-111 — Steer a running Pack Chat request.** While a Pack workspace
+  request runs, keep the composer enabled. Show **Send** and a separate
+  **Stop** control in the composer. **Stop** keeps its CHAT-74 label,
+  behavior, and position as the only Stop control. **Send** with text
+  steers the running request; it never starts a second request.
+  - **Bind to the exact request.** Main admits a steering message only for
+    the current request ID, owner (Pack and workspace binding), and window.
+    If that request ended, stopped, or changed owner before Main hands the
+    message to the SDK, reject it and keep the text in the composer.
+  - **Send only the typed text.** A steering message carries the author's
+    text and no attachments, Canvas state, slash commands, or schema. It
+    goes to the same session, agent, model, and tools as the running
+    request, under that request's existing outbound disclosure.
+  - **Grant nothing.** Steering text does not approve, deny, or answer a
+    pending card, site access, download, change set, or tool permission.
+    Pending cards stay pending. A Canvas edit paused under the Accepted
+    **Wait for my Send** rule stays paused; a steering message is not that
+    Send.
+  - **Do not interrupt capture.** Steering does not abort the request or an
+    in-flight tool call. A capture that started before steering finishes
+    under its existing owner, stale-write, masking, and review checks.
+  - **Supersede queued browser actions.** After Main admits a steering
+    message and until the runtime reports it consumed, Main rejects each
+    browser action or capture from that request that has not started. The
+    tool result tells the agent the author steered the request. Main never
+    holds these calls, so the run reaches the next model request and
+    consumes the message. Calls made after consumption follow normal rules.
+  - **Show the message once.** Add the message to the transcript when Main
+    admits it, marked as sent during the run. Do not replay it as a new
+    request after the run ends.
+
 ### CHAT-82 — Show sandbox execution in the tool call log
 
 **Status:** Proposed. **Implementation owner:** Pipeline, from the worker
@@ -5859,6 +5906,17 @@ policy changes.
 | Agents open independent live target browsers (CHAT-77). | Send Pack and Demo requests with and without URLs. Assert the same browser tool names are disclosed and each open binds a native host to the current owner. Verify that a Demo target opens on screen and that an eligible Pack target opens without changing the view. Switch tabs and verify each page's input and identity. Verify owner and generation checks reject stale tools and all hosts close with the workspace. Exercise agent tools and keyboard-accessible author controls. | Planned |
 | Both agents use one Canvas tool contract (CHAT-77). | Inspect Demo single-edition and Pack intake, component, icon, and candidate sessions. Assert the same three Canvas tool names and outer schemas. List valid actions, read current state, invoke an immediate action, reject stale revisions and another owner, and assert approval-gated actions return pending without an effect. Check tool events in the existing activity stream. | Planned |
 
+### Pack Chat steering — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Send steers a running Pack workspace request and Stop stays available (CHAT-111). | Start a Pack workspace request that captures evidence. Type text and press **Send**. Assert one SDK send with `mode: "immediate"`, no schema, and no attachments, and no second request. Assert **Stop** is visible and stops the request. In Pack setup and Story Chat, assert CHAT-74 behavior is unchanged. | Planned |
+| Steering binds to the exact request and owner (CHAT-111). | Stop the request, switch Packs, or delete the Pack between typing and Send. Assert Main rejects the message, sends nothing to the SDK, and keeps the text in the composer. Deliver a steering message whose request ID or owner is stale and assert no transcript or activity change on another request. | Planned |
+| Steering does not interrupt an in-flight capture (CHAT-111). | Hold a `pack_capture_evidence` call in progress, then steer. Assert the capture is not aborted, finishes under its original owner, and keeps masking and review. | Planned |
+| Queued browser actions do not run ahead of steering (CHAT-111). | Queue two browser actions from one model response. Start the first, then steer. Assert the second never starts and returns a steering result to the agent. Assert the run reaches the next model request and the `user.message` event reports `delivery: "steering"` with the sent `clientTurnId`. Assert a browser action requested after consumption runs normally. | Planned |
+| Steering grants nothing (CHAT-111). | Leave a site-access card, a download, and a paused Canvas edit pending. Steer with text such as "approve it". Assert all three stay pending and no protected action runs. | Planned |
+| A late steering message stays in the same request (CHAT-111). | Steer while the final model request completes. Assert the follow-up run keeps the original schema and request ID, the transcript shows the message once, and no new request starts after the run ends. | Planned |
+
 ### Product-wide interaction contract — all checks Planned
 
 | Criterion | How to verify | State or evidence |
@@ -6297,6 +6355,12 @@ requires an explicit reviewed catalog revision and compatibility fixtures;
 never silently enable a component or action that a newer model emits.
 
 ## Open questions and decisions
+
+- **Pack Chat steering controls (CHAT-111) — product owner:** Choose the
+  composer layout. Recommended: **Send** stays `#chat-send` and **Stop**
+  becomes a separate composer button during a Pack workspace request. The
+  alternative, one button that shows **Send** when text is present and
+  **Stop** when empty, hides Stop while the author types.
 
 - **Custom-model compatibility (CHAT-103 through CHAT-106):** The runtime
   implementer will verify provider routes and session

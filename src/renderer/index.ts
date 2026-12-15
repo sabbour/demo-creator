@@ -2535,14 +2535,10 @@ function appendSidebarPackRows(packsList: HTMLElement, packRows: SidebarPackRow[
       const preview = renderPackListPreview(row.previewIcons);
       if (preview) rowControl.classList.add("pack-nav-heading-has-preview");
       rowControl.append(...(preview ? [preview] : []), open);
-      const packOwner = directorProjection?.owners.find((owner) =>
-        owner.kind === "pack" && (owner.id === row.packId ||
-          row.drafts.some((draft) => owner.id === draft.item.workspaceId)));
-      const packRunning = packOwner?.state === "running" || packOwner?.state === "needs-you";
       const menu = fluentDocumentMenu(`Actions for ${row.name}`, [{
-        label: packRunning ? "Delete unavailable while work is active" : "Delete Pack",
+        label: "Delete Pack",
         iconName: "delete",
-        ...(packRunning || !navigationReady ? { disabled: true } : {}),
+        ...(!navigationReady ? { disabled: true } : {}),
         onClick: () => { void deleteDirectorPack(row); },
       }]);
       menu.classList.add("project-row-menu");
@@ -2564,15 +2560,7 @@ function appendSidebarPackRows(packsList: HTMLElement, packRows: SidebarPackRow[
 }
 
 async function deleteDirectorPack(row: SidebarPackRow): Promise<void> {
-  const owner = directorProjection?.owners.find((item) =>
-    item.kind === "pack" && (item.id === row.packId ||
-      row.drafts.some((draft) => item.id === draft.item.workspaceId)));
-  if (owner && (owner.state === "running" || owner.state === "needs-you")) {
-    setNotice("Resolve or stop this Pack's active work before deleting it.", true);
-    return;
-  }
   if (!packScreen) await openPackWorkspace();
-  await disposePackCreator?.openList();
   const draft = row.drafts[0];
   const accepted = row.accepted.reduce((count, record) =>
     Math.max(count, record.usedByProjectCount ?? 0), 0);

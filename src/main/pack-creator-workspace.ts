@@ -1597,6 +1597,7 @@ export interface PackCreatorWorkspaceOptions {
 }
 
 export class PackCreatorWorkspaceService {
+  private readonly deletingPackIds = new Set<string>();
   private readonly openWorkspaces = new WeakMap<ReferenceBrowserWindow, OpenPackWorkspace>();
   private readonly workspacesById = new Map<string, {
     window: ReferenceBrowserWindow;
@@ -7852,26 +7853,54 @@ export class PackCreatorWorkspaceService {
         savedDependents.map((item) =>
           `${item.packId}@${item.version} pins ${id}@${item.dependencyVersion}`).join(", ") + ".");
     }
+    this.deletingPackIds.add(id);
     const componentOpen = this.workspacesById.get(id);
-    if (componentOpen) this.close(componentOpen.window);
-    const active = this.activePackChatRequests.get(window);
-    if (active?.review.binding.workspaceId === id) active.controller.abort();
-    this.options.downloadSources?.cancelActiveForPack(id);
-    const iconCollections = this.options.getIconCollections?.();
-    const [componentDeleted, iconDeleted, libraryDeleted] = await Promise.all([
-      this.options.store.delete(id),
-      iconCollections?.delete(window, id) ?? Promise.resolve(false),
-      this.options.library?.delete(id) ?? Promise.resolve(0),
-      this.options.downloadSources?.deletePack(id) ?? Promise.resolve(),
-    ]);
-    await Promise.all([
-      this.options.forgetPackSiteApprovals?.(`pack:${id}`),
-      this.options.forgetPackSiteApprovals?.(`intake:${id}`),
-    ]);
-    if (this.options.browserOwners.getBinding(window)?.workspaceId === id) {
-      this.options.browserOwners.clear(window);
+    if (componentOpen) {
+      const creation = this.creationTasks.get(componentOpen.window);
+      if (creation?.workspace === componentOpen.workspace) {
+        creation.controller.abort();
+        this.creationTasks.delete(componentOpen.window);
+      }
+      this.close(componentOpen.window, undefined, true);
     }
-    return componentDeleted || iconDeleted || libraryDeleted > 0;
+    for (const [activeWindow, active] of this.activePackChatRequests) {
+      if (active.review.binding.workspaceId !== id) continue;
+      active.controller.abort();
+      this.componentContinuations.get(activeWindow) &&
+        (this.componentContinuations.get(activeWindow)!.stopped = true);
+      this.activePackChatRequests.delete(activeWindow);
+      this.publishActivePackChatRequest(activeWindow);
+      this.clearPreparedPackChat(active);
+      this.clearPackChatToolStatus(activeWindow);
+      this.clearPendingBrowserCaptures(activeWindow);
+    }
+    const intake = this.packIntakes.get(window);
+    if (intake?.intakeId === id) {
+      this.activePackIntakeRequests.get(window)?.controller.abort();
+      this.clearPackIntake(window);
+    }
+    this.options.downloadSources?.cancelActiveForPack(id);
+    void packCaptureCoordinator.stop(`pack:${id}`).catch(() => undefined);
+    const iconCollections = this.options.getIconCollections?.();
+    try {
+      const [componentDeleted, iconDeleted, libraryDeleted] = await Promise.all([
+        this.options.store.delete(id),
+        iconCollections?.delete(window, id) ?? Promise.resolve(false),
+        this.options.library?.delete(id) ?? Promise.resolve(0),
+        this.options.downloadSources?.deletePack(id) ?? Promise.resolve(),
+      ]);
+      await Promise.all([
+        this.options.forgetPackSiteApprovals?.(`pack:${id}`),
+        this.options.forgetPackSiteApprovals?.(`intake:${id}`),
+      ]);
+      if (this.options.browserOwners.getBinding(window)?.workspaceId === id) {
+        this.options.browserOwners.clear(window);
+      }
+      return componentDeleted || iconDeleted || libraryDeleted > 0;
+    } catch (error) {
+      this.deletingPackIds.delete(id);
+      throw error;
+    }
   }
 
   async loadAcceptedPack(packId: string, version: string): Promise<AcceptedPackBrowserItemV1 | null> {
@@ -10693,6 +10722,9 @@ export class PackCreatorWorkspaceService {
     workspaceId: string,
     update: (state: PackChatStateV1) => PackChatStateV1,
   ): Promise<PackChatStateV1> {
+    if (this.deletingPackIds.has(workspaceId)) {
+      throw new Error("This Pack is being deleted.");
+    }
     const previous = this.packChatMutations.get(window) ?? Promise.resolve();
     let result: PackChatStateV1 | undefined;
     const operation = previous.then(async () => {
