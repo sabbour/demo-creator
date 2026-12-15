@@ -1319,12 +1319,6 @@ summary.pack-acceptance-build-summary {
   border-top: 1px solid var(--colorNeutralStroke2);
 }
 
-.pack-capture-group-text {
-  max-height: 240px;
-  overflow: auto;
-  white-space: pre;
-}
-
 .pack-capture-review > h3,
 .pack-capture-review > p {
   margin: 0;

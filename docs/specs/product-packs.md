@@ -627,8 +627,9 @@ reader for bounded page regions. If a read is truncated or the observation
 changes between reads, show the affected region, state, and profile as an
 evidence gap. Do not save a passing group from that attempt.
 
-The author reviews the three representations together. Show the redacted DOM
-and styles along with the masked screenshot. Approving the screenshot alone
+The author reviews the three representations together. Show the captured page
+text and element and style-set counts with the masked screenshot. Raw DOM and
+style data stay local and are not shown. Approving the screenshot alone
 does not approve either text payload. Shared validation requires a reviewed
 group for each required case and profile. It does not combine receipts from
 different groups. Keep capture payloads local. See the

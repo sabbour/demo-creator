@@ -50,6 +50,7 @@ import { fluentButton, fluentIcon, fluentStaticIcon } from "./fluent.js";
 import { createPackPreviewSettingsControl, renderPackPreview } from "./pack-preview.js";
 import { renderPackListPreview } from "./pack-list-preview.js";
 import { rendererErrorText as errorText } from "./renderer-error-text.js";
+import { summarizePackCaptureGroup } from "./pack-capture-group-summary.js";
 
 export const PACK_ICON_THUMBNAIL_IN_FLIGHT_LIMIT = 4;
 
@@ -921,6 +922,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let captureRedactions: Array<{ x: number; y: number; width: number; height: number }> = [];
   let captureRedactionMode = false;
   let captureContentReviewed = false;
+  let captureGroupTextReviewed = false;
   let captureAllowModelContext = false;
   let sendDisclosure: PackSendDisclosureV1 | null = null;
   let sendApprovalChecked = false;
@@ -1163,6 +1165,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     captureRedactions = [];
     captureRedactionMode = false;
     captureContentReviewed = false;
+    captureGroupTextReviewed = false;
     sendDisclosure = null;
     sendApprovalChecked = false;
     acceptancePreview = null;
@@ -2355,6 +2358,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       capturePreview?.bytes.fill(0);
       capturePreview = null;
       captureContentReviewed = false;
+      captureGroupTextReviewed = false;
       sendDisclosure = null;
       sendApprovalChecked = false;
       disclosureHasUnsupportedEvidence = false;
@@ -2487,6 +2491,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       captureRedactions = [];
       captureRedactionMode = false;
       captureContentReviewed = false;
+      captureGroupTextReviewed = false;
       setNotice("Review the captured page and confirm that it needs no redaction.");
     } catch (error) {
       if (operationIsCurrent(token)) setNotice(errorText(error), true);
@@ -2507,6 +2512,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     captureRedactions = [];
     captureRedactionMode = false;
     captureContentReviewed = false;
+    captureGroupTextReviewed = false;
     busy = "Discarding capture…";
     setNotice("");
     render();
@@ -2584,6 +2590,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       render();
       return;
     }
+    if ((capturePreview.domPreview !== undefined ||
+         capturePreview.stylesPreview !== undefined) &&
+        !captureGroupTextReviewed) {
+      setNotice("The captured page text cannot be shown. Capture the page again.", true);
+      render();
+      return;
+    }
     const token = operation();
     busy = "Saving reviewed capture…";
     setNotice("");
@@ -2601,7 +2614,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         redaction: redactedBytes ? "reviewed" : "not-required",
         ...(redactedBytes ? { redactedBytes } : {}),
         allowModelContext: captureAllowModelContext,
-        ...(capturePreview.domPreview !== undefined && capturePreview.stylesPreview !== undefined
+        ...(captureGroupTextReviewed
           ? { groupTextReviewed: true }
           : {}),
       });
@@ -2611,6 +2624,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       captureRedactions = [];
       captureRedactionMode = false;
       captureContentReviewed = false;
+      captureGroupTextReviewed = false;
       evidenceItems = await options.api.listPackEvidence();
       if (!operationIsCurrent(token)) return;
       setNotice(`Evidence added for ${item.receipt.locator.kind === "public-url" ? item.receipt.locator.value : "the selected reference"}. Select it below when ready.`);
@@ -6172,20 +6186,37 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         if (capturePreview.captureGroupGap) {
           capture.append(node("p", capturePreview.captureGroupGap, "pack-notice-warning"));
         }
+        captureGroupTextReviewed = false;
         if (capturePreview.domPreview !== undefined && capturePreview.stylesPreview !== undefined) {
-          const groupDetails = node("details");
-          groupDetails.open = true;
-          groupDetails.append(node("summary", "Redacted DOM and computed styles"));
-          const domPre = node("pre", undefined, "pack-capture-group-text");
-          domPre.tabIndex = 0;
-          domPre.setAttribute("aria-label", "Redacted DOM");
-          domPre.textContent = capturePreview.domPreview;
-          const stylesPre = node("pre", undefined, "pack-capture-group-text");
-          stylesPre.tabIndex = 0;
-          stylesPre.setAttribute("aria-label", "Computed styles");
-          stylesPre.textContent = capturePreview.stylesPreview;
-          groupDetails.append(domPre, stylesPre);
-          capture.append(groupDetails);
+          const summary = summarizePackCaptureGroup(
+            capturePreview.domPreview,
+            capturePreview.stylesPreview,
+          );
+          capture.append(node("h4", "Captured page text and styles"));
+          if (summary.ok) {
+            const list = node("ul");
+            for (const text of summary.summary.texts) list.append(node("li", text));
+            if (summary.summary.additionalTextCount > 0) {
+              list.append(node(
+                "li",
+                `and ${summary.summary.additionalTextCount} more`,
+              ));
+            }
+            capture.append(list);
+            const counts = [
+              `${summary.summary.elementCount} elements`,
+              `${summary.summary.styleSetCount} style sets`,
+            ];
+            if (summary.summary.replacedValueCount > 0) {
+              counts.push(
+                `${summary.summary.replacedValueCount} values replaced with placeholders`,
+              );
+            }
+            capture.append(node("p", counts.join(" · ")));
+            captureGroupTextReviewed = true;
+          } else {
+            capture.append(node("p", "The captured page text cannot be shown."));
+          }
         }
         capture.append(node(
           "p",
@@ -6216,7 +6247,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         capture.append(reviewActions);
         capture.append(actionButton("Confirm and add evidence", () => { void recordCaptureEvidence(); }, {
           appearance: "primary",
-          disabled: Boolean(busy) || !captureContentReviewed || !masksValid(),
+          disabled: Boolean(busy) || !captureContentReviewed || !masksValid() ||
+            (capturePreview.domPreview !== undefined &&
+              capturePreview.stylesPreview !== undefined &&
+              !captureGroupTextReviewed),
           focusKey: "record-capture-evidence",
         }));
         capture.append(actionButton("Discard capture", () => { void discardBrowserCapture(); }, {

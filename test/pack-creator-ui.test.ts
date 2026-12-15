@@ -41,6 +41,7 @@ import {
 } from "../src/renderer/pack-preview.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 import { shouldCollapsePackChatFailure } from "../src/renderer/pack-chat-request.js";
+import { summarizePackCaptureGroup } from "../src/renderer/pack-capture-group-summary.js";
 
 test("renderer source does not create CSP-blocked inline style attributes", async () => {
   const pending = ["src/renderer"];
@@ -788,6 +789,7 @@ before(async () => {
         };
       }
       if (specifier === "./renderer-error-text.js") return { rendererErrorText };
+      if (specifier === "./pack-capture-group-summary.js") return { summarizePackCaptureGroup };
       if (specifier === "../shared/pack-component-coverage.js") return { componentPackCoverage };
       throw new Error(`Unexpected renderer import: ${specifier}`);
     },
@@ -5240,9 +5242,9 @@ test("capture setup shows accepted Chat values and saves Canvas edits", async (t
     readFile("src/renderer/pack-creator.ts", "utf8"),
     readFile("src/renderer/component-pack-editor/editor.ts", "utf8"),
   ]);
-  assert.equal(
-    `${packCreatorSource}\n${componentEditorSource}`.match(/pack-capture-group-text/g)?.length,
-    4,
+  assert.doesNotMatch(
+    `${packCreatorSource}\n${componentEditorSource}`,
+    /pack-capture-group-text|textContent\s*=\s*decoder\.decode|textContent\s*=\s*capturePreview\.(?:domPreview|stylesPreview)/u,
   );
   const snapshot = makeSnapshot("workspace-capture-state", 2, null);
   snapshot.brief.sourceIds = ["reference-ui"];
@@ -5394,6 +5396,86 @@ test("redaction canvas supports keyboard drawing and rejects undersized masks", 
       },
       bytes: new Uint8Array([1, 2, 3]),
     }),
+  });
+
+  test("capture review shows page text summary instead of raw capture JSON", async (t) => {
+    const browserId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const snapshot = makeSnapshot("workspace-capture-summary", 2, null);
+    snapshot.brief.sourceIds = ["reference-ui"];
+    const chatState = makeCaptureChatState(snapshot);
+    const domPreview = JSON.stringify({
+      schemaVersion: 1,
+      selector: "#page",
+      nodes: [
+        { text: "Account overview", valueReplaced: true },
+        { text: " Account overview " },
+        { text: "Sensitive placeholder" },
+      ],
+    });
+    const stylesPreview = JSON.stringify({
+      schemaVersion: 1,
+      selector: "#page",
+      styles: [{ "font-family": "Segoe UI" }, { color: "rgb(0, 0, 0)" }],
+    });
+    let reviewedGroupText = false;
+    const mounted = createMounted({
+      getPackWorkspace: async () => snapshot,
+      getPackChatState: () => chatState,
+      getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/" }],
+      getPackBrowserId: () => browserId,
+      capturePackBrowserEvidence: async (request) => ({
+        schemaVersion: 1,
+        binding: request.binding,
+        captureId: "capture-summary",
+        referenceId: request.referenceId,
+        surfaceId: request.surfaceId,
+        profileId: request.profileId,
+        stateDescription: request.stateDescription,
+        sha256: "e".repeat(64),
+        capturedAt: "2026-11-07T18:00:00.000Z",
+        width: 100,
+        height: 80,
+        provenance: {
+          kind: "synthetic-browser-fixture",
+          workspaceId: request.binding.workspaceId,
+          workspaceRevision: request.binding.expectedWorkspaceRevision,
+          workspaceGeneration: 1,
+          browserId,
+          browserOwnerGeneration: 1,
+          navigationGeneration: 1,
+          captureContext: {
+            referenceId: request.referenceId,
+            surfaceId: request.surfaceId,
+            profileId: request.profileId,
+            stateDescription: request.stateDescription,
+          },
+          fixtureId: "synthetic-reference",
+        },
+        bytes: new Uint8Array([1, 2, 3]),
+        domPreview,
+        stylesPreview,
+      }),
+      reviewPackBrowserEvidence: async (request) => {
+        reviewedGroupText = request.groupTextReviewed === true;
+        return makeReviewedFixtureEvidence();
+      },
+    });
+    t.after(mounted.dispose);
+    await flushPromises();
+    findButton(mounted.root, "Capture page").click();
+    await flushPromises();
+
+    assert.match(mounted.root.textContent, /Captured page text and styles/u);
+    assert.match(mounted.root.textContent, /Account overview/u);
+    assert.match(mounted.root.textContent, /Sensitive placeholder/u);
+    assert.match(mounted.root.textContent, /3 elements · 2 style sets · 1 values replaced with placeholders/u);
+    assert.doesNotMatch(mounted.root.textContent, /font-family/u);
+    assert.doesNotMatch(mounted.root.textContent, /"styles"/u);
+
+    findButton(mounted.root, "Confirm capture review").click();
+    findButton(mounted.root, "Confirm and add evidence").click();
+    await flushPromises();
+    assert.equal(reviewedGroupText, true);
   });
   t.after(mounted.dispose);
   await flushPromises();

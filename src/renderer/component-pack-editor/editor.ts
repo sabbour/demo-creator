@@ -3,6 +3,7 @@ import type { PackDependencyPinV1 } from "../../shared/packs.js";
 import type { PackDependencyChoiceV1 } from "../../shared/pack-creator-api.js";
 import { packDesignCategories } from "../../shared/pack-component-coverage.js";
 import { fluentIcon, type FluentIconName } from "../fluent.js";
+import { summarizePackCaptureGroup } from "../pack-capture-group-summary.js";
 import {
   componentCategory,
   componentPackEditorModel,
@@ -749,33 +750,53 @@ function renderOverview(
         : null;
       if (domReceipt && stylesReceipt) {
         if (acceptButton) acceptButton.disabled = true;
-        const details = element("details");
-        details.open = true;
-        details.append(element("summary", "", "Redacted DOM and computed styles"));
-        const domPre = document.createElement("pre");
-        const stylesPre = document.createElement("pre");
-        domPre.className = "pack-capture-group-text";
-        domPre.tabIndex = 0;
-        domPre.setAttribute("aria-label", "Redacted DOM");
-        stylesPre.className = "pack-capture-group-text";
-        stylesPre.tabIndex = 0;
-        stylesPre.setAttribute("aria-label", "Computed styles");
-        domPre.textContent = "Loading redacted DOM…";
-        stylesPre.textContent = "Loading computed styles…";
-        details.append(domPre, stylesPre);
-        copy.append(details);
+        const textSummary = element("div");
+        textSummary.append(
+          element("h4", "", "Captured page text and styles"),
+          element("p", "", "Loading captured page text…"),
+        );
+        copy.append(textSummary);
         void Promise.all([
           options.loadEvidence(domReceipt.evidenceId),
           options.loadEvidence(stylesReceipt.evidenceId),
         ]).then(([domLoaded, stylesLoaded]) => {
           const decoder = new TextDecoder("utf-8", { fatal: false });
-          domPre.textContent = decoder.decode(domLoaded.bytes);
-          stylesPre.textContent = decoder.decode(stylesLoaded.bytes);
+          const summary = summarizePackCaptureGroup(
+            decoder.decode(domLoaded.bytes),
+            decoder.decode(stylesLoaded.bytes),
+          );
+          textSummary.replaceChildren(element("h4", "", "Captured page text and styles"));
+          if (!summary.ok) {
+            textSummary.append(element("p", "", "The captured page text cannot be shown."));
+            return;
+          }
+          const list = element("ul");
+          for (const text of summary.summary.texts) list.append(element("li", "", text));
+          if (summary.summary.additionalTextCount > 0) {
+            list.append(element(
+              "li",
+              "",
+              `and ${summary.summary.additionalTextCount} more`,
+            ));
+          }
+          textSummary.append(list);
+          const counts = [
+            `${summary.summary.elementCount} elements`,
+            `${summary.summary.styleSetCount} style sets`,
+          ];
+          if (summary.summary.replacedValueCount > 0) {
+            counts.push(
+              `${summary.summary.replacedValueCount} values replaced with placeholders`,
+            );
+          }
+          textSummary.append(element("p", "", counts.join(" · ")));
           textPayloadsLoaded = true;
           if (acceptButton) acceptButton.disabled = false;
         }).catch(() => {
-          domPre.textContent = "Redacted DOM could not be loaded.";
-          stylesPre.textContent = "Computed styles could not be loaded.";
+          textSummary.replaceChildren(
+            element("h4", "", "Captured page text and styles"),
+            element("p", "", "The captured page text cannot be shown."),
+          );
         });
       }
       const thumbnail = element("div", "component-pack-thumbnail");
