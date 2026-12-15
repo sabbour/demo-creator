@@ -396,7 +396,7 @@ export interface PairedComponentStructure {
   gap?: string;
 }
 
-async function readSiteBuildId(page: Page): Promise<string | null> {
+export async function readSiteBuildId(page: Page): Promise<string | null> {
   const raw = await boundedCaptureOperation(
     page.evaluate(() => document.querySelector('meta[name="build-id"]')?.getAttribute("content") ?? null),
     captureReadTimeoutMs,

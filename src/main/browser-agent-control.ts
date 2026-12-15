@@ -44,6 +44,7 @@ import {
   captureComponentState,
   componentCaptureToolNames,
   observeComponentOpenState,
+  readSiteBuildId,
   type ComponentScreenshotComparison,
   type ComponentStateGateOptions,
 } from "./component-capture-tools.js";
@@ -9169,6 +9170,15 @@ export class BrowserAgentControl {
     const box = await locator.boundingBox({ timeout: actionTimeoutMs });
     if (!box || box.width < 1 || box.height < 1) throw new Error("The element is not visible.");
     return box;
+  }
+
+  async readSiteBuildId(): Promise<string | null> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack") return null;
+    if (!this.browser || !this.browserId) return null;
+    const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId ?? undefined);
+    if (this.unapprovedOriginFor(address, owner)) return null;
+    return readSiteBuildId(page);
   }
 
   async capturePairedComponentStructure<T>(

@@ -1664,3 +1664,149 @@ test("evidence check passes for complete reviewed capture groups with one site b
     references: ungrouped,
   }).length > 0);
 });
+
+test("rejecting a capture removes it from component links and references, and replaceCandidate does not re-link it", async () => {
+  const workspace = makeWorkspace();
+  const profile = workspace.brief.requestedCompatibility.renderProfiles[0]!;
+  const surfaceId = workspace.brief.surfaces[0]!.surfaceId;
+  const url = "http://127.0.0.1:55997/items";
+  const provenance = {
+    kind: "public-web" as const,
+    url,
+    workspaceId: workspace.workspaceId,
+    workspaceRevision: workspace.revision,
+    workspaceGeneration: 1,
+    browserId: "44444444-4444-4444-8444-444444444444",
+    browserOwnerGeneration: 1,
+    navigationGeneration: 1,
+    captureContext: {
+      referenceId: workspace.brief.sourceIds[0]!,
+      surfaceId,
+      profileId: profile.profileId,
+      stateId: "default",
+      stateDescription: "Default state",
+    },
+  };
+  const oldNoBuildReceipt: PackEvidenceReceiptV1 = {
+    ...makeReceipt("evidence-old-no-build"),
+    sourceId: workspace.brief.sourceIds[0]!,
+    assetId: null,
+    representation: "screenshot",
+    filePath: "references/evidence-old-no-build.png",
+    sourceRevision: workspace.revision,
+    captureRevision: 1,
+    locator: { kind: "public-url", value: url },
+    capturedAt: "2026-12-15T00:00:00Z",
+    productBuild: "Product build not recorded.",
+    renderProfile: profile,
+    redaction: "not-required",
+    review: "auto-masked",
+    supplyPurposes: ["local-review"],
+    provenance,
+  };
+  const passingGroup: PackEvidenceReceiptV1[] = [
+    {
+      ...makeReceipt("evidence-good"),
+      sourceId: workspace.brief.sourceIds[0]!,
+      assetId: null,
+      groupId: "evidence-good",
+      representation: "screenshot",
+      filePath: "references/evidence-good.png",
+      sourceRevision: workspace.revision,
+      captureRevision: 2,
+      locator: { kind: "public-url", value: url },
+      capturedAt: "2026-12-15T00:01:00Z",
+      productBuild: "workshop-2026.12.15",
+      renderProfile: profile,
+      redaction: "not-required",
+      review: "pending",
+      supplyPurposes: ["local-review"],
+      provenance,
+    },
+    {
+      ...makeReceipt("evidence-good-dom"),
+      sourceId: workspace.brief.sourceIds[0]!,
+      assetId: null,
+      groupId: "evidence-good",
+      representation: "dom",
+      filePath: "references/evidence-good.dom.json",
+      sourceRevision: workspace.revision,
+      captureRevision: 2,
+      locator: { kind: "public-url", value: url },
+      capturedAt: "2026-12-15T00:01:00Z",
+      productBuild: "workshop-2026.12.15",
+      renderProfile: profile,
+      redaction: "reviewed",
+      review: "pending",
+      supplyPurposes: ["local-review"],
+      provenance,
+    },
+    {
+      ...makeReceipt("evidence-good-styles"),
+      sourceId: workspace.brief.sourceIds[0]!,
+      assetId: null,
+      groupId: "evidence-good",
+      representation: "styles",
+      filePath: "references/evidence-good.styles.json",
+      sourceRevision: workspace.revision,
+      captureRevision: 2,
+      locator: { kind: "public-url", value: url },
+      capturedAt: "2026-12-15T00:01:00Z",
+      productBuild: "workshop-2026.12.15",
+      renderProfile: profile,
+      redaction: "reviewed",
+      review: "pending",
+      supplyPurposes: ["local-review"],
+      provenance,
+    },
+  ];
+  const { service, saved } = createService({
+    snapshot: { ...workspace, selectedEvidence: [] },
+  });
+  for (const receipt of [oldNoBuildReceipt, ...passingGroup]) {
+    service.attachDraftEvidence(receipt, {
+      bytes: evidenceBytes("Evidence."),
+      mimeType: receipt.representation === "screenshot" ? "image/png" : "application/json",
+    }, makeBinding(service.currentSnapshot()));
+  }
+  const baseCandidate = makeCandidate(service.currentSnapshot());
+  const initialCandidate = {
+    ...baseCandidate,
+    selectedEvidenceIds: [oldNoBuildReceipt.evidenceId],
+    components: baseCandidate.components.map((component) => ({
+      ...component,
+      evidenceIds: [oldNoBuildReceipt.evidenceId],
+    })),
+  };
+  const linked = service.replaceCandidate(initialCandidate, makeBinding(service.currentSnapshot()));
+  assert.ok(linked.candidate!.output.selectedEvidenceIds.includes(oldNoBuildReceipt.evidenceId));
+  await service.saveDraft(makeBinding(service.currentSnapshot()));
+  const blockedManifest = (saved.at(-1)!.draft as { manifest: Parameters<typeof packEvidenceGapsV1>[0] }).manifest;
+  assert.ok(packEvidenceGapsV1(blockedManifest).includes("Capture product evidence with one recorded product build."));
+
+  const afterReject = service.setDraftEvidenceReview(
+    oldNoBuildReceipt.evidenceId,
+    "rejected",
+    makeBinding(service.currentSnapshot()),
+  );
+  assert.equal(afterReject.candidate!.output.selectedEvidenceIds.includes(oldNoBuildReceipt.evidenceId), false);
+  assert.ok(afterReject.candidate!.output.components.every((c) => !c.evidenceIds.includes(oldNoBuildReceipt.evidenceId)));
+  assert.equal(
+    afterReject.selectedEvidence.find((r) => r.evidenceId === oldNoBuildReceipt.evidenceId)?.review,
+    "rejected",
+  );
+
+  service.setDraftEvidenceReview(
+    "evidence-good",
+    "reviewed",
+    makeBinding(service.currentSnapshot()),
+    { groupTextReviewed: true },
+  );
+  const reLinked = service.replaceCandidate(linked.candidate!.output, makeBinding(service.currentSnapshot()));
+  assert.equal(reLinked.candidate!.output.selectedEvidenceIds.includes(oldNoBuildReceipt.evidenceId), false);
+  assert.ok(reLinked.candidate!.output.components.every((c) => !c.evidenceIds.includes(oldNoBuildReceipt.evidenceId)));
+
+  await service.saveDraft(makeBinding(service.currentSnapshot()));
+  const passingManifest = (saved.at(-1)!.draft as { manifest: Parameters<typeof packEvidenceGapsV1>[0] }).manifest;
+  assert.deepEqual(packEvidenceGapsV1(passingManifest), []);
+});

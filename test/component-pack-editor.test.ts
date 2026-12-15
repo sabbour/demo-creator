@@ -701,6 +701,77 @@ test("Component Pack editor does not request review for auto-masked captures", (
   });
 });
 
+test("Component Pack editor exposes Reject for auto-masked agent captures", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const bundle = await build({
+      stdin: {
+        contents: `
+          export { renderComponentPackEditor } from "./src/renderer/component-pack-editor/editor.ts";
+          export { componentPackEditorFixture } from "./test/component-pack-editor-fixture.ts";
+        `,
+        loader: "ts",
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      format: "iife",
+      globalName: "componentPackRejectFixture",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+    await page.setContent(`<div id="host"></div>`);
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    const result = await page.evaluate(async () => {
+      const fixture = (window as unknown as {
+        componentPackRejectFixture: {
+          componentPackEditorFixture: () => {
+            selectedEvidence: Array<Record<string, unknown>>;
+          };
+          renderComponentPackEditor: (
+            host: HTMLElement,
+            snapshot: unknown,
+            options: Record<string, unknown>,
+          ) => unknown;
+        };
+      }).componentPackRejectFixture;
+      const snapshot = fixture.componentPackEditorFixture();
+      const first = snapshot.selectedEvidence[0]!;
+      first.representation = "screenshot";
+      first.review = "auto-masked";
+      first.autoMask = { status: "masked", masks: [{ x: 0, y: 0, width: 10, height: 10, reason: "test" }] };
+      const decisions: Array<{ evidenceId: string; decision: string }> = [];
+      fixture.renderComponentPackEditor(
+        document.querySelector<HTMLElement>("#host")!,
+        snapshot,
+        {
+          onDraftChat: () => undefined,
+          onOpenBrowser: () => undefined,
+          onPreview: async () => undefined,
+          onRetryPreview: async () => undefined,
+          loadEvidence: async () => ({ mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) }),
+          onReviewEvidence: async (evidenceId: string, decision: string) => {
+            decisions.push({ evidenceId, decision });
+          },
+        },
+      );
+      const row = document.querySelector(".component-pack-agent-capture-row")!;
+      const rowButtons = Array.from(row.querySelectorAll("button"));
+      const buttons = rowButtons.map((b) => b.textContent?.trim() ?? "");
+      const rejectBtn = rowButtons.find((b) => b.textContent?.trim() === "Reject");
+      rejectBtn?.click();
+      return { buttons, decisions, expectedId: first.evidenceId };
+    });
+    assert.equal(result.buttons.includes("Accept"), false);
+    assert.equal(result.buttons.includes("Reject"), true);
+    assert.deepEqual(result.decisions, [{ evidenceId: result.expectedId, decision: "reject" }]);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("Component Pack coverage groups missing work and uses display names", () => {
   const fixture = componentPackEditorFixture();
   fixture.coveragePlan!.components = fixture.coveragePlan!.components.slice(0, 2);

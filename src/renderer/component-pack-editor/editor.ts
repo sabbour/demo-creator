@@ -802,10 +802,12 @@ function renderOverview(
       const thumbnail = element("div", "component-pack-thumbnail");
       thumbnail.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
       const actions = element("div", "component-pack-queue-actions");
-      if (options.onReviewEvidence && groupPending) {
-        if (acceptButton) actions.append(acceptButton);
-        actions.append(button("Reject", () => { void options.onReviewEvidence!(receipt.evidenceId, "reject"); },
-          "component-pack-link"));
+      if (options.onReviewEvidence) {
+        if (groupPending && acceptButton) actions.append(acceptButton);
+        if (receipt.review !== "rejected") {
+          actions.append(button("Reject", () => { void options.onReviewEvidence!(receipt.evidenceId, "reject"); },
+            "component-pack-link"));
+        }
       }
       row.append(badge(label, tone), copy, thumbnail, actions);
       list.append(row);

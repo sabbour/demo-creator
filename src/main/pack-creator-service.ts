@@ -396,6 +396,66 @@ function productBuildFromEvidence(
   };
 }
 
+function stripEvidenceFromCandidateOutput(
+  output: PackCandidateOutputV1,
+  removeIds: ReadonlySet<string>,
+): PackCandidateOutputV1 {
+  if (removeIds.size === 0) return output;
+  const selectedEvidenceIds = output.selectedEvidenceIds.filter((id) => !removeIds.has(id));
+  const components = output.components.map((component) => {
+    const evidenceIds = component.evidenceIds.filter((id) => !removeIds.has(id));
+    return evidenceIds.length === component.evidenceIds.length
+      ? component
+      : { ...component, evidenceIds };
+  });
+  const files = output.files.map((file) => {
+    if (file.path !== "design/patterns.json") return file;
+    try {
+      const parsed = JSON.parse(file.content) as {
+        patterns?: Array<{ evidence?: Array<{ evidenceId?: string }> }>;
+      };
+      if (!Array.isArray(parsed.patterns)) return file;
+      let changed = false;
+      const patterns = parsed.patterns.map((pattern) => {
+        if (!Array.isArray(pattern.evidence)) return pattern;
+        const nextEvidence = pattern.evidence.filter(
+          (item) => typeof item?.evidenceId !== "string" || !removeIds.has(item.evidenceId),
+        );
+        if (nextEvidence.length === pattern.evidence.length) return pattern;
+        changed = true;
+        return { ...pattern, evidence: nextEvidence };
+      });
+      return changed ? { ...file, content: JSON.stringify({ ...parsed, patterns }, null, 2) } : file;
+    } catch {
+      return file;
+    }
+  });
+  const findings = [...output.findings];
+  for (const component of components) {
+    if (component.evidenceIds.length > 0) continue;
+    const hasFinding = findings.some((item) =>
+      item.code === "required-evidence" &&
+      item.severity !== "info" &&
+      (item.componentId === null || item.componentId === component.componentId));
+    if (!hasFinding) {
+      findings.push({
+        code: "required-evidence",
+        severity: "warning",
+        message: `Link reviewed evidence to the ${component.componentId} component.`,
+        componentId: component.componentId,
+        path: null,
+      });
+    }
+  }
+  return {
+    ...output,
+    files,
+    components,
+    selectedEvidenceIds,
+    findings,
+  };
+}
+
 function buildDraftPackage(
   output: PackCandidateOutputV1,
   candidateId: string,
@@ -927,11 +987,25 @@ export class PackCreatorService {
     const fidelity = (this.snapshot.fidelity ?? []).filter((item) => !targetIds.has(item.evidenceId));
     const patternFidelity = (this.snapshot.patternFidelity ?? []).filter((item) => !targetIds.has(item.evidenceId));
     const candidate = this.snapshot.candidate;
-    if (candidate) {
+    const nextCandidate = candidate
+      ? (() => {
+          const nextOutput = review === "rejected"
+            ? stripEvidenceFromCandidateOutput(candidate.output, targetIds)
+            : candidate.output;
+          if (nextOutput === candidate.output) return candidate;
+          return {
+            ...candidate,
+            revision: candidate.revision + 1,
+            contentHash: computePackCandidateHash(nextOutput, this.sha256),
+            output: nextOutput,
+          };
+        })()
+      : null;
+    if (nextCandidate) {
       this.draftPackage = buildDraftPackage(
-        candidate.output,
-        candidate.candidateId,
-        candidate.revision,
+        nextCandidate.output,
+        nextCandidate.candidateId,
+        nextCandidate.revision,
         this.evidenceMaterials,
         this.sha256,
       );
@@ -940,12 +1014,13 @@ export class PackCreatorService {
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
       selectedEvidence,
-      ...(candidate ? {
+      ...(nextCandidate ? {
+        candidate: nextCandidate,
         build: null,
         preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       } : {}),
-      fidelity: candidate ? [] : fidelity,
-      patternFidelity: candidate ? [] : patternFidelity,
+      fidelity: nextCandidate ? [] : fidelity,
+      patternFidelity: nextCandidate ? [] : patternFidelity,
     });
     return this.currentSnapshot();
   }
@@ -1381,8 +1456,15 @@ export class PackCreatorService {
       evidenceIds: availableEvidence,
       assetIds: availableAssets,
     });
+    const rejectedEvidenceIds = new Set(
+      [...this.evidenceMaterials.values()]
+        .filter((item) => item.receipt.review === "rejected")
+        .map((item) => item.receipt.evidenceId),
+    );
+    const cleanedOutput = stripEvidenceFromCandidateOutput(output, rejectedEvidenceIds);
     const evidenceIdsBySurface = new Map<string, string[]>();
     for (const prepared of this.evidenceMaterials.values()) {
+      if (prepared.receipt.review === "rejected") continue;
       const provenance = prepared.receipt.provenance;
       if (!provenance || !("captureContext" in provenance) || !provenance.captureContext) continue;
       const surfaceId = provenance.captureContext.surfaceId;
@@ -1390,7 +1472,7 @@ export class PackCreatorService {
       ids.push(prepared.receipt.evidenceId);
       evidenceIdsBySurface.set(surfaceId, ids);
     }
-    const linkedComponents = output.components.map((component) => {
+    const linkedComponents = cleanedOutput.components.map((component) => {
       const evidenceIds = component.targets.flatMap((surfaceId) =>
         evidenceIdsBySurface.get(surfaceId) ?? []);
       return evidenceIds.length
@@ -1399,10 +1481,11 @@ export class PackCreatorService {
     });
     const linkedEvidenceIds = new Set(linkedComponents.flatMap((component) => component.evidenceIds));
     const linkedAssetIds = new Set([
-      ...output.selectedAssetIds,
+      ...cleanedOutput.selectedAssetIds,
       ...linkedComponents.flatMap((component) => component.assetIds.filter((id) => availableAssetSet.has(id))),
     ]);
     for (const item of this.evidenceMaterials.values()) {
+      if (item.receipt.review === "rejected") continue;
       if (item.receipt.assetId !== null &&
           item.receipt.supplyPurposes.includes("pack-asset") &&
           linkedAssetIds.has(item.receipt.assetId)) {
@@ -1410,12 +1493,12 @@ export class PackCreatorService {
       }
     }
     output = validatePackCandidateOutput({
-      ...output,
-      files: redactCandidateDesignFiles(output.files),
+      ...cleanedOutput,
+      files: redactCandidateDesignFiles(cleanedOutput.files),
       components: linkedComponents,
-      selectedEvidenceIds: [...new Set([...output.selectedEvidenceIds, ...linkedEvidenceIds])],
+      selectedEvidenceIds: [...new Set([...cleanedOutput.selectedEvidenceIds, ...linkedEvidenceIds])],
       selectedAssetIds: [...linkedAssetIds],
-      findings: output.findings.filter((item) => item.code !== "required-evidence" ||
+      findings: cleanedOutput.findings.filter((item) => item.code !== "required-evidence" ||
         (item.componentId === null
           ? linkedComponents.some((component) => component.evidenceIds.length === 0)
           : !linkedComponents.some((component) =>

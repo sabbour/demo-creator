@@ -2539,6 +2539,9 @@ test("reviewing evidence clears stale component and pattern fidelity", async () 
   assert.deepEqual(reviewed.fidelity, []);
   assert.deepEqual(reviewed.patternFidelity, []);
   assert.equal(reviewed.build, null);
+  assert.equal(reviewed.candidate!.output.selectedEvidenceIds.includes(receipt.evidenceId), false);
+  assert.ok(reviewed.candidate!.output.components.every((c) => !c.evidenceIds.includes(receipt.evidenceId)));
+  assert.equal(reviewed.selectedEvidence.find((r) => r.evidenceId === receipt.evidenceId)?.review, "rejected");
   await service.saveDraft(makeBinding(reviewed));
 });
 
@@ -12989,4 +12992,69 @@ test("pack_capture_evidence saves a redacted capture group with site build ID an
     serviceWithPaired.listEvidence(harness.window).filter((item) => item.receipt.groupId === truncSaved.receipt.evidenceId).length,
     0,
   );
+});
+
+test("full-page pack_capture_evidence records the site build ID when the page has meta[name='build-id']", async () => {
+  const browserId = "44444444-4444-4444-8444-444444444444";
+  let currentBuildId: string | null = "workshop-2026.12.15";
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => ({
+      ...makeBrowserCapture(browserId),
+      origin: { kind: "public-web" as const, url: "http://127.0.0.1:55997/items" },
+      captureId: "cap-full-page-build-id",
+      capturedAt: "2026-12-15T00:00:00Z",
+    }),
+    realpathSync("."),
+    () => ({ width: 1, height: 1 }),
+  );
+  const serviceWithBuildId = new PackCreatorWorkspaceService({
+    ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
+    getSharedBrowserId: () => browserId,
+    readSiteBuildId: async () => currentBuildId,
+  });
+  const brief = makeBrief();
+  const created = serviceWithBuildId.create(harness.window, brief);
+  const referenceId = created.brief.sourceIds[0]!;
+  await harness.store.saveReference(created.workspaceId, referenceId, "http://127.0.0.1:55997/items");
+  const planTool = serviceWithBuildId.canvasTools(harness.window).find((item) => item.name === "canvas_invoke_action")!;
+  await planTool.handler!({
+    action: "set-coverage-plan",
+    expectedRevision: created.revision,
+    input: {
+      plan: {
+        schemaVersion: 1,
+        pages: { "detail-overview": { status: "planned", patternIds: ["overview-a"] } },
+        components: [{ componentId: "overview", states: { default: { status: "capture", stateId: "default" } } }],
+      },
+    },
+  }, { sessionId: "session", toolCallId: "plan-1", toolName: "canvas_invoke_action", arguments: {} });
+  const captureTool = serviceWithBuildId.componentEvidenceTools(harness.window)
+    .find((item) => item.name === "pack_capture_evidence")!;
+
+  const withMetaRaw = await captureTool.handler!({
+    referenceId,
+    surfaceId: "overview",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    stateId: "default",
+  }, { sessionId: "session", toolCallId: "cap-build-1", toolName: "pack_capture_evidence", arguments: {} });
+  assert.equal(typeof withMetaRaw, "string", JSON.stringify(withMetaRaw));
+  const withMeta = JSON.parse(withMetaRaw as string) as { evidenceId: string };
+  const receiptWithMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
+    .find((item) => item.evidenceId === withMeta.evidenceId)!;
+  assert.equal(receiptWithMeta.productBuild, "workshop-2026.12.15");
+
+  currentBuildId = null;
+  const withoutMetaRaw = await captureTool.handler!({
+    referenceId,
+    surfaceId: "overview",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    stateId: "default",
+  }, { sessionId: "session", toolCallId: "cap-build-2", toolName: "pack_capture_evidence", arguments: {} });
+  assert.equal(typeof withoutMetaRaw, "string", JSON.stringify(withoutMetaRaw));
+  const withoutMeta = JSON.parse(withoutMetaRaw as string) as { evidenceId: string };
+  const receiptWithoutMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
+    .find((item) => item.evidenceId === withoutMeta.evidenceId)!;
+  assert.equal(receiptWithoutMeta.productBuild, "Product build not recorded.");
 });

@@ -491,13 +491,22 @@ function withReferencedEvidence(
   output: PackCandidateOutputV1,
   snapshot: PackWorkspaceSnapshotV1,
 ): PackCandidateOutputV1 {
-  const available = new Set(snapshot.selectedEvidence.map((receipt) => receipt.evidenceId));
+  const rejected = new Set(
+    snapshot.selectedEvidence
+      .filter((receipt) => receipt.review === "rejected")
+      .map((receipt) => receipt.evidenceId),
+  );
+  const available = new Set(
+    snapshot.selectedEvidence
+      .filter((receipt) => receipt.review !== "rejected")
+      .map((receipt) => receipt.evidenceId),
+  );
   const assetEvidenceById = new Map(
     snapshot.selectedEvidence
-      .filter((receipt) => receipt.assetId !== null && receipt.supplyPurposes.includes("pack-asset"))
+      .filter((receipt) => receipt.review !== "rejected" && receipt.assetId !== null && receipt.supplyPurposes.includes("pack-asset"))
       .map((receipt) => [receipt.assetId!, receipt.evidenceId]),
   );
-  const ids = new Set(output.selectedEvidenceIds);
+  const ids = new Set(output.selectedEvidenceIds.filter((id) => !rejected.has(id)));
   const assetIds = new Set(output.selectedAssetIds);
   const add = (value: unknown) => {
     if (typeof value === "string" && available.has(value)) ids.add(value);
@@ -1478,6 +1487,7 @@ export interface PackCreatorWorkspaceOptions {
     target: { selector?: string; elementId?: string },
     operation: () => Promise<T>,
   ): Promise<{ capture: T; structure: PairedComponentStructure }>;
+  readSiteBuildId?(window: ReferenceBrowserWindow): Promise<string | null>;
   /** Captures the isolated preview at a source capture's CSS viewport. */
   capturePreviewAt?(
     window: ReferenceBrowserWindow,
@@ -4549,11 +4559,15 @@ export class PackCreatorWorkspaceService {
           });
           await saveDraft();
           const after = assertCurrent().snapshot;
+          const savedComponent = after.candidate!.output.components.find(
+            (item) => item.componentId === component.componentId,
+          );
           return JSON.stringify({
             componentId: component.componentId,
             status: exists ? "replaced" : "added",
             revision: after.revision,
             components: after.candidate!.output.components.map((item) => item.componentId),
+            evidenceIds: savedComponent?.evidenceIds ?? [],
           });
         },
       ),
@@ -5519,13 +5533,18 @@ export class PackCreatorWorkspaceService {
               structure = paired.structure;
             } else {
               capture = await captureOperation();
+              const siteBuildId = this.options.readSiteBuildId
+                ? await this.options.readSiteBuildId(window).catch(() => null)
+                : null;
               structure = input.selector || input.elementId
                 ? {
                     status: "gap",
+                    ...(siteBuildId ? { siteBuildId } : {}),
                     gap: "The host could not pair the selected region structure with this image.",
                   }
                 : {
                     status: "gap",
+                    ...(siteBuildId ? { siteBuildId } : {}),
                     gap: "Select one visible region with selector or a current elementId to pair structure with this full-surface image.",
                   };
             }
