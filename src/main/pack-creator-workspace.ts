@@ -8978,16 +8978,31 @@ export class PackCreatorWorkspaceService {
     );
     const stale = changeSet.binding.workspaceId !== request.binding.workspaceId ||
       !hasCurrentContentHash(request, packChatStoredContentHash(changeSet)) ||
-      ("candidate" in changeSet && Boolean(changeSet.packReferences?.length) &&
-        !guardedPinRebase && !samePackChatBinding(changeSet.binding, request.binding)) ||
+      (!guardedPinRebase && !samePackChatBinding(changeSet.binding, request.binding)) ||
       ("brief" in changeSet && changeSet.briefHash !== packBriefHash(changeSet.brief)) ||
       ("change" in changeSet && changeSet.changeHash !== packChatChangeHash(changeSet.change));
     if (stale) {
-      return this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+      const state = await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
         ...current,
+        messages: current.messages.map((item) => {
+          const choice = item.choice;
+          if (!choice || choice.choiceId !== ownedChoiceId) return item;
+          return {
+            ...item,
+            choice: {
+              ...choice,
+              status: "stale" as const,
+              staleReason: "The Pack changed after this approval was created.",
+            },
+          };
+        }),
         changeSets: current.changeSets.map((item) =>
           item.changeSetId === changeSet.changeSetId ? { ...item, status: "stale" } : item),
       }));
+      if (ownedChoiceId) {
+        throw new Error("The approved Pack change is stale.");
+      }
+      return state;
     }
     assertRequestCurrent();
     await this.validatePackPinReferences(
@@ -10238,7 +10253,8 @@ export class PackCreatorWorkspaceService {
             const brief = packBriefSchemaV1.parse(response.changeSet.brief);
             const pending = [...chatBeforeResponse.changeSets].reverse().find((item) =>
               item.status === "proposed" && "brief" in item &&
-              packBriefHash(item.brief) === packBriefHash(brief));
+              packBriefHash(item.brief) === packBriefHash(brief) &&
+              samePackChatBinding(item.binding, review.binding));
             if (pending) {
               changeSet = pending;
             } else {

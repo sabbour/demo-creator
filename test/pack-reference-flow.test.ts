@@ -1391,7 +1391,7 @@ test("Pack Chat renders resolved origin approval after its user message", () => 
     emptyState: () => new FakeElement(),
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
-    renderInlineBrowserOriginApprovals: () => [{ node: approval, requestedAt: Number.NaN }],
+    renderInlineBrowserOriginApprovals: () => [{ node: approval, requestedAt: Number.NaN, pending: false }],
     renderPackChatChangeSet: () => new FakeElement(),
     button: () => new FakeElement(),
     run: (action: () => unknown) => action(),
@@ -1405,6 +1405,98 @@ test("Pack Chat renders resolved origin approval after its user message", () => 
   assert.equal(chatHistory.children[0]?.className, "chat-message chat-message-user");
   assert.equal(chatHistory.children[1], approval);
   assert.equal(chatHistory.children[2]?.className, "chat-message chat-message-assistant");
+});
+
+test("Pack Chat places pending origin approvals after transcript and activity", () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  const olderPending = new FakeElement("Allow type on github.com?");
+  const newerPending = new FakeElement("Allow type on codeload.github.com?");
+  const activity = new FakeElement("Working");
+  const context = {
+    chatHistory,
+    packChatRequestActive: true,
+    packIntakeRequestActive: false,
+    packChatRequestId: "request-two",
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace", revision: 1 },
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: "workspace",
+      draft: "",
+      messages: [
+        { role: "user", status: "complete", text: "Browse the page", requestId: "request-one",
+          createdAt: "2026-12-06T10:00:00.000Z" },
+        { role: "assistant", status: "complete", text: "I opened the page.", requestId: "request-one",
+          createdAt: "2026-12-06T10:01:00.000Z" },
+        { role: "user", status: "sending", text: "Type into Search", requestId: "request-two",
+          createdAt: "2026-12-06T10:02:00.000Z" },
+      ],
+      changeSets: [],
+    },
+    packChatActivityState: {
+      requestId: "request-two",
+      status: "running",
+      lastSequence: 2,
+      tools: [{ tool: "type" }],
+      intent: "Type",
+    },
+    packChatActivityWidget: {
+      requestId: "request-two",
+      host: activity,
+      update() {},
+      isMounted: () => true,
+    },
+    packChatStreamNode: null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: (_name: string, className: string) => Object.assign(new FakeElement(), { className }),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: () => new FakeElement(),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [
+      { node: newerPending, requestedAt: Date.parse("2026-12-06T10:04:00.000Z"), pending: true },
+      { node: olderPending, requestedAt: Date.parse("2026-12-06T10:03:00.000Z"), pending: true },
+    ],
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: () => new FakeElement(),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage() {},
+    preparePackIntakeMessage() {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+  render(0, true);
+
+  assert.deepEqual(
+    chatHistory.children.map((child) =>
+      child === olderPending ? "older pending"
+        : child === newerPending ? "newer pending"
+          : child === activity ? "activity"
+            : child.className),
+    [
+      "chat-message chat-message-user",
+      "chat-message chat-message-assistant",
+      "chat-message chat-message-user",
+      "chat-message chat-message-assistant chat-progress",
+      "older pending",
+      "newer pending",
+    ],
+  );
 });
 
 test("Pack Chat places each origin approval after the user message that started its run", () => {
@@ -1455,8 +1547,8 @@ test("Pack Chat places each origin approval after the user message that started 
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
     renderInlineBrowserOriginApprovals: () => [
-      { node: olderApproval, requestedAt: Date.parse("2026-12-06T10:01:00.000Z") },
-      { node: newerApproval, requestedAt: Date.parse("2026-12-06T11:01:00.000Z") },
+      { node: olderApproval, requestedAt: Date.parse("2026-12-06T10:01:00.000Z"), pending: false },
+      { node: newerApproval, requestedAt: Date.parse("2026-12-06T11:01:00.000Z"), pending: false },
     ],
     renderPackChatChangeSet: () => new FakeElement(),
     button: () => new FakeElement(),

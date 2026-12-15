@@ -10081,6 +10081,200 @@ test("a current repeated scope choice approves after normal Chat state changes",
   harness.destroy();
 });
 
+test("an existing Pack workspace updates its brief and rejects approvals from an older candidate", async () => {
+  const brief = makeBrief();
+  const expanded = {
+    ...brief,
+    request: `${brief.request} Include the Kubernetes cluster list.`,
+    surfaces: [
+      ...brief.surfaces,
+      { surfaceId: "kubernetes-clusters", description: "Kubernetes cluster list" },
+    ],
+  };
+  let turn = 0;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          message: "Apply the expanded Kubernetes scope.",
+          changeSet: { summary: "Add the Kubernetes cluster list.", brief: expanded },
+          choice: {
+          question: "Apply the expanded scope?",
+          options: [
+            { optionId: "approve", label: "Approve scope", effect: "approve-change" as const },
+            { optionId: "keep", label: "Keep current scope", effect: "skip" as const },
+          ],
+          },
+        } satisfies PackChatResponseV1;
+      }
+      return {
+        message: "Apply the expanded Kubernetes scope again.",
+        changeSet: { summary: "Add the Kubernetes cluster list.", brief: expanded },
+      } satisfies PackChatResponseV1;
+    },
+  );
+  const workspace = harness.service.create(harness.window, brief);
+  const firstCandidate = makeCandidate(workspace);
+  firstCandidate.selectedEvidenceIds = [];
+  firstCandidate.components[0]!.evidenceIds = [];
+  firstCandidate.findings = [];
+  const internals = harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, {
+      service: PackCreatorService;
+    }>;
+  };
+  internals.openWorkspaces.get(harness.window)!.service.replaceCandidate(
+    firstCandidate,
+    makeBinding(workspace),
+  );
+  const send = async (message: string) => {
+    const binding = makeBinding(harness.service.currentSnapshot(harness.window)!);
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message,
+      modelId: "model-live",
+    });
+    return harness.service.sendPackChat(harness.window, {
+      binding,
+      reviewId: review.reviewId,
+    });
+  };
+
+  const originalCandidate = harness.service.currentSnapshot(harness.window)!.candidate!;
+
+  const staleProposal = await send("Add the Kubernetes cluster list.");
+  const staleBrief = staleProposal.changeSets.find((item) =>
+    item.status === "proposed" && "brief" in item);
+  assert.ok(staleBrief);
+  const staleApproval = pendingChoiceOwner(staleProposal, staleBrief.changeSetId);
+  const current = harness.service.currentSnapshot(harness.window)!;
+  const replacement = makeCandidate(current, "export default function Overview() { return <main>Replacement</main>; }");
+  replacement.selectedEvidenceIds = [];
+  replacement.components[0]!.evidenceIds = [];
+  replacement.findings = [];
+  await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "replace-source",
+    binding: makeBinding(current),
+    candidate: replacement,
+  });
+  const newerCandidate = harness.service.currentSnapshot(harness.window)!.candidate!;
+  assert.notEqual(newerCandidate.contentHash, originalCandidate.contentHash);
+
+  await assert.rejects(
+    harness.service.resolvePackChoice(harness.window, staleApproval),
+    /stale/u,
+  );
+  const afterStale = harness.service.currentSnapshot(harness.window)!;
+  assert.deepEqual(afterStale.brief, brief);
+  assert.equal(afterStale.candidate?.contentHash, newerCandidate.contentHash);
+
+  const currentProposal = await send("Retry adding the Kubernetes cluster list.");
+  const currentBrief = [...currentProposal.changeSets].reverse().find((item) =>
+    item.status === "proposed" && "brief" in item);
+  assert.ok(currentBrief);
+  const applied = await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    changeSetId: currentBrief.changeSetId,
+    contentHash: currentBrief.contentHash,
+  });
+  const updated = harness.service.currentSnapshot(harness.window)!;
+  assert.equal(updated.workspaceId, workspace.workspaceId);
+  assert.deepEqual(updated.brief, expanded);
+  assert.equal(updated.candidate?.contentHash, newerCandidate.contentHash);
+  assert.equal(applied.changeSets.find((item) =>
+    item.changeSetId === currentBrief.changeSetId)?.status, "accepted");
+  assert.equal(applied.changeSets.find((item) =>
+    item.changeSetId === staleBrief.changeSetId)?.status, "stale");
+  harness.destroy();
+});
+
+test("a brief revision change makes an older Pack approval stale without changing saved content", async () => {
+  const brief = makeBrief();
+  const proposed = {
+    ...brief,
+    request: `${brief.request} Include the stale Kubernetes target.`,
+  };
+  const revisionBBrief = {
+    ...brief,
+    request: `${brief.request} Keep the review queue target set.`,
+  };
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => ({
+      message: "Review the revision-A scope.",
+      changeSet: { summary: "Add the stale Kubernetes target.", brief: proposed },
+      choice: {
+        question: "Apply the revision-A scope?",
+        options: [
+          { optionId: "approve", label: "Approve scope", effect: "approve-change" as const },
+          { optionId: "keep", label: "Keep current scope", effect: "skip" as const },
+        ],
+      },
+    } satisfies PackChatResponseV1),
+  );
+  const workspace = harness.service.create(harness.window, brief);
+  const candidate = makeCandidate(workspace);
+  candidate.selectedEvidenceIds = [];
+  candidate.components[0]!.evidenceIds = [];
+  candidate.findings = [];
+  const internals = harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  };
+  internals.openWorkspaces.get(harness.window)!.service.replaceCandidate(
+    candidate,
+    makeBinding(workspace),
+  );
+  const revisionA = makeBinding(harness.service.currentSnapshot(harness.window)!);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: revisionA,
+    message: "Add the stale Kubernetes target.",
+    modelId: "model-live",
+  });
+  const proposedState = await harness.service.sendPackChat(harness.window, {
+    binding: revisionA,
+    reviewId: review.reviewId,
+  });
+  const changeSet = proposedState.changeSets.find((item) =>
+    item.status === "proposed" && "brief" in item);
+  assert.ok(changeSet);
+  const approval = pendingChoiceOwner(proposedState, changeSet.changeSetId);
+
+  const revisionB = await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "update-brief",
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    brief: revisionBBrief,
+  });
+  const saved = await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "save-draft",
+    binding: makeBinding(revisionB),
+  });
+  const savedCandidate = saved.candidate!;
+
+  await assert.rejects(
+    harness.service.resolvePackChoice(harness.window, approval),
+    /stale/u,
+  );
+  const after = harness.service.currentSnapshot(harness.window)!;
+  assert.equal(after.workspaceId, workspace.workspaceId);
+  assert.deepEqual(after.brief, revisionBBrief);
+  assert.equal(after.candidate?.candidateId, savedCandidate.candidateId);
+  assert.equal(after.candidate?.contentHash, savedCandidate.contentHash);
+  harness.destroy();
+});
+
 
 test("Pack intake and workspace accept 16,001 and 16,384 character replies when stream delivery fails", async () => {
   for (const [path, length, failDelivery] of [

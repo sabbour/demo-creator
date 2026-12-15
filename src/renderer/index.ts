@@ -3995,10 +3995,10 @@ window.demoCreator.browserAgent.onOriginApprovalCancelled((requestId) => {
   cancel?.();
 });
 
-function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; requestedAt: number }> {
+function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; requestedAt: number; pending: boolean }> {
   const activeScope = currentPackOriginApprovalScope();
   syncPendingInlineBrowserOriginApprovals(activeScope);
-  const cards: Array<{ node: HTMLElement; requestedAt: number }> = [];
+  const cards: Array<{ node: HTMLElement; requestedAt: number; pending: boolean }> = [];
   const ownerId = activeScope?.replace(/^(pack|intake):/u, "") ?? null;
   const decisionApprovals = directorDecisions?.decisions.filter((decision) =>
     ["browser-approval", "worker-approval"].includes(decision.sourceKind) &&
@@ -4029,6 +4029,7 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
     cards.push({
       node,
       requestedAt: Date.parse(decision.createdAt),
+      pending: decision.sourceKind === "browser-approval" && decision.state === "pending",
     });
   }
   for (const approval of inlineBrowserOriginApprovals.values()) {
@@ -4101,6 +4102,7 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
             decision.sourceKind === "browser-approval" &&
             decision.sourceId === approval.request.requestId)?.createdAt ?? "",
         ) || approval.requestedAt,
+        pending: false,
       });
       continue;
     }
@@ -4183,6 +4185,7 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
           decision.sourceKind === "browser-approval" &&
           decision.sourceId === approval.request.requestId)?.createdAt ?? "",
       ) || approval.requestedAt,
+      pending: true,
     });
   }
   return cards;
@@ -11027,7 +11030,12 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   }
   const originApprovalAnchors = new Map<number, HTMLElement[]>();
   const unanchoredOriginApprovals: HTMLElement[] = [];
+  const pendingOriginApprovals: HTMLElement[] = [];
   for (const approval of originApprovals) {
+    if (approval.pending) {
+      pendingOriginApprovals.push(approval.node);
+      continue;
+    }
     // Show each card after the newest user message sent before the request.
     let anchor = -1;
     messages.forEach((message, index) => {
@@ -11293,6 +11301,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     appendApprovals(activeApprovalAnchor);
     for (const [anchor] of originApprovalAnchors) appendApprovals(anchor);
     nodes.push(...unanchoredOriginApprovals);
+    nodes.push(...pendingOriginApprovals);
   }
   const desired = new Set(nodes);
   for (const child of Array.from(chatHistory.children)) {

@@ -2001,6 +2001,20 @@ conversations that reuse controls and each support Canvas and A2UI.
    each result and acceptance to the Pack owner, source draft revision, and
    candidate content; stale or superseded results cannot overwrite the draft.
    Accepting a draft change does not accept or install a library version.
+
+   **Brief revision after generation — Accepted.** The author revises the
+   brief in Pack Chat and continues in the same Pack workspace. After the
+   author approves the brief change, save the revised brief in that
+   workspace. Keep the current saved candidate until a replacement succeeds
+   and is saved. If the replacement fails, keep the saved candidate
+   available while the author retries.
+
+   Bind each brief approval card to the workspace revision and candidate
+   content it was created for. When the author acts on a card for an older
+   revision, mark it as stale and reject the approval without changing
+   the brief or candidate. Request the change again in Pack Chat to get
+   a new card for the current revision. Acceptance checks are Planned.
+
    Offer a short **Ask for a change** hint in the empty
    composer after generation, without sending a message. While a request is
    running, the author can compose but cannot start a second request; Stop
@@ -3454,6 +3468,8 @@ late result after Stop, owner replacement, or window close.
 | Pack Creator reuses the existing browser without a Demo project and preserves trust/identity fences (PACK-34/35). | Offline controller/tool/IPC tests cover standalone ownership, missing driver/frame, out-of-allowlist action, takeover/return, stale revision/epoch, cancellation, late results, and newly captured bytes that need review before Send. Verify unchanged accepted library bytes after every failure. Use the real-app scenarios below for native handoff and Azure access. | Planned |
 | The Azure portal is the first live target for the Component Pack agent (PACK-48–51). | Use an approved, controlled Azure portal session in the native Browser. The author signs in if required. Capture the shell and one blade with a command menu and populated and empty table states. Declare `desktop-100` and a supported narrow profile. Require every case in the Pack's profile matrix to pass. Verify the design record and local controls in the Canvas. Reopen offline and reuse the same version with different fixtures. | Planned |
 | Pack actions stay in Chat and its Canvas. | Use the site approval card, a revision-bound component target, and an icon removal action. Preserve separate Pack and Project conversations. Reject forged and stale actions. | Planned |
+| Brief revisions after generation stay in the same Pack workspace. | With a saved candidate, approve a brief change in Pack Chat. Reopen the workspace and confirm that it has the same identity, the revised brief, and the original candidate. Fail a replacement and confirm the candidate remains available. Save a successful replacement and confirm it becomes the current candidate. | Planned |
+| Older brief approval cards cannot change the current workspace revision. | Open a brief approval card, then save a newer workspace revision. Select the old approval and confirm that the card is marked stale and the current brief and candidate stay unchanged. Request the same change again and approve the new card for the current revision. | Planned |
 | Sources and evidence and Browser have distinct roles. | Add a URL before and after creation. In the Component Pack editor, open **Sources and evidence** from **Browse Pack**. Verify there is no peer References tab. Verify the URL and saved evidence, open the URL in Browser, and return to Editor. Verify the selected section, item, filters, and scroll. Test native viewport visibility, keyboard focus, manual control, resize, close, stale ownership, and recovery. No URL alone counts as capture evidence. | Planned |
 | The gallery and Pack Chat preserve privacy during iteration. | Exercise live controls, screenshot redaction, explicit Send, and a later Chat edit. Keep undisclosed captures local. | Planned |
 | Failures and missing permissions preserve work. | Interrupt capture, model, build, preview and save; verify named recovery, no automatic consent replay, no automatic switch to non-isolated preview, and preserved drafts. | Planned |

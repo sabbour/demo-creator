@@ -1089,11 +1089,17 @@ export class PackCreatorService {
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before editing the brief.");
     }
-    if (this.snapshot.candidate) {
-      throw new PackCreatorError("stale-identity", "Create a new Pack workspace to change the brief after candidate generation.");
-    }
     if (this.snapshot.selectedEvidence.some((receipt) => !brief.sourceIds.includes(receipt.sourceId))) {
       throw new PackCreatorError("stale-identity", "Remove evidence from sources outside the updated brief first.");
+    }
+    if (this.snapshot.candidate && this.draftPackage) {
+      this.draftPackage = buildDraftPackage(
+        this.snapshot.candidate.output,
+        this.snapshot.candidate.candidateId,
+        this.snapshot.candidate.revision,
+        this.evidenceMaterials,
+        this.sha256,
+      );
     }
     this.setSnapshot({
       ...this.snapshot,
@@ -1195,6 +1201,9 @@ export class PackCreatorService {
     assertOwnerCurrent?: () => void,
     directorCreation?: DirectorPackCreationBindingV1,
   ): Promise<PackSaveAcknowledgementV1> {
+    if (this.snapshot.candidate) {
+      return this.saveDraft(binding, assertOwnerCurrent);
+    }
     if (this.workspaceSaved && !this.snapshot.candidate &&
         same(binding, this.currentBinding()) &&
         this.persisted.workspaceRevision === this.snapshot.revision) {
@@ -1212,9 +1221,6 @@ export class PackCreatorService {
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before saving the brief.");
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before saving the brief.");
-    }
-    if (this.snapshot.candidate) {
-      throw new PackCreatorError("persistence-failure", "A candidate workspace requires candidate persistence.");
     }
     const savedSnapshot = this.snapshot;
     const expected = this.persisted;
