@@ -246,6 +246,11 @@ the picker, tags, exact selection, and creation review. Both accepted Pack
 kinds are References in Chief Director, Project or Prototype Chat, and
 Component Pack Chat.
 
+Chief Director also lists saved Pack drafts in `@` suggestions. A draft
+selection routes the message to that draft's saved Pack Chat. It preserves
+the workspace ID and draft revision. A draft selection is not a Library
+Reference, accepted version, or package dependency.
+
 | Work the author requests | How the selected Pack is used |
 | --- | --- |
 | Create a Project in Director | Save each confirmed Icon Pack or Component Pack as an exact Project dependency under [PACK-30](#pack-ownership-and-project-dependencies--accepted). |
@@ -323,8 +328,8 @@ and [ADR 0038](../architecture/decisions/0038-app-owned-working-file-snapshots.m
 | **Refresh draft**, **Refresh**, **Reload workspace state**, **Save draft and leave**, **Build draft preview**, **Rebuild draft preview**, **Safe preview ready.** | `src/renderer/pack-creator.ts` (icon and component workspaces, exit dialog, and `previewIcon`) | Save, refresh, build, and update the preview automatically. |
 | **Original**, **Packaged**, **Clear selection**, **Select [icon name]** checkboxes | `src/renderer/pack-creator.ts` (icon Inspector and gallery) | Show the icon used by the Pack. Replace selection for manual builds with direct icon removal. |
 | **Review rights**, **Confirm source rights**, **Leave rights unresolved**, **Describe capture rights in Pack Chat**, **Confirm and add evidence** | `src/renderer/pack-creator.ts` (source and capture views); `src/main/pack-creator-workspace.ts` (`rightsChoice`); `src/shared/pack-validation.ts` (rights and license checks) | Record the site and page URL. Keep capture privacy and model Send controls. |
-| Candidate review (`candidate-review`), **Findings**, **Open component preview** | `src/renderer/pack-creator.ts` (workspace and candidate views); `src/shared/pack-validation.ts` (validation results) | Show the result automatically. Replace review panels with short failure messages for errors that block use. |
-| **Accept change**, **Reject change**, **Review download in Pack Chat**, **The Pack scope changed. Review it again before creating the Pack.**, **Keep Canvas edits**, **Retry Canvas save** | `src/renderer/pack-creator.ts` and `src/renderer/index.ts` (Pack Chat and Canvas); `src/main/pack-creator-workspace.ts` (`acceptPackChatChangeSetCore` and scope checks) | Apply valid edits and approved-site downloads in the same task. Keep owner, cancellation, and stale-write checks in Main; resume from the current state without a scope review prompt. |
+| Candidate review (`candidate-review`), **Findings**, **Open component preview** | `src/renderer/pack-creator.ts` (workspace and candidate views); `src/shared/pack-validation.ts` (validation results) | Keep the candidate-review pause before the final build. Show the candidate and findings in the task; remove redundant review panels, not the pause. |
+| **Accept change**, **Reject change**, **Review download in Pack Chat**, **The Pack scope changed. Review it again before creating the Pack.**, **Keep Canvas edits**, **Retry Canvas save** | `src/renderer/pack-creator.ts` and `src/renderer/index.ts` (Pack Chat and Canvas); `src/main/pack-creator-workspace.ts` (`acceptPackChatChangeSetCore` and scope checks) | Apply valid edits and approved-site downloads in the same task. Keep owner, cancellation, and stale-write checks in Main; resume from current state without routine scope review. For a requested capture beyond current scope, use [named targets outside the capture scope](#named-targets-outside-the-capture-scope). |
 | Duplicate **Back to Packs** | `src/renderer/pack-creator.ts` (workspace header and icon workspace) | Keep one route back to Packs. |
 
 ### Keep
@@ -717,6 +722,59 @@ cleanup in each run.
 
 Separate-process capture is a fallback if the capture implementation cannot
 meet these targets. The execution architecture remains undecided.
+
+###### Browser takeover and capture retry
+
+**Status:** Accepted on 2026-12-15 for [issue #60](https://github.com/sabbour/demo-creator/issues/60).
+**Acceptance checks:** Planned.
+
+When the author selects **Take over** during a Pack Chat capture, Main
+immediately revokes agent browser control and stops new browser actions.
+Main cancels the active capture and discards waiting requests from the
+interrupted run. Enable manual input after the browser host confirms a safe
+handoff under [CAP-9/CAP-10](./live-capture-browser.md#m1d-control-handoff-contract--accepted).
+If handoff confirmation fails, keep agent dispatch stopped.
+Wait for cleanup to finish before starting another capture.
+
+Keep the draft, its coverage plan, and evidence saved before control was
+revoked, including saves that Pack Chat did not acknowledge. Keep the
+evidence's review status. Discard results that had not committed when control
+was revoked. Show saved progress and tell the author to share the browser
+again and request a retry. Neither takeover nor re-sharing retries the
+interrupted run.
+
+After both actions, use the current browser binding, saved coverage plan,
+and draft evidence to retry only missing capture targets. A target is
+complete for retry when durably saved evidence meets its capture requirements.
+Match evidence to the planned page example or reusable capability, including
+its region, state, and render profile where required. A matching route alone
+does not make two targets duplicates. Pending author review is a review
+action, not a reason to repeat an otherwise complete capture. Review
+requirements still govern coverage and model Send.
+
+Apply the existing site approval, source binding, read-only limits, masking,
+evidence review, model Send consent, and library acceptance rules on retry.
+
+###### Named targets outside the capture scope
+
+**Status:** Accepted on 2026-12-15. **Acceptance checks:** Planned.
+
+When the author explicitly asks Pack Chat to capture named targets outside
+the current Pack scope, show the existing scope change proposal in Chat.
+Identify the requested additions and keep the current scope and evidence
+intact while the author decides. If the author repeats the request while the
+same proposal is current, bring that proposal forward instead of repeating
+the scope rejection or directing the author to edit the Canvas.
+
+Main must wait for the author's approval of the current proposal, including in
+**Autopilot**. Rejection leaves scope unchanged. A stale proposal cannot change
+scope or start capture. Main validates every approval card against its stored
+change set and the hash for that change-set kind. A current scope proposal
+remains approvable after normal Chat draft saves or Pack reopen. After approval, capture missing targets within the
+updated scope through the existing site, browser-sharing, and evidence checks.
+Scope approval does not grant site access or authorize changes to Azure
+resources. A create-cluster page is a capture target, not a request to submit
+the form or create a cluster.
 
 #### PACK-50 — Design record and reusable components
 
@@ -1779,12 +1837,14 @@ tool-level consent. Apply the separate runtime validation gate.
   blocks fidelity and library acceptance for the affected component. With
   browsing disabled, use the draft preview path in PACK-38.
 - **PACK-35 — Control, consent, and trust:** Use CAP-9/CAP-10 **Take over** and
-  **Give control back** in the Pack workspace. Main stops/drains agent actions
-  and acknowledges manual input before takeover. Return checks the same
+  **Give control back** in the Pack workspace. Main stops agent actions and
+  confirms a safe handoff before allowing manual input. Return checks the same
   current task/session, obtains a fresh current-page observation, and replans
-  from that page; it never replays the old action queue. Failure or uncertain
-  native gating leaves dispatch stopped. Bind asynchronous operations to the
-  trusted window, canonical workspace identity/revision, request and session
+  from that page; it never replays the old action queue. An interrupted Pack
+  Chat capture follows [browser takeover and capture retry](#browser-takeover-and-capture-retry).
+  Failure or uncertain native gating leaves dispatch stopped.
+  Bind asynchronous operations to the trusted window, canonical workspace
+  identity/revision, request and session
   IDs, lifecycle generation, browser/navigation generation, and control epoch.
   Recheck before dispatch and after asynchronous work. A stale result cannot
   send evidence, edit a candidate, resume a browser, or install a Pack.
@@ -2353,13 +2413,15 @@ draft preview without browser `evidenceIds`. Label it **Draft preview — no
 browser evidence**. Keep fidelity and library acceptance blocked until the
 author supplies the required evidence.
 
-For initial creation, continue from a schema-valid generated candidate to
-save, build, preview, and validation without a candidate-schema approval or
-generic **Continue** action. The first Component Pack request has no
-workspace tools because no candidate exists yet. After Main saves the first
-candidate, it continues the same task once with the workspace tools, so the
-agent can compare, repair, and complete the Pack. Main continues even when
-the first build fails, so the agent can repair it.
+In guided creation, save the generated candidate and pause for author review.
+When the author continues, save the current edits, then build and preview.
+
+In Pack Chat, save the first candidate and continue with the workspace tools
+without building it first. The agent can build isolated previews to compare
+components with reviewed captures and repair differences. If a capture or
+its accompanying page text and styles need review, direct the author to
+**Overview**. Wait for the author to accept or reject the captures before
+the final build. Do not ask the author to approve the candidate schema.
 Later refinement keeps its separate inline
 draft-change decision. **Stop** remains operable while a stage's asynchronous
 operation is pending; a general busy state must not disable cancellation.
@@ -3336,6 +3398,10 @@ late result after Stop, owner replacement, or window close.
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
 | PACK-49 limits active and waiting captures per Pack. | Hold one capture open and submit three more requests for the same Pack across multiple tabs. Verify one active operation, two waiting requests, and a busy message for the rejected request. Release the active operation and verify the waiting requests run without overlap and the rejected request never runs. | Planned |
 | PACK-49 cancels work on timeout and on Stop. | Queue a request longer than its capture budget and verify it gets the full budget when it starts. Force an active capture to time out with another waiting. Hold confirmation of work ending and cleanup in turn; verify the slot stays blocked until both arrive and the timed-out work never replays. Select **Stop** with one active capture and two waiting requests; verify the waiting requests never start and late results from canceled work are discarded. | Planned |
+| Browser takeover stops agent control and preserves committed capture progress. | Hold one capture before commit, queue another, and keep an earlier committed capture whose acknowledgement has not arrived. Select **Take over**. Verify that new agent actions stop immediately, manual input waits for safe handoff, and neither the late result nor the queued request changes the draft. Reopen the draft and verify that the earlier capture and its review status remain. Repeat with failed handoff confirmation and verify that agent dispatch stays stopped. | Planned |
+| Capture retry requires explicit re-sharing and a retry request, and runs only missing targets. | After takeover, try retrying without re-sharing, then re-share without requesting retry. Verify that neither starts capture. Request a retry with a current binding after cleanup. On one route, include a completed target, an otherwise complete target awaiting review, and a distinct missing capability or state. Check that the retry captures the missing target and skips the other two. | Planned |
+| Capture retry keeps the existing capture and consent gates. | Retry after site permission or the source binding is no longer valid and verify that no capture runs. With a valid share, verify that masking and review still apply, no new evidence goes to the model without Send consent, and retry does not admit the Pack to the library. | Planned |
+| Pack Chat brings forward scope review for explicitly named capture targets. | Start with accepted and auto-masked Home evidence. Twice request Kubernetes Center, Azure Kubernetes Service (AKS) create-cluster pages, and a cluster blade outside the saved scope. In Interactive and Autopilot, check that Chat shows the requested additions in the existing proposal, reuses it on repeat, and starts no out-of-scope capture before approval. Reject or invalidate the proposal and verify the scope and Home evidence remain unchanged. Approve a current proposal, then check that capture waits for required access and fills only the missing approved targets without submitting forms or changing Azure resources. | Planned |
 | PACK-49 preserves completed captures without weakening acceptance. | Race **Stop** against the draft commit in both orders and withhold the save acknowledgement. Reopen the draft and explicitly resume. Verify committed captures and review states persist, only unfinished work runs, and missing required evidence still blocks acceptance. | Planned |
 | PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
 | PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixture tests verify the 1% inclusive boundary and an over-limit difference, with a difference overlay. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
@@ -3403,7 +3469,7 @@ late result after Stop, owner replacement, or window close.
 | Automatic promotion uses confirmed fields, not defaults. | Choose **New Pack**, ask to create a Contoso Pack, and return no usable scope. Verify setup stays open with zero workspace or candidate saves. Reopen a defaults-only intake with a reference. Edit only the name in the Canvas, echo scope through `set-scope`, and return a continuation with null surfaces. Verify the name records an author edit, the surfaces retain their default origin, and neither handoff nor save occurs. Explicitly confirm that same surface in Chat and verify a valid continuation can promote. Restore the old default-based readiness condition and check that the defaults-only cases fail. | Planned |
 | Explicit creation preserves scope across turns and modes. | Supply full scope through the model or Canvas scope edits. Verify a later creation continuation with null fields retains earlier confirmed values after save and reopen. Verify valid component and icon creation in **Interactive** and **Autopilot**, with existing review rules. Verify **Plan** does not promote or save. Exercise manual **Create** with valid displayed values. | Planned |
 | Stopped or stale Pack turns have no late effects. | Hold a library read and a model reply; stop or replace the owning turn before releasing them. For component and icon promotion, hold the store operation immediately before the actual write commits. In separate cases, select **Stop** and replace the owner while held, then release the save. Verify zero new commits after invalidation and no late workspace attach, publish, navigation, or reply. Also hold attach or publish after a successful commit; invalidate, release, and verify the saved data remains but does not open or publish. Retry with current inputs. | Planned |
-| PACK-38 keeps creation in one stoppable task. | Follow automatic authoring, build, preview, and save. Stop during each stage and reject late results. With browsing disabled, build without browser evidence IDs. | Planned |
+| PACK-38 keeps creation in one stoppable task and pauses for candidate review before the final build. | Follow automatic authoring and verify that Main saves the generated candidate, then pauses for review. Confirm that intermediate preview-only builds and comparisons remain available, and that no final build starts until the author continues. Continue and verify that Main saves current edits, builds, and previews. Stop during each stage and reject late results. With browsing disabled, build without browser evidence IDs. | Planned |
 | PACK-39 puts a gallery beside Pack Chat. | Verify that a default Pack opens at `desktop-100` and offers no `desktop-125` profile. Open a Pack that declares both and switch components and profiles. Check fixture and reset behavior. Switch during preview and reject stale results after cleanup. Edit through Chat and show the result after build. Keep Pack messages separate and support keyboard use at 720 CSS pixels and 200% zoom. | Planned |
 | PACK-40 reopens saved Packs from one list. | Open a ready Pack from the list. Leave during build and reject late writes after the owner changes. Preserve saved work, prior library bytes, and unsent text. | Planned |
 | PACK-40 switches Packs without stale loads. | Select two Pack sidebar rows in quick succession. Verify a loading state appears and only the newest selection opens. | Planned |

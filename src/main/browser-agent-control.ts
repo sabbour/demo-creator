@@ -79,6 +79,20 @@ const requireFromMain = createRequire(__filename);
 export type { BrowserAgentTarget } from "./browser-session.js";
 export type { BrowserOwnerToken } from "./browser-owner-adapters.js";
 
+export async function stopBrowserAfterAbort(
+  control: Pick<BrowserAgentControl, "revokeAuthority" | "stop">,
+  abort: (cause: import("../shared/agent-stop-reasons.js").AgentStopCause) => Promise<void>,
+  cause: import("../shared/agent-stop-reasons.js").AgentStopCause,
+  reason: string,
+): Promise<void> {
+  control.revokeAuthority(reason);
+  try {
+    await abort(cause);
+  } finally {
+    await control.stop(reason);
+  }
+}
+
 export interface BrowserAgentControlOptions {
   /** Returns the open browser in this window that the agent can control, if any. */
   getTarget(browserId?: string): BrowserAgentTarget | null;
@@ -862,6 +876,8 @@ export class BrowserAgentControl {
   private readonly activeActions = new Map<number, string>();
   private readonly visibleBrowserActions = new Set<number>();
   private liveActivity: (DirectorBrowserActivity & { address: string; generation: number }) | null = null;
+  private browserAuthority = new AbortController();
+  private stopping: Promise<void> | null = null;
   private activeToolInvocationSignal: AbortSignal | undefined;
   private extractionStep: string | null = null;
   private readonly browserElementSnapshots = new WeakMap<Page, CachedBrowserElementSnapshot>();
@@ -975,6 +991,7 @@ export class BrowserAgentControl {
   }
 
   async share(browserId: string, enabled: boolean): Promise<BrowserAgentState> {
+    if (this.stopping) await this.stopping;
     if (!enabled) {
       if (this.browserId && this.browserId !== browserId) {
         throw new Error("This browser sharing request is no longer current.");
@@ -988,6 +1005,7 @@ export class BrowserAgentControl {
       throw new Error("Open a website in the browser before you share it with the agent.");
     }
     if (this.browser && this.browserId === browserId) return this.state();
+    if (this.browserAuthority.signal.aborted) this.browserAuthority = new AbortController();
     this.error = null;
     const generation = ++this.generation;
     await this.disconnect(null);
@@ -1050,6 +1068,19 @@ export class BrowserAgentControl {
   }
 
   async stop(reason: string | null = null): Promise<void> {
+    if (this.stopping) return this.stopping;
+    this.stopping = this.stopCurrent(reason);
+    try {
+      await this.stopping;
+    } finally {
+      if (this.stopping) this.stopping = null;
+    }
+  }
+
+  private async stopCurrent(reason: string | null): Promise<void> {
+    this.revokeAuthority(reason ?? "Browser authority stopped.");
+    const scope = packScopeKeyForBrowserOwner(this.options.getOwnerToken?.() ?? null);
+    if (scope) await packCaptureCoordinator.stop(scope);
     if (this.browser || this.connections.size) {
       try {
         this.options.onStopped?.({ reason: reason ?? "requested", callPath: callPathOf(new Error().stack) });
@@ -1057,11 +1088,15 @@ export class BrowserAgentControl {
         // Diagnostics never block cleanup.
       }
     }
+    await this.disconnect(reason);
+  }
+
+  revokeAuthority(reason: string): void {
+    this.browserAuthority.abort(new Error(reason));
     this.generation++;
     this.activeActions.clear();
     this.visibleBrowserActions.clear();
     this.refreshAction();
-    await this.disconnect(reason);
   }
 
   clearError(): void {
@@ -8125,24 +8160,39 @@ export class BrowserAgentControl {
         ...(page ? { pinnedPage: page, pinnedTabId: this.tabId(page) } : {}),
       }),
     });
-    return definitions.map((definition) =>
-      this.tool(
+    return definitions.map((definition) => {
+      if (definition.source === "saved-evidence") {
+        return this.unboundTool(
+          definition.name,
+          definition.description,
+          definition.properties,
+          async (args, invocation) => {
+            const result = await runToolWithDeadline(
+              definition.name,
+              mergeAbortSignals(this.options.getRequestSignal?.(), invocation?.signal),
+              browserToolExecutionTimeoutMs(definition.name),
+              () => definition.runSaved(args),
+            );
+            if (!("overlayPng" in result)) return JSON.stringify(result);
+            const { overlayPng: _overlayPng, ...summary } = result;
+            return JSON.stringify(summary);
+          },
+          ownerGuard,
+          definition.required,
+        );
+      }
+      return this.tool(
         definition.name,
         definition.description,
         definition.properties,
-        async (page, args, invocation) => {
-          const result = await definition.run(page, args, invocation);
-          if (typeof result === "string") return result;
-          if (!("overlayPng" in result)) return JSON.stringify(result);
-          const { overlayPng: _overlayPng, ...summary } = result;
-          return JSON.stringify(summary);
-        },
+        (page, args, invocation) => definition.run(page, args, invocation),
         this.generation,
         this.browserId!,
         ownerGuard,
         definition.required,
         expectedOwner,
-      ));
+      );
+    });
   }
 
   private tool(
@@ -8177,6 +8227,7 @@ export class BrowserAgentControl {
         const requestSignal = mergeAbortSignals(
           runSignal,
           invocation?.signal,
+          this.browserAuthority.signal,
         );
         this.activeToolInvocationSignal = requestSignal;
         const navigationTabId = rawArgs && typeof rawArgs === "object" &&
@@ -8185,7 +8236,6 @@ export class BrowserAgentControl {
           : this.activeTabId;
         let releaseNavigation: (() => void) | undefined;
         try {
-          throwIfAborted(requestSignal, "The browser action was cancelled.");
           if ((name === "browser_snapshot" ||
                name === "browser_screenshot" ||
                name.startsWith("browser_component_")) && navigationTabId) {
@@ -8195,11 +8245,15 @@ export class BrowserAgentControl {
             const pending = new Promise<void>((resolve) => { releaseNavigation = resolve; });
             this.navigationReads.set(navigationTabId, pending);
           }
+          if (!this.browser) {
+            return { textResultForLlm: "The author is not sharing a browser page.", resultType: "failure" };
+          }
           const activeBrowserId = assertOwner ? this.browserId : browserId ?? this.browserId;
           const activeGeneration = assertOwner ? this.generation : browserId ? generation : this.generation;
           if (!activeBrowserId) {
             return { textResultForLlm: "The author is not sharing a browser page.", resultType: "failure" };
           }
+          throwIfAborted(requestSignal, "The browser action was cancelled.");
 
           let args: Record<string, unknown>;
           try {
@@ -8270,7 +8324,7 @@ export class BrowserAgentControl {
                         },
                         cleanup: async (signal) => {
                           if (isPackCaptureTimeoutError(signal.reason) || !runSignal?.aborted) return;
-                          await this.stop("A Pack capture stopped before completion.");
+                          // The request-end listener already stops browser authority. This job only drains.
                         },
                       })
                     : await execute();
@@ -8364,7 +8418,7 @@ export class BrowserAgentControl {
     name: string,
     description: string,
     properties: Record<string, unknown>,
-    run: (args: Record<string, unknown>) => Promise<string>,
+    run: (args: Record<string, unknown>, invocation?: ToolInvocation) => Promise<string>,
     assertOwner: () => void = () => {},
     requiredKeys = Object.keys(properties),
   ): Tool {
@@ -8380,15 +8434,16 @@ export class BrowserAgentControl {
       skipPermission: true,
       handler: async (rawArgs, invocation) => {
         const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
+        const requestSignal = mergeAbortSignals(invocation?.signal, this.browserAuthority.signal);
         try {
           try {
             const args = this.validateArguments(rawArgs, properties, requiredKeys);
             assertOwner();
             const actionId = this.setAgentAction(name);
             const previousToolSignal = this.activeToolInvocationSignal;
-            this.activeToolInvocationSignal = invocation?.signal;
+            this.activeToolInvocationSignal = requestSignal;
             try {
-              const result = await run(args);
+              const result = await run(args, invocation);
               assertOwner();
               return result;
             } finally {

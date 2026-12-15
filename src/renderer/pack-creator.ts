@@ -5,7 +5,7 @@ import {
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
-import { componentPackCoverage } from "../shared/pack-component-coverage.js";
+import { captureReviewBlocker, componentPackCoverage } from "../shared/pack-component-coverage.js";
 import type { ComponentPackEditorState } from "./component-pack-editor/model.js";
 import {
   coverageReadyStatus,
@@ -2414,8 +2414,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function receiveSnapshot(snapshot: PackWorkspaceSnapshotV1, persisted?: boolean): void {
-    if (!mounted || closedWorkspaceIds.has(snapshot.workspaceId)) return;
-    if (!current && !allowInitialSnapshot) return;
+    if (!mounted || iconSnapshot || closedWorkspaceIds.has(snapshot.workspaceId)) return;
     if (persisted && current?.workspaceId === snapshot.workspaceId &&
         current.revision === snapshot.revision) {
       // A save writes the current revision without changing it.
@@ -5711,7 +5710,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!task) {
       section.append(node(
         "p",
-        "One task saves the brief, prepares a Send review, creates the candidate, then saves, builds, and previews it.",
+        "Review the request before sending it. Then review the saved draft before the final build and preview.",
         "pack-panel-hint",
       ));
       section.append(actionButton("Start Pack creation", () => { void startCreationTask(); }, {
@@ -5738,7 +5737,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       review: "Review",
     };
     section.append(node("p", `${stageNames[task.stage]} · ${task.status}`, "pack-model-state"));
-    section.append(node("p", task.message, "pack-panel-hint"));
+    const blocker = task.pauseReason === "candidate-review" ? captureReviewBlocker(snapshot) : null;
+    section.append(node("p", blocker ?? task.message, "pack-panel-hint"));
 
     if (task.status === "running" || task.status === "paused") {
       section.append(actionButton("Stop task", () => { void stopCreationTask(); }, {
@@ -5748,13 +5748,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     if (task.status === "paused" && task.pauseReason !== "send-review") {
       const label = task.pauseReason === "candidate-review"
-        ? "Continue to save, build, and preview"
+        ? "Save edits and build preview"
         : task.pauseReason === "preview-review"
           ? "Retry preview"
           : "Check Send requirements again";
       section.append(actionButton(label, () => { void continueCreationTask(); }, {
         appearance: "primary",
-        disabled: Boolean(busy),
+        disabled: Boolean(busy) || Boolean(blocker),
         focusKey: "continue-creation-task",
       }));
     }

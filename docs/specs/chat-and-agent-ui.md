@@ -3536,6 +3536,13 @@ Project, Prototype, or Pack. A pin identifies one exact accepted version by
 Pack ID, version, and package content hash. Tagging a Pack does not select
 the workspace that handles the message.
 
+A saved Pack draft can also be selected from the same `@` picker. A draft tag
+sets the exact writable Pack draft and revision as the message destination.
+The draft identity remains the routing target. It does not become an accepted
+Pack Reference, dependency, or version pin. Chief Director removes the draft
+tag from the Pack Chat message and sends that text to the selected draft's
+saved Chat. The author does not need to accept the Pack first.
+
 **Current behavior.** [Director's `@` picker](../../src/renderer/index.ts#L18020)
 uses [workspace options](../../src/renderer/director-composer.ts#L703),
 inserts plain `@` text, and switches the message
@@ -3549,8 +3556,10 @@ Component Pack Chat offers accepted Icon Packs and shows removable tags
 without links.
 
 **Picker.** In Chief Director, `@` offers accepted Icon Packs and Component
-Packs from Library, even when no workspace is open. Keep Project and Pack
-workspaces, draft and intake records, and timeline history out of the picker.
+Packs from Library and saved writable Pack drafts, even when no workspace is
+open. Show a draft as the destination kind, not as an accepted version.
+Keep Project workspaces, Pack intake records, and timeline history out of the
+picker.
 Project and Prototype Chat offer both Pack kinds alongside their existing
 edition and Reference choices. Component Pack Chat offers both kinds as
 References; [the Pack specification](./product-packs.md#accepted-pack-references-in-chat--proposed)

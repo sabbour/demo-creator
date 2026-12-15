@@ -12,6 +12,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import type { IpcMainInvokeEvent } from "electron";
 import {
   BrowserAgentControl,
+  stopBrowserAfterAbort,
   canContinueIconDiscoveryScroll,
   iconDiscoveryScrollBudgetMs,
   iconDiscoveryScrollLimitReason,
@@ -157,6 +158,39 @@ function makeControl(options: {
     setTarget(value: typeof target) { target = value; }
   };
 }
+
+test("browser takeover records the takeover reason before disconnect and revokes new actions", async () => {
+  const page = makePage();
+  let ownerCalls = 0;
+  const owner = { kind: "pack" as const, id: "takeover-reason", generation: 1, packScopeKey: "pack:takeover-reason" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => { ownerCalls += 1; },
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  await control.share(browserId, true);
+  const causes: string[] = [];
+  let stopped = false;
+  const stop = control.stop.bind(control);
+  control.stop = async (reason) => {
+    stopped = true;
+    await stop(reason);
+  };
+
+  await stopBrowserAfterAbort(control, async (cause) => {
+    causes.push(cause);
+    assert.equal(control.state().sharing, true);
+    const result = await getTool(control, "browser_click")({ selector: "button" });
+    assert.equal((result as { resultType?: string }).resultType, "failure");
+  }, "browser-taken-over", "The author took control.");
+
+  assert.deepEqual(causes, ["browser-taken-over"]);
+  assert.equal(stopped, true);
+  assert.equal(control.state().sharing, false);
+  assert.equal(page.clicks, 0);
+  assert.ok(ownerCalls >= 1);
+});
 
 test("browser snapshot reuses its compact cache and invalidates it after DOM change", async () => {
   const page = makePage();
@@ -10496,3 +10530,73 @@ test("issue 38: when trial passes and real click is slow to navigate, deadline d
 
 
 
+
+test("saved screenshot comparisons run without a shared page while live reads still need one", async () => {
+  let owner = { kind: "pack" as const, id: "saved-compare", generation: 1 };
+  let connects = 0;
+  const compared: unknown[] = [];
+  let requestController = new AbortController();
+  let holdComparison = false;
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => requestController.signal,
+    onStateChanged: () => {},
+    connect: async () => { connects += 1; return makeBrowser([makePage().page]).browser; },
+    compareComponentScreenshots: async (args) => {
+      compared.push(args);
+      if (holdComparison) return new Promise<never>(() => {});
+      if (args.evidenceId === "missing") {
+        throw new Error("The comparison evidence is not linked to the current component.");
+      }
+      return { status: "differences-found", differingPixelRatio: 0.042, overlayPng: Buffer.from("x") } as never;
+    },
+    comparePatternScreenshots: async () =>
+      ({ status: "matched", differingPixelRatio: 0, structureDifferences: [] }) as never,
+  });
+  const tools = control.packTools(owner);
+  const run = (name: string, args: unknown) =>
+    (tools.find((tool) => tool.name === name)!.handler as (args: unknown) => Promise<unknown>)(args);
+  const component = { evidenceId: "ev-1", componentId: "recent", profileId: "desktop", stateId: "default" };
+
+  const measured = JSON.parse(String(await run("browser_compare_component_screenshots", component)));
+  assert.deepEqual(measured, { status: "differences-found", differingPixelRatio: 0.042 });
+  assert.deepEqual(compared, [component]);
+  const pattern = JSON.parse(String(await run("browser_compare_pattern_screenshots",
+    { evidenceId: "ev-2", patternId: "favorites", profileId: "desktop", stateId: "default" })));
+  assert.equal(pattern.status, "matched");
+
+  const missing = await run("browser_compare_component_screenshots", { ...component, evidenceId: "missing" });
+  assert.deepEqual(missing, {
+    textResultForLlm: "The browser action failed: The comparison evidence is not linked to the current component.",
+    resultType: "failure",
+  });
+  assert.deepEqual(await run("browser_component_styles", { selector: "body" }), {
+    textResultForLlm: "The author is not sharing a browser page.",
+    resultType: "failure",
+  });
+
+  const runWith = (args: unknown, signal: AbortSignal) =>
+    (tools.find((tool) => tool.name === "browser_compare_component_screenshots")!
+      .handler as (args: unknown, invocation: unknown) => Promise<unknown>)(
+      args, { sessionId: "s", toolCallId: "c", toolName: "browser_compare_component_screenshots", arguments: {}, signal });
+  const cancelled = { textResultForLlm: "The browser action failed: The browser action was cancelled.", resultType: "failure" };
+  assert.deepEqual(await runWith(component, AbortSignal.abort()), cancelled);
+  requestController = new AbortController();
+  requestController.abort();
+  assert.deepEqual(await run("browser_compare_component_screenshots", component), cancelled);
+  requestController = new AbortController();
+  assert.equal(compared.length, 2);
+  const invocationController = new AbortController();
+  holdComparison = true;
+  const pending = runWith(component, invocationController.signal);
+  invocationController.abort();
+  assert.deepEqual(await pending, cancelled);
+  holdComparison = false;
+
+  owner = { kind: "pack", id: "other-workspace", generation: 1 };
+  const stale = await run("browser_compare_component_screenshots", component) as { textResultForLlm: string };
+  assert.match(stale.textResultForLlm, /owner changed/u);
+  assert.equal(compared.length, 3);
+  assert.equal(connects, 0);
+});

@@ -54,6 +54,38 @@ export interface DirectorPackReferenceMention extends AcceptedPackReferenceValue
   end: number;
 }
 
+export interface DirectorPackDraftMention {
+  kind: "pack-draft";
+  packId: string;
+  workspaceId: string;
+  draftRevision: number;
+  packKind?: "icons" | "components";
+  name: string;
+  label: string;
+  start: number;
+  end: number;
+}
+
+export type DirectorPackMention =
+  | DirectorPackReferenceMention
+  | DirectorPackDraftMention;
+
+export function packDraftReferenceKey(
+  reference: Pick<DirectorPackDraftMention, "workspaceId" | "draftRevision">,
+): string {
+  return `draft:${reference.workspaceId}:${reference.draftRevision}`;
+}
+
+export function packMentionKey(
+  reference: Pick<DirectorPackMention, "kind" | "packId"> &
+    Partial<Pick<DirectorPackReferenceMention, "version" | "contentHash">> &
+    Partial<Pick<DirectorPackDraftMention, "workspaceId" | "draftRevision">>,
+): string {
+  return reference.kind === "pack-draft"
+    ? packDraftReferenceKey(reference as DirectorPackDraftMention)
+    : acceptedPackReferenceKey(reference as DirectorPackReferenceMention);
+}
+
 export function acceptedPackReferenceKey(
   reference: Pick<AcceptedPackReferenceValue, "packId" | "version" | "contentHash">,
 ): string {
@@ -98,6 +130,7 @@ export function reconcileDirectorPackReferenceMentions(
       previous[previous.length - suffix - 1] === next[next.length - suffix - 1]) {
     suffix += 1;
   }
+
   const oldEnd = previous.length - suffix;
   const shift = (next.length - suffix) - oldEnd;
   return mentions.flatMap((mention) => {
@@ -107,6 +140,18 @@ export function reconcileDirectorPackReferenceMentions(
     if (prefix < mention.end && oldEnd > mention.start) return [];
     return [{ ...mention }];
   });
+}
+
+export function reconcileDirectorPackMentions(
+  previous: string,
+  next: string,
+  mentions: readonly DirectorPackMention[],
+): DirectorPackMention[] {
+  return reconcileDirectorPackReferenceMentions(
+    previous,
+    next,
+    mentions as DirectorPackReferenceMention[],
+  );
 }
 
 export function removeDirectorPackReferenceMention(
@@ -122,6 +167,7 @@ export function removeDirectorPackReferenceMention(
       mentions: mentions.filter((item) => item !== mention),
     };
   }
+
   const removeEnd = mention.end + (value[mention.end] === " " ? 1 : 0);
   const removedLength = removeEnd - mention.start;
   return {
@@ -132,6 +178,18 @@ export function removeDirectorPackReferenceMention(
         ? { ...item, start: item.start - removedLength, end: item.end - removedLength }
         : { ...item }),
   };
+}
+
+export function removeDirectorPackMention(
+  value: string,
+  mention: DirectorPackMention,
+  mentions: readonly DirectorPackMention[],
+): { value: string; caret: number; mentions: DirectorPackMention[] } {
+  return removeDirectorPackReferenceMention(
+    value,
+    mention as DirectorPackReferenceMention,
+    mentions as DirectorPackReferenceMention[],
+  );
 }
 
 export interface DirectorTargetOption {
@@ -886,6 +944,7 @@ export function buildDirectorTargetOptions(
             ? "intake"
             : "draft",
         ...(owner.packVersion ? { version: owner.packVersion } : {}),
+        ...(owner.lifecycle !== "accepted" ? { workspaceId: owner.id } : {}),
         ...(typeof owner.draftRevision === "number" ? { draftRevision: owner.draftRevision } : {}),
       };
       const isAccepted = owner.lifecycle === "accepted";

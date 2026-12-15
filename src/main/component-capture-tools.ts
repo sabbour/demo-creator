@@ -493,21 +493,36 @@ const componentCaptureResultCaches = new WeakMap<Page, {
   pending: Map<string, Promise<string>>;
 }>();
 
-export interface ComponentCaptureToolDefinition {
+interface ComponentCaptureToolDefinitionBase {
   name: ComponentCaptureToolName;
   description: string;
   properties: Record<string, unknown>;
   required: string[];
+}
+
+/** Reads the shared page. */
+export interface LiveComponentCaptureToolDefinition extends ComponentCaptureToolDefinitionBase {
+  source?: "page";
   run(
     page: Page,
     args: Record<string, unknown>,
     invocation?: { signal?: AbortSignal },
-  ): Promise<string | ComponentScreenshotComparison | {
+  ): Promise<string>;
+}
+
+/** Compares saved workspace evidence with the isolated preview. It never reads the shared page. */
+export interface SavedEvidenceComponentCaptureToolDefinition extends ComponentCaptureToolDefinitionBase {
+  source: "saved-evidence";
+  runSaved(args: Record<string, unknown>): Promise<ComponentScreenshotComparison | {
     status: "matched" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: PatternStructureComparison["differences"];
   }>;
 }
+
+export type ComponentCaptureToolDefinition =
+  | LiveComponentCaptureToolDefinition
+  | SavedEvidenceComponentCaptureToolDefinition;
 
 export function componentCaptureToolDefinitions(
   options: ComponentCaptureToolOptions,
@@ -712,7 +727,8 @@ export function componentCaptureToolDefinitions(
         stateId: { type: "string" },
       },
       required: ["evidenceId", "componentId", "profileId", "stateId"],
-      run: async (_page, args) => options.compare({
+      source: "saved-evidence",
+      runSaved: async (args) => options.compare({
         evidenceId: requireText(args.evidenceId, "evidenceId"),
         componentId: requireText(args.componentId, "componentId"),
         profileId: requireText(args.profileId, "profileId"),
@@ -729,7 +745,8 @@ export function componentCaptureToolDefinitions(
         stateId: { type: "string" },
       },
       required: ["evidenceId", "patternId", "profileId", "stateId"],
-      run: async (_page, args) => {
+      source: "saved-evidence",
+      runSaved: async (args) => {
         if (!options.comparePattern) throw new Error("Pattern screenshot comparison is unavailable.");
         return options.comparePattern({
           evidenceId: requireText(args.evidenceId, "evidenceId"),

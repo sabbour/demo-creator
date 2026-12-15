@@ -204,10 +204,17 @@ import {
   acceptedPackKindLabel,
   acceptedPackReferenceKey,
   acceptedPackReferenceLabel,
+  packDraftReferenceKey,
+  packMentionKey,
   reconcileDirectorPackReferenceMentions,
+  reconcileDirectorPackMentions,
   removeDirectorPackReferenceMention,
+  removeDirectorPackMention,
   type AcceptedPackReferenceValue,
+  type DirectorPackDraftMention,
+  type DirectorPackMention,
   type DirectorPackReferenceMention,
+  type DirectorTargetOption,
 } from "./director-composer.js";
 import type {
   DirectorCreationPrepareResult,
@@ -3276,7 +3283,7 @@ let directorVoiceDraftKey: string | null = null;
 let directorVoiceDraftRevision = 0;
 let directorVoiceSelectionRevision = 0;
 const directorReferenceSelections = new Map<string, Set<string>>();
-const directorPackReferenceMentions = new Map<string, DirectorPackReferenceMention[]>();
+const directorPackReferenceMentions = new Map<string, DirectorPackMention[]>();
 const workspaceFilesState = createWorkspaceFilesViewState();
 const directorHistory: Array<{
   destination: DirectorDestination;
@@ -9163,7 +9170,9 @@ function currentDirectorPackReferences(
   recipientKey: string,
   textarea?: HTMLTextAreaElement,
 ): AcceptedPackReferenceValue[] {
-  const mentions = directorPackReferenceMentions.get(recipientKey) ?? [];
+  const mentions = (directorPackReferenceMentions.get(recipientKey) ?? [])
+    .filter((mention): mention is DirectorPackReferenceMention =>
+      mention.kind !== "pack-draft");
   const choicesByKey = new Map(directorPackMentionChoices.map((choice) =>
     [acceptedPackReferenceKey(choice), choice]));
   return mentions.flatMap((mention) => {
@@ -9180,6 +9189,32 @@ function currentDirectorPackReferences(
       label: mention.label,
     }];
   });
+}
+
+function currentDirectorPackDraftMention(
+  recipientKey: string,
+  targetOptions: readonly DirectorTargetOption[],
+  textarea?: HTMLTextAreaElement,
+): DirectorTargetOption | null {
+  const mentions = (directorPackReferenceMentions.get(recipientKey) ?? [])
+    .filter((mention): mention is DirectorPackDraftMention =>
+      mention.kind === "pack-draft");
+  if (mentions.length > 1) {
+    throw new Error("Select only one Pack draft as the message destination.");
+  }
+  const mention = mentions[0];
+  if (!mention) return null;
+  if (textarea && textarea.value.slice(mention.start, mention.end) !== `@${mention.label}`) {
+    throw new Error("The selected Pack draft mention changed. Select it again.");
+  }
+  const current = targetOptions.find((item) =>
+    item.target.kind === "pack" &&
+    item.target.lifecycle === "draft" &&
+    item.target.packId === mention.packId &&
+    item.target.workspaceId === mention.workspaceId &&
+    item.target.draftRevision === mention.draftRevision);
+  if (!current) throw new Error("The selected Pack draft is no longer available. Select it again.");
+  return current;
 }
 
 function directorTextWithoutPackMentions(
@@ -18638,11 +18673,17 @@ function renderContent(): void {
       const text = rawDraft.trim();
       if (!text) return;
       const selectedPackReferences = currentDirectorPackReferences(activeDraftKey, textarea);
+      const selectedPackDraft = currentDirectorPackDraftMention(
+        activeDraftKey,
+        targetOptions,
+        textarea,
+      );
       directorPreparedPackReferences = selectedPackReferences;
       const availablePackReferenceKeys = new Set(directorPackMentionChoices.map(
         acceptedPackReferenceKey));
       if (selectedPackReferences.length !==
-          (directorPackReferenceMentions.get(activeDraftKey)?.length ?? 0) ||
+          (directorPackReferenceMentions.get(activeDraftKey)?.filter((mention) =>
+            mention.kind !== "pack-draft").length ?? 0) ||
           selectedPackReferences.some((reference) =>
             !availablePackReferenceKeys.has(acceptedPackReferenceKey(reference)))) {
         setNotice("An accepted Pack reference changed or is unavailable. Remove or select the exact Pack version again.", true);
@@ -18650,7 +18691,8 @@ function renderContent(): void {
       }
       forceDirectorThreadToBottom = true;
       const routingText = directorTextWithoutPackMentions(text, activeDraftKey);
-      const useCreation = directorUsesCreationRoute(routingText, ownerAvailable);
+      const useCreation = !selectedPackDraft &&
+        directorUsesCreationRoute(routingText, ownerAvailable);
       if (useCreation) {
         directorSendPending = true;
         directorSendError = "";
@@ -18731,8 +18773,12 @@ function renderContent(): void {
         const prepared = await prepareDirectorComposerMessage(
           (request) => window.demoCreator.prepareDirectorSend(request),
           {
-          ...(targetHint?.ready ? { target: targetHint.target } : {}),
-          message: directorDrafts.get(activeDraftKey),
+          ...((selectedPackDraft?.ready ? selectedPackDraft : targetHint)?.ready
+            ? { target: (selectedPackDraft?.ready ? selectedPackDraft : targetHint)!.target }
+            : {}),
+          message: selectedPackDraft
+            ? routingText
+            : directorDrafts.get(activeDraftKey),
           modelId,
           ...(selectedReasoningEffort ? { reasoningEffort: selectedReasoningEffort } : {}),
           mode: directorExecutionMode,
@@ -18808,20 +18854,41 @@ function renderContent(): void {
         const item = document.createElement("span");
         item.className = "chat-mention-chip director-mention-chip";
         item.setAttribute("role", "listitem");
-        const unavailable = directorPackMentionChoicesLoaded &&
-          !directorPackMentionChoices.some((choice) =>
-          acceptedPackReferenceKey(choice) === acceptedPackReferenceKey(mention));
+        const unavailable = mention.kind === "pack-draft"
+          ? !targetOptions.some((option) =>
+              option.target.kind === "pack" &&
+              option.target.lifecycle === "draft" &&
+              option.target.workspaceId === mention.workspaceId &&
+              option.target.draftRevision === mention.draftRevision)
+          : directorPackMentionChoicesLoaded &&
+            !directorPackMentionChoices.some((choice) =>
+              acceptedPackReferenceKey(choice) === acceptedPackReferenceKey(mention));
         item.classList.toggle("chat-mention-unavailable", unavailable);
-        const open = button("", () => { void openAcceptedPackReference(mention); }, {
+        const open = button("", () => {
+          if (mention.kind === "pack-draft") {
+            const target = targetOptions.find((option) =>
+              option.target.kind === "pack" &&
+              option.target.workspaceId === mention.workspaceId &&
+              option.target.draftRevision === mention.draftRevision);
+            directorSelectedTargetKey = target?.key ?? directorSelectedTargetKey;
+            renderContent();
+          } else {
+            void openAcceptedPackReference(mention);
+          }
+        }, {
           className: "button button-quiet chat-mention-label chat-mention-open",
           appearance: "transparent",
-          ariaLabel: `Open ${mention.name} ${mention.version}`,
+          ariaLabel: mention.kind === "pack-draft"
+            ? `Select ${mention.name} draft`
+            : `Open ${mention.name} ${mention.version}`,
           disabled: unavailable,
         });
         updateFluentButton(open, { children: [
           fluentIconElement("folder", "chat-mention-icon"),
           fluentTextElement("span", mention.name, "chat-mention-name"),
-          fluentTextElement("span", mention.version, "chat-mention-version"),
+          fluentTextElement("span",
+            mention.kind === "pack-draft" ? "Draft" : mention.version,
+            "chat-mention-version"),
           ...(unavailable
             ? [fluentTextElement("span", "Unavailable", "chat-mention-status")]
             : []),
@@ -18830,7 +18897,7 @@ function renderContent(): void {
           if (event.key === "Enter") event.stopPropagation();
         });
         const remove = button("", () => {
-          const result = removeDirectorPackReferenceMention(
+          const result = removeDirectorPackMention(
             textarea.value, mention, directorPackReferenceMentions.get(activeDraftKey) ?? []);
           textarea.value = result.value;
           directorDrafts.set(activeDraftKey, result.value);
@@ -18841,7 +18908,9 @@ function renderContent(): void {
           textarea.setSelectionRange(result.caret, result.caret);
         }, {
           className: "button button-quiet chat-mention-remove",
-          ariaLabel: `Remove ${mention.name} ${mention.version}`,
+          ariaLabel: mention.kind === "pack-draft"
+            ? `Remove ${mention.name} draft`
+            : `Remove ${mention.name} ${mention.version}`,
           iconName: "dismiss",
         });
         remove.addEventListener("keydown", (event) => {
@@ -18878,21 +18947,47 @@ function renderContent(): void {
     mentionPicker.className = "director-slash-picker director-mention-picker";
     mentionPicker.setAttribute("role", "listbox");
     mentionPicker.id = "director-mention-listbox";
-    mentionPicker.setAttribute("aria-label", "Accepted Pack References");
+    mentionPicker.setAttribute("aria-label", "Pack references and drafts");
     let activeMentionValue = "";
     let mentionInsertionStart = 0;
     let mentionInsertionEnd = 0;
-    const directorMentionValues = (): AcceptedPackReferenceChoice[] => directorPackMentionChoices;
+    type DirectorMentionChoice =
+      | AcceptedPackReferenceChoice
+      | (DirectorPackDraftMention & { itemCount?: number });
+    const directorMentionValues = (): DirectorMentionChoice[] => [
+      ...targetOptions.flatMap((option) => {
+        if (option.target.kind !== "pack" || option.target.lifecycle !== "draft" ||
+            !option.target.workspaceId || option.target.draftRevision === undefined) return [];
+        const targetPackId = option.target.packId;
+        const owner = directorProjection?.owners.find((item) =>
+          item.kind === "pack" && item.id === targetPackId);
+        return [{
+          kind: "pack-draft" as const,
+          packId: targetPackId,
+          workspaceId: option.target.workspaceId,
+          draftRevision: option.target.draftRevision,
+          ...(owner?.packIconCount !== undefined ? { packKind: "icons" as const }
+            : { packKind: "components" as const }),
+          name: owner?.label ?? option.label.replace(/ \(Pack draft\)$/u, ""),
+          label: owner?.label ?? option.label.replace(/ \(Pack draft\)$/u, ""),
+          start: 0,
+          end: 0,
+          ...(owner?.packIconCount !== undefined ? { itemCount: owner.packIconCount } : {}),
+        }];
+      }),
+      ...directorPackMentionChoices,
+    ];
     const renderMentionPicker = () => {
       const match = /(?:^|\s)@([^\s@]*)$/u.exec(textarea.value.slice(0, textarea.selectionStart));
       const query = match?.[1]?.toLocaleLowerCase() ?? null;
       const suggestions = query === null ? [] : directorMentionValues().filter((option) =>
-        `${option.name} ${option.version} ${option.packId} ${acceptedPackKindLabel(option.kind)}`
+        `${option.name} ${"version" in option ? option.version : ""} ${option.packId} ${
+          option.kind === "pack-draft" ? "Pack draft" : acceptedPackKindLabel(option.kind)}`
           .toLocaleLowerCase().includes(query));
       if (!suggestions.some((option) =>
-        acceptedPackReferenceKey(option) === activeMentionValue)) {
+        packMentionKey(option) === activeMentionValue)) {
         activeMentionValue = suggestions[0]
-          ? acceptedPackReferenceKey(suggestions[0])
+          ? packMentionKey(suggestions[0])
           : "";
       }
       mentionInsertionEnd = textarea.selectionStart;
@@ -18900,11 +18995,13 @@ function renderContent(): void {
         ? textarea.selectionStart - (match[1]?.length ?? 0) - 1
         : textarea.selectionStart;
       mentionPicker.replaceChildren(...suggestions.map((option) => {
-        const key = acceptedPackReferenceKey(option);
-        const label = acceptedPackReferenceLabel(option, directorPackMentionChoices);
+        const key = packMentionKey(option);
+        const label = "version" in option
+          ? acceptedPackReferenceLabel(option, directorPackMentionChoices)
+          : option.label;
         const control = button("", () => {
           if ((directorPackReferenceMentions.get(activeDraftKey) ?? []).some((mention) =>
-            acceptedPackReferenceKey(mention) === key)) {
+            packMentionKey(mention) === key)) {
             mentionPicker.hidden = true;
             textarea.focus();
             return;
@@ -18946,7 +19043,9 @@ function renderContent(): void {
           fluentTextElement("span", label, "director-mention-name"),
           fluentTextElement(
             "span",
-            `${acceptedPackKindLabel(option.kind)} · ${acceptedPackItemLabel(option)}`,
+            option.kind === "pack-draft"
+              ? `Pack draft · revision ${option.draftRevision}`
+              : `${acceptedPackKindLabel(option.kind)} · ${acceptedPackItemLabel(option)}`,
             "director-mention-meta",
           ),
         ] });
@@ -18972,7 +19071,7 @@ function renderContent(): void {
       const mentions = directorPackReferenceMentions.get(activeDraftKey) ?? [];
       directorPackReferenceMentions.set(
         activeDraftKey,
-        reconcileDirectorPackReferenceMentions(previousDraft, textarea.value, mentions),
+        reconcileDirectorPackMentions(previousDraft, textarea.value, mentions),
       );
       directorComposerHistoryNavigator.reset();
       directorVoiceDraftRevision += 1;
@@ -18998,16 +19097,17 @@ function renderContent(): void {
         const options = directorMentionValues().filter((option) => {
           const query = /(?:^|\s)@([^\s@]*)$/u.exec(
             textarea.value.slice(0, textarea.selectionStart))?.[1]?.toLocaleLowerCase() ?? "";
-          return `${option.name} ${option.version} ${option.packId} ${acceptedPackKindLabel(option.kind)}`
+          return `${option.name} ${"version" in option ? option.version : ""} ${option.packId} ${
+            option.kind === "pack-draft" ? "Pack draft" : acceptedPackKindLabel(option.kind)}`
             .toLocaleLowerCase().includes(query);
         });
         const current = options.findIndex((option) =>
-          acceptedPackReferenceKey(option) === activeMentionValue);
+          packMentionKey(option) === activeMentionValue);
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
           event.preventDefault();
           if (options.length) {
             const offset = event.key === "ArrowDown" ? 1 : -1;
-            activeMentionValue = acceptedPackReferenceKey(
+            activeMentionValue = packMentionKey(
               options[(current + offset + options.length) % options.length]!,
             );
             renderMentionPicker();

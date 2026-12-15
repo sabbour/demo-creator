@@ -693,6 +693,91 @@ test("Component Pack fidelity uses mapped capture state IDs", () => {
     gap.startsWith(`${component.name}:`) && gap.includes("disabled state")), false);
 });
 
+test("a masked screenshot needs review only while its captured text or styles are pending", () => {
+  const snapshot = componentPackEditorFixture();
+  const screenshot = snapshot.selectedEvidence[0]!;
+  screenshot.review = "auto-masked";
+  screenshot.autoMask = { version: 1, status: "masked", reason: null, framesChecked: 1, masks: [] };
+  const needsReview = () => componentPackCoverage(snapshot).gaps.some((gap) => gap.itemId === "capture-review");
+  assert.equal(needsReview(), false);
+  snapshot.selectedEvidence.push({
+    ...screenshot,
+    evidenceId: "page-text",
+    groupId: screenshot.groupId ?? screenshot.evidenceId,
+    representation: "dom",
+    review: "pending",
+  });
+
+  assert.equal(needsReview(), true);
+  snapshot.selectedEvidence.at(-1)!.review = "reviewed";
+  assert.equal(needsReview(), false);
+});
+
+test("coverage identifies durable target-specific evidence without requiring review", () => {
+  const snapshot = componentPackEditorFixture();
+  snapshot.brief.surfaces = [{
+    surfaceId: "storage-route",
+    description: "Storage route",
+  }];
+  const componentTarget = snapshot.selectedEvidence.find((item) =>
+    item.evidenceId === "evidence-command-bar-default-desktop");
+  const patternTargets = snapshot.selectedEvidence.filter((item) =>
+    item.evidenceId.startsWith("evidence-pattern-storage-accounts-"));
+  assert.ok(componentTarget);
+  assert.equal(patternTargets.length, 2);
+  componentTarget.review = "pending";
+  for (const target of patternTargets) target.review = "pending";
+  for (const target of [componentTarget, ...patternTargets]) {
+    target.provenance = {
+      ...target.provenance!,
+      captureContext: {
+        ...target.provenance!.kind !== "accepted-pack"
+          ? target.provenance!.captureContext
+          : undefined,
+        referenceId: "portal",
+        surfaceId: "storage-route",
+        targetId: target === componentTarget ? "command-bar" : "storage-accounts",
+        profileId: target.renderProfile!.profileId,
+        stateDescription: target === componentTarget ? "Default command bar" : "Storage list",
+        stateId: "default",
+      },
+    } as typeof target.provenance;
+  }
+  const commandBar = snapshot.candidate!.output.components.find((item) =>
+    item.componentId === "command-bar")!;
+  const peer = snapshot.candidate!.output.components.find((item) =>
+    item.componentId === "resource-group-picker")!;
+  commandBar.targets = ["storage-route"];
+  peer.targets = ["storage-route"];
+  commandBar.evidenceIds = [];
+  peer.evidenceIds = [];
+  const patternsFile = snapshot.candidate!.output.files.find((file) =>
+    file.path === "design/patterns.json")!;
+  const patterns = JSON.parse(patternsFile.content) as {
+    patterns: Array<{ patternId: string; evidence: unknown[] }>;
+  };
+  patterns.patterns.find((pattern) =>
+    pattern.patternId === "storage-accounts")!.evidence = [];
+  patternsFile.content = JSON.stringify(patterns);
+  snapshot.coveragePlan!.pages = {
+    "list-browse": {
+      status: "planned",
+      patternIds: ["storage-accounts"],
+    },
+  };
+  snapshot.coveragePlan!.components = [
+    { componentId: "command-bar", states: { default: { status: "capture", stateId: "default" } } },
+    { componentId: "resource-group-picker", states: { default: { status: "capture", stateId: "default" } } },
+  ];
+  const coverage = componentPackCoverage(snapshot);
+  const pageGap = coverage.gaps.find((item) => item.itemId === "list-browse");
+  const componentGap = coverage.gaps.find((item) => item.itemId === "command-bar");
+  const peerGap = coverage.gaps.find((item) => item.itemId === "resource-group-picker");
+  assert.match(pageGap?.suggestedNextAction ?? "", /Review and link the existing/u);
+  assert.match(componentGap?.suggestedNextAction ?? "", /Review and link the existing/u);
+  assert.match(peerGap?.suggestedNextAction ?? "", /Complete the component state matrix/u);
+});
+
 test("Component Pack editor does not request review for auto-masked captures", () => {
   const source = readFile(path.join(process.cwd(), "src/renderer/component-pack-editor/editor.ts"), "utf8");
   return source.then((text) => {

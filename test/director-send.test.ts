@@ -334,6 +334,43 @@ function makeIconPackOwner(
   });
 }
 
+test("Director routes an exact saved Pack draft without an accepted dependency", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-pack-draft-"));
+  const owner = makeIconPackOwner("azure-portal-pack");
+  let preparedTarget: DirectorTargetRef | undefined;
+  const service = new DirectorSendService({
+    userDataDirectory: dir,
+    resolveOwner: async () => owner,
+    prepareOwnerRequest: async (_owner, request) => {
+      preparedTarget = request.target;
+      return {
+        instructions: "",
+        payloadPreview: request.message,
+        summary: owner.ownerLabel,
+        preparedHandle: {},
+      };
+    },
+    dispatchOwnerRequest: async () => ({ accepted: true }),
+    runCoordinationTurn: async () => {},
+  });
+  const prepared = await service.prepareSend({
+    target: {
+      kind: "pack",
+      packId: owner.ownerId,
+      lifecycle: "draft",
+      workspaceId: owner.ownerId,
+      draftRevision: 0,
+    },
+    message: "Add the Azure Kubernetes Service scope.",
+    modelId: "model-live",
+  });
+  assert.deepEqual(preparedTarget, prepared.target);
+  assert.equal(prepared.target.kind, "pack");
+  assert.equal(prepared.target.kind === "pack" && prepared.target.workspaceId, owner.ownerId);
+  assert.equal(prepared.packReferenceVersions, undefined);
+  await rm(dir, { recursive: true, force: true });
+});
+
 test("Clearing Chief conversation persists while running work keeps reporting", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "director-clear-conversation-"));
   const oldConversationId = "11111111-1111-4111-8111-111111111111";
@@ -2709,6 +2746,7 @@ test("Autopilot Pack second failure stops without infinite loop and shows cause 
   try {
     let dispatchCount = 0;
     const owner = makeIconPackOwner("icon-pack-fail2");
+    owner.bindings = { ...owner.bindings, draftRevision: 1, workRevision: 1 };
 
     const service = new DirectorSendService({
       userDataDirectory: dir,
@@ -2771,6 +2809,7 @@ test("Autopilot Pack does not auto-retry after user Stop or denied permission", 
   try {
     let dispatchCount = 0;
     const owner = makeIconPackOwner("icon-pack-no-retry");
+    owner.bindings = { ...owner.bindings, draftRevision: 1, workRevision: 1 };
     let stopOnFirst = true;
 
     const service = new DirectorSendService({

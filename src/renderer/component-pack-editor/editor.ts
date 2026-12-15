@@ -641,8 +641,8 @@ function renderOverview(
   );
   page.append(summary);
 
-  page.append(element("h3", "", "Review queue"));
   const queue = element("div", "component-pack-queue");
+  const reviewGap = model.coverage.gaps.find((gap) => gap.itemId === "capture-review");
   const items: Array<{
     kind: string;
     tone: "positive" | "warning" | "danger";
@@ -651,7 +651,7 @@ function renderOverview(
     action: string;
     run(): void;
   }> = [
-    ...model.coverage.blockers.slice(0, 2).map((gap) => ({
+    ...model.coverage.blockers.filter((gap) => gap !== reviewGap?.missing).slice(0, 2).map((gap) => ({
       kind: "Blocks completion",
       tone: "warning" as const,
       title: gap,
@@ -684,7 +684,7 @@ function renderOverview(
       run: () => openSources(state, options, render),
     });
   }
-  if (!items.length) {
+  if (!items.length && !reviewGap) {
     items.push({
       kind: "Complete",
       tone: "positive" as const,
@@ -702,7 +702,7 @@ function renderOverview(
       button(item.action, item.run, "component-pack-link component-pack-queue-action"));
     queue.append(row);
   }
-  page.append(queue);
+  if (items.length) page.append(element("h3", "", "Review queue"), queue);
 
   const captures = model.snapshot.selectedEvidence.filter((receipt) =>
     receipt.representation === "screenshot" && (receipt.autoMask !== undefined || receipt.review === "pending"));
@@ -710,6 +710,7 @@ function renderOverview(
     const capturesHeading = element("div", "component-pack-section-heading");
     capturesHeading.append(element("h3", "", "Agent captures"));
     page.append(capturesHeading);
+    if (reviewGap) page.append(element("p", "", "Accept or reject pending captures before the final build."));
     const list = element("div", "component-pack-queue");
     for (const receipt of captures) {
       const row = element("div", "component-pack-queue-row component-pack-agent-capture-row");

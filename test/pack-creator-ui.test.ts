@@ -4732,6 +4732,29 @@ test("workspace changes reach the reference view and close waits for browser cle
   await flushPromises();
   assert.equal(closes, 1);
   assert.equal(changes.at(-1), null);
+  mounted.emit(makeSnapshot("workspace-close", 4, null));
+  assert.equal(changes.at(-1), null);
+  mounted.emit(makeSnapshot("workspace-next", 1, null));
+  assert.equal(changes.at(-1)?.workspaceId, "workspace-next");
+  mounted.dispose();
+});
+
+test("component workspace updates do not replace an active icon workspace", async () => {
+  const iconSnapshot = makeIconSnapshot("icon-active");
+  const changes: Array<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null> = [];
+  const mounted = createMounted({
+    getPackIconCollection: async () => iconSnapshot,
+    onWorkspaceChange: (snapshot) => { changes.push(snapshot); },
+  });
+  await flushPromises();
+  const active = changes.at(-1);
+  assert.equal(active?.workspaceId, iconSnapshot.workspaceId);
+  assert.equal(changes.length, 1);
+
+  mounted.emit(makeSnapshot("workspace-unrelated", 1, null));
+
+  assert.equal(changes.length, 1);
+  assert.equal(changes.at(-1)?.workspaceId, iconSnapshot.workspaceId);
   mounted.dispose();
 });
 

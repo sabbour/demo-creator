@@ -1958,10 +1958,10 @@ test("Chief Director Pack picker uses accepted exact pins without workspace rout
     readFileSync("src/renderer/index.ts", "utf8"),
     /directorMentionValues[\s\S]*directorPackMentionChoices[\s\S]*does not route|const activeDraftKey = targetHint/,
   );
-  assert.doesNotMatch(
-    readFileSync("src/renderer/index.ts", "utf8"),
-    /directorSelectedTargetKey = .*pack|targetOptions\.filter\([\s\S]*mentionPicker/,
-  );
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /kind: "pack-draft"/u);
+  assert.match(source, /currentDirectorPackDraftMention[\s\S]*selectedPackDraft/u);
+  assert.match(source, /selectedPackDraft\?\.ready \? selectedPackDraft : targetHint/u);
 });
 
 test("opening and closing a Pack does not clear Chief Director Pack mention choices", () => {
@@ -1983,7 +1983,7 @@ test("opening and closing a Pack does not clear Chief Director Pack mention choi
   assert.doesNotMatch(refreshPackMentions.getText(parsed), /directorPackMentionChoices\s*=/);
   assert.match(refresh.getText(parsed), /directorPackMentionChoices = referenceChoices\.map/);
   assert.match(refresh.getText(parsed), /directorPackMentionChoices = \[\]/);
-  assert.match(source, /const directorMentionValues = \(\): AcceptedPackReferenceChoice\[\] => directorPackMentionChoices/);
+  assert.match(source, /const directorMentionValues = \(\): DirectorMentionChoice\[\] => \[/);
 
   const directorChoice = {
     packId: "pack-icons",
@@ -2044,8 +2044,8 @@ test("accepted Pack picker and pill controls are left aligned and separate", () 
   const source = readFileSync("src/renderer/index.ts", "utf8");
   const css = readFileSync("src/renderer/styles.css", "utf8");
   assert.match(source, /director-mention-option/);
-  assert.match(source, /ariaLabel: `Open \$\{mention\.name\} \$\{mention\.version\}`/);
-  assert.match(source, /ariaLabel: `Remove \$\{mention\.name\} \$\{mention\.version\}`/);
+  assert.match(source, /Open \$\{mention\.name\} \$\{mention\.version\}/);
+  assert.match(source, /Remove \$\{mention\.name\} \$\{mention\.version\}/);
   assert.match(source, /updateFluentButton\(open, \{ children: \[/);
   assert.match(source, /directorPackReferenceMentions\.delete\(submittedKey\)/);
   assert.match(css, /\.director-slash-picker > \.fluent-button-host \{[^}]*display: flex;[^}]*width: 100%;/s);
@@ -2115,6 +2115,8 @@ test("Chief Director active Pack mention row keeps focus and inserts the pill on
     acceptedPackReferenceKey: (item: typeof choice) =>
       `${item.packId}@${item.version}:${item.contentHash}`,
     acceptedPackReferenceLabel: () => "Fluent icons 1.0.0",
+    packMentionKey: (item: typeof choice) =>
+      `${item.packId}@${item.version}:${item.contentHash}`,
     activeDraftKey: "director:unselected",
     activeMentionValue: "",
     button: (_label: string, action: (event?: unknown) => void) => {

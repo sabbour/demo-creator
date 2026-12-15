@@ -441,10 +441,11 @@ test("component reads prefer an element ID when a stale broad selector is also s
       compare: async () => { throw new Error("Not used."); },
     });
     const styles = definitions.find((item) => item.name === "browser_component_styles")!;
+    assert.ok(styles.source !== "saved-evidence");
     const result = JSON.parse(await styles.run(page, {
       elementId: "7",
       selector: "button",
-    }) as string);
+    }));
     assert.equal(result.elements[0].tag, "section");
   });
 });

@@ -163,6 +163,51 @@ export function componentFidelityInputKey(
   }));
 }
 
+export function captureReviewBlocker(snapshot: PackWorkspaceSnapshotV1): string | null {
+  const pendingGroups = new Set(snapshot.selectedEvidence
+    .filter((item) => item.review === "pending" && (item.representation === "dom" || item.representation === "styles"))
+    .map((item) => item.groupId));
+  const pending = snapshot.selectedEvidence.some((item) =>
+    item.representation === "screenshot" && item.review !== "rejected" &&
+    (item.review === "pending" || (item.autoMask && pendingGroups.has(item.groupId ?? item.evidenceId))));
+  return pending
+    ? "Overview: accept or reject pending captures before the final build."
+    : null;
+}
+
+function matchingDurableCapture(
+  snapshot: PackWorkspaceSnapshotV1,
+  target: {
+    targetId: string;
+    evidenceIds: readonly string[];
+    surfaceIds: readonly string[];
+    uniqueSurfaceIds: readonly string[];
+    profileId?: string | undefined;
+    stateId?: string | undefined;
+  },
+) {
+  return snapshot.selectedEvidence.some((receipt) => {
+    const provenance = receipt.provenance;
+    const context = provenance && provenance.kind !== "accepted-pack"
+      ? provenance.captureContext
+      : undefined;
+    if (receipt.representation !== "screenshot" ||
+        (target.profileId && context?.profileId !== target.profileId) ||
+        (target.stateId && (context?.stateId ?? "default") !== target.stateId)) {
+      return false;
+    }
+    const applicableSurface = Boolean(context &&
+      (!target.surfaceIds.length || target.surfaceIds.includes(context.surfaceId)));
+    return applicableSurface && (
+      context?.targetId === target.targetId ||
+      target.evidenceIds.includes(receipt.evidenceId)) ||
+      Boolean(context &&
+        context.targetId === context.surfaceId &&
+        target.surfaceIds.includes(context.surfaceId) &&
+        target.uniqueSurfaceIds.includes(context.surfaceId));
+  });
+}
+
 export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const plan = snapshot.coveragePlan;
   const output = snapshot.candidate?.output;
@@ -177,6 +222,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const residualGaps: string[] = [];
   const fidelityMissing: string[] = [];
   const optionalGaps: string[] = [];
+  const review = captureReviewBlocker(snapshot);
+  if (review) blockers.push(review);
   if (!plan) blockers.push("Save a Component Pack coverage plan first.");
   const hasEvidence = (ids: string[]) => ids.length > 0 && ids.every((id) => reviewed.has(id));
   const screenshot = (id: string, profileId: string, stateId: string) => {
@@ -334,7 +381,16 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       if (name !== "default" && !state) continue;
       if (state?.status === "capture") {
         if (!component.supportedStates.some((item) => item.stateId === state.stateId) ||
-            used.has(state.stateId)) missing.push(name);
+            used.has(state.stateId) ||
+            !component.evidenceIds.some((evidenceId) => {
+              const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === evidenceId);
+              const context = receipt?.provenance && receipt.provenance.kind !== "accepted-pack"
+                ? receipt.provenance.captureContext
+                : undefined;
+              return receipt?.representation === "screenshot" &&
+                isAcceptedPackEvidenceReview(receipt) &&
+                (context?.stateId ?? "default") === state.stateId;
+            })) missing.push(name);
         used.add(state.stateId);
       } else if (!state || name === "default" ||
           (state.status === "blocked" && !hasEvidence(state.evidenceIds)) ||
@@ -438,13 +494,66 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   if (overLimit) {
     blockers.push(`The plan exceeds ${maxComparisons} comparisons. Reduce the capture scope before building.`);
   }
-  const pageChecks = pages.map((item) => ({
-      itemId: item.itemId, gap: item.gap,
-      suggestedNextAction: "Add the missing page examples or record reviewed absence evidence.",
-    }));
+  const pageChecks = pages.map((item) => {
+    const entry = plan?.pages[item.itemId as keyof typeof plan.pages];
+    const patternIds = entry?.status === "planned" ? entry.patternIds : [];
+    const hasDurableTarget = patternIds.some((patternId) => {
+      const pattern = patterns.find((candidate) => candidate.patternId === patternId);
+      if (!pattern) return matchingDurableCapture(snapshot, {
+        targetId: patternId,
+        evidenceIds: [],
+        surfaceIds: [],
+        uniqueSurfaceIds: [],
+      });
+      return pattern.layouts.some((layout) => {
+        const linkedEvidenceIds = pattern.evidence
+          .filter((example) =>
+            example.profileId === layout.profileId && example.stateId === layout.stateId)
+          .map((example) => example.evidenceId);
+        const surfaceIds = [...new Set([
+          ...linkedEvidenceIds.flatMap((evidenceId) => {
+            const provenance = snapshot.selectedEvidence.find((item) =>
+              item.evidenceId === evidenceId)?.provenance;
+            return provenance && provenance.kind !== "accepted-pack" &&
+                provenance.captureContext
+              ? [provenance.captureContext.surfaceId]
+              : [];
+          }),
+          ...pattern.componentIds.flatMap((componentId) =>
+            components.get(componentId)?.targets.filter((surfaceId) =>
+              snapshot.brief.surfaces.some((surface) => surface.surfaceId === surfaceId)) ?? []),
+        ])];
+        const uniqueSurfaceIds = surfaceIds.filter((surfaceId) => {
+          const peers = patterns.filter((candidate) =>
+            candidate.layouts.some((candidateLayout) =>
+              candidateLayout.profileId === layout.profileId &&
+              candidateLayout.stateId === layout.stateId &&
+              candidate.componentIds.some((componentId) =>
+                components.get(componentId)?.targets.includes(surfaceId))));
+          return peers.length === 1;
+        });
+        return matchingDurableCapture(snapshot, {
+          targetId: patternId,
+          evidenceIds: linkedEvidenceIds,
+          surfaceIds,
+          uniqueSurfaceIds,
+          profileId: layout.profileId,
+          stateId: layout.stateId,
+        });
+      });
+    });
+    return {
+      itemId: item.itemId,
+      gap: item.gap,
+      suggestedNextAction: hasDurableTarget
+        ? "Review and link the existing capture before capturing again."
+        : "Add the missing page examples or record reviewed absence evidence.",
+    };
+  });
   const plannedPageChecks = pageChecks.filter((item) =>
     plan?.pages?.[item.itemId as keyof typeof plan.pages]?.status === "planned");
   const orderedChecks = [
+    ...(review ? [{ itemId: "capture-review", gap: review, suggestedNextAction: "Wait for the author to review the captures." }] : []),
     ...plannedPageChecks,
     ...pageChecks.filter((item) => !plannedPageChecks.includes(item)),
     ...design.map((item) => ({
@@ -455,15 +564,45 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       itemId: item.blockId, gap: item.gap,
       suggestedNextAction: "Resolve this building block in the Coverage checklist.",
     })),
-    ...componentStates.map((item) => ({
-      itemId: item.componentId, gap: item.gap,
-      suggestedNextAction: "Complete the component state matrix and save its evidence.",
-    })),
+    ...componentStates.map((item) => {
+      const states = matrix.get(item.componentId);
+      const component = components.get(item.componentId);
+      const evidenceIds = component?.evidenceIds ?? [];
+      const surfaceIds = component?.targets.filter((surfaceId) =>
+        snapshot.brief.surfaces.some((surface) => surface.surfaceId === surfaceId)) ?? [];
+      const hasDurableTarget = Object.values(states ?? {}).some((state) => {
+        if (state?.status !== "capture") return false;
+        const uniqueSurfaceIds = surfaceIds.filter((surfaceId) =>
+          [...components.values()].filter((candidate) => {
+            if (!candidate.targets.includes(surfaceId)) return false;
+            return Object.values(matrix.get(candidate.componentId) ?? {}).some((candidateState) =>
+              candidateState?.status === "capture" && candidateState.stateId === state.stateId);
+          }).length === 1);
+        return (output?.compatibility.renderProfiles ?? []).some((profile) =>
+          matchingDurableCapture(snapshot, {
+            targetId: item.componentId,
+            evidenceIds,
+            surfaceIds,
+            uniqueSurfaceIds,
+            profileId: profile.profileId,
+            stateId: state.stateId,
+          }));
+      });
+      return {
+        itemId: item.componentId,
+        gap: item.gap,
+        suggestedNextAction: hasDurableTarget
+          ? "Review and link the existing component capture before capturing again."
+          : "Complete the component state matrix and save its evidence.",
+      };
+    }),
   ];
   const nextGaps = [
     ...orderedChecks.flatMap((check) => {
       const missing = check.gap
-        ? blockers.find((item) => item.startsWith(check.gap!.split(":")[0] + ":"))
+        ? blockers.find((item) =>
+            item.startsWith(check.gap!.split(":")[0] + ":") ||
+            item.startsWith(`${check.itemId}:`))
         : null;
       if (!missing) return [];
       return {

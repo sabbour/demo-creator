@@ -48,7 +48,7 @@ import {
   type ReferenceBrowserWindow
 } from "./reference-browser.js";
 import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
-import { BrowserAgentControl } from "./browser-agent-control.js";
+import { BrowserAgentControl, stopBrowserAfterAbort } from "./browser-agent-control.js";
 import { BrowserSession } from "./browser-session.js";
 import { bindBrowserTools } from "./browser-tools.js";
 import { browserOwnerToken as browserOwnerTokenFromBinding } from "./browser-owner-adapters.js";
@@ -1462,10 +1462,14 @@ referenceBrowser.onStateChangedV3((window, state) => {
   // The agent closed one of its own tabs; it switches to another tab, so sharing continues.
   if (state.kind === "stopped" && control.isClosingTarget(state.browserId)) return;
   if (state.kind === "stopped" || state.controlState === "taking-over") {
-    void Promise.all([
-      control.stop(state.kind === "stopped" ? "The browser closed." : "The author took control."),
-      copilot.abortBrowserToolRequest(state.kind === "stopped" ? "browser-closed" : "browser-taken-over")
-    ]).catch((error: unknown) =>
+    const reason = state.kind === "stopped" ? "browser-closed" as const : "browser-taken-over" as const;
+    void stopBrowserAfterAbort(
+      control,
+      (cause) => copilot.abortBrowserToolRequest(cause),
+      reason,
+      state.kind === "stopped" ? "The browser closed." : "The author took control.",
+    )
+      .catch((error: unknown) =>
       console.error("Browser agent cleanup after browser state change failed:", error)
     );
   }
@@ -3294,7 +3298,13 @@ directorSend = new DirectorSendService({
     }
     for (const item of await packWorkspaces.listDirectorInventory()) {
       candidates.push({
-        target: { kind: "pack", packId: item.ownerId, lifecycle: item.lifecycle },
+        target: {
+          kind: "pack",
+          packId: item.ownerId,
+          lifecycle: item.lifecycle,
+          ...(item.lifecycle !== "accepted" ? { workspaceId: item.ownerId } : {}),
+          ...(item.lifecycle !== "accepted" ? { draftRevision: item.revision } : {}),
+        },
         label: item.label,
         ready: status.ready && item.lifecycle !== "accepted" && item.state !== "running",
         ...(item.packKind ? { packKind: item.packKind } : {}),

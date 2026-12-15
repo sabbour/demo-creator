@@ -7504,6 +7504,47 @@ test("a deferred load rejects after its window is destroyed without restoring or
   assert.equal(service.currentSnapshot(harness.window), null);
 });
 
+test("creation saves the candidate for review and builds only the reviewed edits", async (t) => {
+  const snapshot = makeWorkspace();
+  const { service, window, store, evidenceStore } = createHarness(
+    async () => ({ snapshot, draftPackage: null }), true,
+  );
+  evidenceStore.register(snapshot.selectedEvidence[0]!, {
+    bytes: evidenceBytes(),
+    mimeType: "text/plain",
+    licenseBytes: new TextEncoder().encode("Fixture license."),
+  });
+  t.mock.method(service["options"].model, "generatePackCandidate", async () => makeCandidate(snapshot));
+  const saved = t.mock.method(store, "saveDraft");
+  const opened = await service.load(window, snapshot.workspaceId);
+  assert.ok(opened);
+  const workspace = service["openWorkspaces"].get(window)!.service;
+  const build = t.mock.method(workspace, "build", async () => workspace.currentSnapshot());
+  const { task } = await service.startCreationTask(window, makeBinding(opened), "model-live");
+  assert.equal(task.pauseReason, "send-review", task.message);
+  await service.continueCreationTask(window, makeBinding(opened), task.taskId, makeReview(opened), "model-live");
+  await service["creationTasks"].get(window)!.completion;
+
+  const paused = workspace.currentSnapshot();
+  assert.equal(paused.creationTask?.status, "paused", paused.creationTask?.message);
+  assert.equal(paused.creationTask.pauseReason, "candidate-review");
+  assert.ok(paused.candidate);
+  assert.equal(paused.creationTask.lastSaved?.candidateHash, paused.candidate.contentHash);
+  assert.equal(saved.mock.calls[0]!.arguments[0].candidate?.contentHash, paused.candidate.contentHash);
+  assert.equal(build.mock.callCount(), 0);
+
+  const edited = workspace.replaceCandidate(
+    makeCandidate(snapshot, "export default function Overview() { return <main>Reviewed</main>; }"),
+    makeBinding(paused),
+  );
+  await service.continueCreationTask(window, makeBinding(edited), task.taskId, null, "model-live");
+  await service["creationTasks"].get(window)!.completion;
+  assert.notEqual(edited.candidate?.contentHash, paused.candidate.contentHash);
+  assert.equal(saved.mock.calls.at(-1)!.arguments[0].candidate?.contentHash, edited.candidate?.contentHash);
+  assert.equal(build.mock.callCount(), 1);
+  assert.deepEqual(build.mock.calls[0]!.arguments[0], makeBinding(edited));
+});
+
 test("cancel requires the current full workspace binding, not only its request ID", async () => {
   const receipt = makeReceipt();
   const snapshot = makeWorkspace([receipt]);
@@ -7865,6 +7906,7 @@ test("public web capture grants model context only after explicit consent", asyn
     captureContext: {
       referenceId: "synthetic-reference",
       surfaceId: request.surfaceId,
+      targetId: request.surfaceId,
       profileId: request.profileId,
       stateDescription: "Default state",
     },
@@ -8415,6 +8457,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
     ...brief,
     sourceIds: [...brief.sourceIds, "synthetic-reference"],
   });
+
   candidate = makeCandidate(created);
   candidate.components[0]!.targets = ["overview"];
   candidate.selectedEvidenceIds = [];
@@ -8507,6 +8550,8 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.equal(evidence.receipt.redaction, "not-required");
   assert.equal(evidence.receipt.review, "pending");
   assert.equal(evidence.receipt.autoMask?.status, "pending");
+  const pendingBuild = await build.handler({}, { ...captureCall, toolName: "pack_build" });
+  assert.match(JSON.stringify(pendingBuild), /accept or reject pending captures before the final build/u);
   assert.deepEqual(viewEvents, [`show ${captureInput.profileId} 100`, "capture", "restore"],
     "the capture shows the requested profile and then restores the earlier view");
   const withoutSelector = await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover" },
@@ -8559,6 +8604,74 @@ test("component evidence tool keeps Pack Chat current and records pending captur
     sha256: evidence.receipt.sha256,
     decision: "accept",
   }), /cannot take that review decision/u);
+  harness.destroy();
+});
+
+test("capture cancellation waits for a durable evidence save already in progress", async () => {
+  const browserId = "77777777-7777-4777-8777-777777777777";
+  const harness = createHarness(
+    async () => null,
+    false,
+    async () => makeBrowserCapture(browserId),
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => browserId,
+  );
+  const created = harness.service.create(harness.window, {
+    ...makeBrief(),
+    sourceIds: ["synthetic-reference"],
+  });
+  await harness.store.saveReference(created.workspaceId, "synthetic-reference", "https://example.test/");
+  const canvas = harness.service.canvasTools(harness.window)
+    .find((item) => item.name === "canvas_invoke_action")!;
+  await canvas.handler!({
+    action: "set-coverage-plan",
+    expectedRevision: created.revision,
+    input: {
+      plan: {
+        schemaVersion: 1,
+        pages: { "detail-overview": { status: "planned", patternIds: ["overview-page"] } },
+        components: [],
+      },
+    },
+  }, { sessionId: "scope", toolCallId: "plan", toolName: "canvas_invoke_action", arguments: {} });
+
+  const saveStarted = deferred<void>();
+  const releaseSave = deferred<void>();
+  const saveBrief = harness.store.saveBrief.bind(harness.store);
+  let durableSnapshot: PackWorkspaceSnapshotV1 | null = null;
+  harness.store.saveBrief = (async (...args: Parameters<typeof saveBrief>) => {
+    durableSnapshot = args[0];
+    saveStarted.resolve();
+    await releaseSave.promise;
+    return saveBrief(...args);
+  }) as typeof saveBrief;
+  const invocation = new AbortController();
+  const capture = harness.service.componentEvidenceTools(harness.window)[0]!.handler!({
+    referenceId: "synthetic-reference",
+    surfaceId: "overview",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    stateId: "default",
+  }, {
+    sessionId: "capture",
+    toolCallId: "capture",
+    toolName: "pack_capture_evidence",
+    arguments: {},
+    signal: invocation.signal,
+  });
+  await saveStarted.promise;
+  invocation.abort();
+  releaseSave.resolve();
+  await assert.rejects(Promise.resolve(capture), /Pack capture stopped/u);
+  assert.equal((durableSnapshot as PackWorkspaceSnapshotV1 | null)?.selectedEvidence.length, 1);
+  assert.equal(harness.service.currentSnapshot(harness.window)!.selectedEvidence.length, 1);
   harness.destroy();
 });
 
@@ -9826,6 +9939,149 @@ test("Pack intake and workspace Pack Chat emit scoped activity events before Sen
   harness.destroy();
 });
 
+test("scope additions stay proposed in Interactive and Autopilot until author approval", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const brief = makeBrief();
+  const expanded = {
+    ...brief,
+    request: "Capture Kubernetes Center, create cluster, and the cluster blade.",
+    surfaces: [
+      ...brief.surfaces,
+      { surfaceId: "kubernetes-center", description: "Kubernetes Center" },
+      { surfaceId: "create-cluster", description: "AKS create cluster pages" },
+      { surfaceId: "cluster-blade", description: "AKS cluster blade" },
+    ],
+  };
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async (_prompt, _model, _attachments, _signal, context) => {
+      calls.push(JSON.parse(context ?? "{}") as Record<string, unknown>);
+      return {
+        message: "Review the expanded capture scope.",
+        changeSet: { summary: "Add the named Kubernetes capture targets.", brief: expanded },
+      } satisfies PackChatResponseV1;
+    },
+  );
+  const created = harness.service.create(harness.window, brief);
+  const send = async (message: string, mode: "interactive" | "autopilot" = "interactive") => {
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+      message,
+      modelId: "model-live",
+      mode,
+    });
+    return harness.service.sendPackChat(harness.window, {
+      binding: review.binding,
+      reviewId: review.reviewId,
+    });
+  };
+
+  const first = await send("Capture Kubernetes Center, create cluster, and the cluster blade.");
+  const proposal = first.changeSets.find((item) => item.status === "proposed");
+  assert.ok(proposal && "brief" in proposal);
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.brief, brief);
+  assert.equal(harness.service.currentSnapshot(harness.window)!.selectedEvidence.length, 0);
+  const capabilities = harness.service.canvasTools(harness.window)
+    .find((item) => item.name === "canvas_list_capabilities")!;
+  const listed = JSON.parse(await capabilities.handler!({}, {
+    sessionId: "scope", toolCallId: "capabilities", toolName: "canvas_list_capabilities", arguments: {},
+  }) as string) as { actions: Array<{ name: string }> };
+  assert.equal(listed.actions.some((item) => item.name === "set-brief"), false);
+
+  const second = await send("Please add those same Kubernetes pages.", "autopilot");
+  assert.equal(second.changeSets.filter((item) => item.status === "proposed").length, 1);
+  assert.equal(second.changeSets.find((item) => item.changeSetId === proposal.changeSetId)?.status,
+    "proposed");
+  assert.equal(calls[1]!.pendingScopeProposal &&
+    (calls[1]!.pendingScopeProposal as { changeSetId: string }).changeSetId, proposal.changeSetId);
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.brief, brief);
+
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    changeSetId: second.changeSets.find((item) => item.status === "proposed")!.changeSetId,
+    contentHash: second.changeSets.find((item) => item.status === "proposed")!.contentHash!,
+  });
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.brief, expanded);
+  harness.destroy();
+});
+
+test("a current repeated scope choice approves after normal Chat state changes", async () => {
+  const brief = makeBrief();
+  const expanded = {
+    ...brief,
+    surfaces: [
+      ...brief.surfaces,
+      { surfaceId: "aks", description: "Azure Kubernetes Service scope" },
+    ],
+  };
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => ({
+      message: "Review the AKS scope.",
+      changeSet: { summary: "Add AKS to the Pack scope.", brief: expanded },
+      choice: {
+        question: "Approve the current AKS scope?",
+        options: [
+          { optionId: "approve", label: "Approve scope", effect: "approve-change" as const },
+          { optionId: "wait", label: "Keep editing", effect: "answer" as const },
+        ],
+      },
+    } satisfies PackChatResponseV1),
+  );
+  const workspace = harness.service.create(harness.window, brief);
+  const send = async (message: string) => {
+    const binding = makeBinding(harness.service.currentSnapshot(harness.window)!);
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message,
+      modelId: "model-live",
+    });
+    return harness.service.sendPackChat(harness.window, { binding, reviewId: review.reviewId });
+  };
+  const first = await send("Add AKS.");
+  const proposal = first.changeSets.find((item) => item.status === "proposed");
+  assert.ok(proposal);
+
+  await harness.service.savePackChatDraft(
+    harness.window,
+    makeBinding(harness.service.currentSnapshot(harness.window)!),
+    "A normal unsent follow-up.",
+    [],
+  );
+  const reopened = await harness.service.load(harness.window, workspace.workspaceId);
+  assert.equal(reopened?.workspaceId, workspace.workspaceId);
+
+  const current = await send("Use the existing AKS proposal.");
+  const currentProposal = current.changeSets.find((item) =>
+    item.changeSetId === proposal.changeSetId && item.status === "proposed");
+  assert.ok(currentProposal);
+  const currentChoice = [...current.messages].reverse().find((message) =>
+    message.choice?.changeSetId === proposal.changeSetId)?.choice;
+  assert.ok(currentChoice);
+  assert.equal(currentChoice.status, "pending");
+  const approval = pendingChoiceOwner({
+    ...current,
+    messages: [{ choice: currentChoice }] as PackChatStateV1["messages"],
+  }, proposal.changeSetId);
+  const result = await harness.service.resolvePackChoice(harness.window, approval);
+  assert.equal(result.kind, "pack-workspace");
+  if (result.kind === "pack-workspace") {
+    assert.equal(result.chat.changeSets.find((item) =>
+      item.changeSetId === proposal.changeSetId)?.status, "accepted");
+  }
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)?.brief, expanded);
+  harness.destroy();
+});
+
+
 test("Pack intake and workspace accept 16,001 and 16,384 character replies when stream delivery fails", async () => {
   for (const [path, length, failDelivery] of [
     ["intake", 16_001, false],
@@ -10102,7 +10358,8 @@ test("a complete component scope hands off to the Component Pack stage instead o
     "a prompt that repeats a saved reference URL keeps the agent reply");
 });
 
-test("an initial component candidate continues once with the workspace tools, even when its first build fails", async (t) => {
+test("an initial component candidate continues with the workspace tools without an early build", async (t) => {
+  const build = t.mock.method(PackCreatorService.prototype, "build");
   const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, async (h, signal) => {
     const live = h.service.canvasTools(h.window);
     const revision = JSON.parse(await live.find((tool) => tool.name === "canvas_get_state")!
@@ -10142,6 +10399,7 @@ test("an initial component candidate continues once with the workspace tools, ev
   await send;
   assert.equal(packStagePrompts.length, 2);
   assert.match(packStagePrompts[1]!, /first candidate is saved[\s\S]*pack_build/u);
+  assert.equal(build.mock.callCount(), 0);
   assert.equal(harness.service.currentSnapshot(harness.window)?.candidate?.output.identity.name, "Sample Pack");
   const chat = [...harness.chatStates.values()].at(-1);
   assert.equal(chat?.messages.at(-1)?.text, "Compared and repaired the components.");

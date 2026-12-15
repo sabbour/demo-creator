@@ -496,6 +496,7 @@ const packBrowserEvidenceProvenanceBaseV1 = {
   captureContext: z.strictObject({
     referenceId: packIdSchema,
     surfaceId: packIdSchema,
+    targetId: packIdSchema.optional(),
     profileId: packIdSchema,
     stateDescription: packTextSchema,
     stateId: packIdSchema.optional(),

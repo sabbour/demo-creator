@@ -425,6 +425,12 @@ export class DirectorSendService {
     if (!owner.ready) {
       throw new Error(owner.readinessReason ?? "The selected target agent is not ready.");
     }
+    if (target.kind === "pack" &&
+        target.workspaceId !== undefined && target.draftRevision !== undefined &&
+        (target.workspaceId !== owner.bindings.workspaceId ||
+         target.draftRevision !== owner.bindings.draftRevision)) {
+      throw new Error("The selected Pack draft changed. Select its current saved draft again.");
+    }
     const runtimeDir = resolveAgentRuntimeDirectory(
       this.options.packagedResourcesPath,
       this.options.agentRuntimeDirectory,

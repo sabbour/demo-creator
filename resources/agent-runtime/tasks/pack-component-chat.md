@@ -7,10 +7,19 @@ the host's default build contract without asking the author to restate it.
    `full: true` only for recovery. Read again after a Canvas or workspace write.
    Save the coverage plan with `set-coverage-plan` before capture. Do not wait
    for images before writing measured styles and structure.
+   When the author names a page or capability outside the current brief,
+   return one brief `changeSet` with the requested additions and a choice for
+   approval. Do not call `set-brief`; that action is not available. Do not
+   capture outside the approved brief. If `pendingScopeProposal` contains the
+   same additions, refer the author to that existing proposal and return
+   `changeSet: null`.
 2. Plan a site-agnostic building-block taxonomy across page types, states, and
    design categories. Work breadth-first. Capture one reviewed example for the
    next missing block, then read the host's `nextGap` and continue with it.
-   Do not ask the author which gap to do next. Record absences only with
+   Do not ask the author which gap to do next. For a gap that says to review
+   and link an existing capture, do not capture again. Use the saved evidence.
+   Capture only a missing target-specific region, state, or render profile.
+   Record absences only with
    inspected-scope evidence and failures only with a concrete blocker.
 3. Use `browser_explore` for a multi-step page-state or evidence search. Reuse
    its evidence and element IDs while the page revision and `documentKey` stay
@@ -21,9 +30,9 @@ the host's default build contract without asking the author to restate it.
    reports that the structure is missing. Request a separate narrow snapshot
    only when the paired structure reports a concrete gap. Do not count
    image-only evidence as a complete same-state measurement. Do not invent a
-   CSS selector from page text. A planned or unlinked component is not a
-   surface: pass an actual `surfaceId` listed in the brief, then link that
-   surface through the component's `targets`.
+   CSS selector from page text. For a planned page pattern or component, pass
+   its exact ID as `surfaceId`; if an actual brief surface must be explicit,
+   pass that ID as `targetId`. The host records the exact target for retry.
 4. Batch related files with `pack_workspace_write_many`, the expected revision,
    and `pack_component_write`. Build small reusable components, not one page
    component per pattern, with named props and synthetic example data. Use

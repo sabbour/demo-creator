@@ -334,7 +334,10 @@ interface PackPreviewWebContentsPort {
   on(event: "did-finish-load", listener: () => void): void;
   on(event: "render-process-gone", listener: () => void): void;
   on(event: "ipc-message", listener: (event: PackPreviewIpcEventPort, channel: string, ...args: unknown[]) => void): void;
-  capturePage?(): Promise<{ toPNG(): Buffer }>;
+  capturePage?(
+    rect?: { x: number; y: number; width: number; height: number },
+    opts?: { stayHidden?: boolean },
+  ): Promise<{ toPNG(): Buffer }>;
 }
 
 interface PackPreviewWebContentsViewPort {
@@ -541,6 +544,7 @@ interface ActivePreview {
   initialNavigationAllowed: boolean;
   downloadListener: (event: CancelableEvent, item: { cancel(): void }) => void;
   closing: Promise<void> | null;
+  stop: AbortController;
 }
 
 export class PackPreviewRendererHostError extends Error {
@@ -555,6 +559,34 @@ export class PackPreviewRendererHost {
 
   constructor(private readonly options: PackPreviewRendererHostOptions) {}
 
+  // A page can keep sending heartbeats while a renderer call never returns.
+  private async rendererCall<T>(active: ActivePreview, work: Promise<T>): Promise<T> {
+    const { signal } = active.stop;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onClose: (() => void) | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      onClose = () => reject(new PackPreviewRendererHostError(
+        "The Pack preview closed during capture. Run the comparison again.",
+      ));
+      if (signal.aborted) return onClose();
+      signal.addEventListener("abort", onClose, { once: true });
+      timer = setTimeout(() => {
+        reject(new PackPreviewRendererHostError(
+          `The Pack preview did not render within ${packLimitsV1.previewDeadlineMs / 1000} seconds. ` +
+          "Run the comparison again.",
+        ));
+        // The handle's close() returns the same cleanup promise, including any failure.
+        void this.closeActive(active, "timeout").catch(() => undefined);
+      }, packLimitsV1.previewDeadlineMs);
+    });
+    try {
+      return await Promise.race([deadline, work]);
+    } finally {
+      clearTimeout(timer);
+      if (onClose) signal.removeEventListener("abort", onClose);
+    }
+  }
+
   async capturePng(bindingValue: PackPreviewBindingV1): Promise<Uint8Array> {
     const binding = packPreviewBindingSchemaV1.parse(bindingValue);
     const active = this.active;
@@ -567,7 +599,10 @@ export class PackPreviewRendererHost {
     if (typeof capturePage !== "function" || active.view.webContents.isDestroyed()) {
       throw new PackPreviewRendererHostError("The Pack preview capture capability is unavailable.");
     }
-    const image = await capturePage.call(active.view.webContents);
+    const image = await this.rendererCall(
+      active,
+      capturePage.call(active.view.webContents, undefined, { stayHidden: true }),
+    );
     const png = new Uint8Array(image.toPNG());
     if (!png.byteLength || png.byteLength > packLimitsV1.outputBytes) {
       throw new PackPreviewRendererHostError("The Pack preview screenshot exceeds its byte limit.");
@@ -626,10 +661,9 @@ export class PackPreviewRendererHost {
     try {
       active.view.setBounds({ x: active.layout.bounds.x, y: active.layout.bounds.y, width, height });
       contents.setZoomFactor?.(zoom);
-      active.view.setVisible(true);
       const run = contents.mainFrame.executeJavaScript;
       if (!run) throw new PackPreviewRendererHostError("The Pack preview capture capability is unavailable.");
-      const execute = (code: string) => run.call(contents.mainFrame, code);
+      const execute = (code: string) => this.rendererCall(active, run.call(contents.mainFrame, code));
       if (target.frame) {
         // The source is one element, so the component fills a frame of the element's CSS size.
         const box = target.frameBox;
@@ -658,9 +692,18 @@ export class PackPreviewRendererHost {
           throw new PackPreviewRendererHostError("The Pack preview has no rendered component to compare.");
         }
       }
-      await execute("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))))");
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      const image = await contents.capturePage.call(contents);
+      // Hidden views can suspend animation frames. Flush layout and let capturePage request the paint.
+      if (active.layout.visible) {
+        await execute("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))))");
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      } else {
+        await execute("document.fonts.ready.then(() => document.documentElement.getBoundingClientRect().width)");
+      }
+      if (active.closed) throw new PackPreviewRendererHostError("The Pack preview closed during capture. Run the comparison again.");
+      const image = await this.rendererCall(
+        active,
+        contents.capturePage.call(contents, undefined, { stayHidden: true }),
+      );
       let png: Uint8Array = new Uint8Array(image.toPNG());
       if (png.byteLength < 24) throw new PackPreviewRendererHostError("The Pack preview screenshot is empty.");
       const pixelRatio = new DataView(png.buffer, png.byteOffset, png.byteLength).getUint32(16, false) / cssWidth;
@@ -705,21 +748,25 @@ export class PackPreviewRendererHost {
         : undefined;
       return { png, pixelRatio, ...(structure ? { structure } : {}), ...(textRuns ? { textRuns } : {}) };
     } finally {
-      if (framed && this.active === active && !active.closed) {
-        await contents.mainFrame.executeJavaScript?.call(contents.mainFrame, `(() => {
-          const root = document.querySelector("#pack-preview-root");
-          const nodes = [document.body, root, root?.firstElementChild];
-          (window.__packCompareFrame ?? []).forEach((style, index) => {
-            const node = nodes[index];
-            if (!node) return;
-            if (style === null) node.removeAttribute("style"); else node.setAttribute("style", style);
-          });
-          delete window.__packCompareFrame;
-        })()`).catch(() => undefined);
-      }
-      if (this.active === active && !active.closed) {
-        contents.setZoomFactor?.(previousZoom);
-        this.applyLayout(active);
+      try {
+        if (framed && this.active === active && !active.closed) {
+          const restore = contents.mainFrame.executeJavaScript?.call(contents.mainFrame, `(() => {
+            const root = document.querySelector("#pack-preview-root");
+            const nodes = [document.body, root, root?.firstElementChild];
+            (window.__packCompareFrame ?? []).forEach((style, index) => {
+              const node = nodes[index];
+              if (!node) return;
+              if (style === null) node.removeAttribute("style"); else node.setAttribute("style", style);
+            });
+            delete window.__packCompareFrame;
+          })()`);
+          if (restore) await this.rendererCall(active, restore);
+        }
+      } finally {
+        if (this.active === active && !active.closed) {
+          contents.setZoomFactor?.(previousZoom);
+          this.applyLayout(active);
+        }
       }
     }
   }
@@ -732,7 +779,10 @@ export class PackPreviewRendererHost {
         JSON.stringify(active.binding) !== JSON.stringify(binding) || !execute) {
       throw new PackPreviewRendererHostError("The isolated Pack preview is not ready for structural capture.");
     }
-    const result = await execute.call(active.view.webContents.mainFrame, previewStructureScript, true);
+    const result = await this.rendererCall(
+      active,
+      execute.call(active.view.webContents.mainFrame, previewStructureScript, true),
+    );
     if (!result || typeof result !== "object") {
       throw new PackPreviewRendererHostError("The isolated Pack preview returned an invalid structure.");
     }
@@ -756,7 +806,7 @@ export class PackPreviewRendererHost {
         JSON.stringify(active.binding) !== JSON.stringify(binding) || !execute) {
       throw new PackPreviewRendererHostError("The isolated consumer preview is unavailable.");
     }
-    const result = await execute.call(active.view.webContents.mainFrame, `(() => {
+    const result = await this.rendererCall(active, execute.call(active.view.webContents.mainFrame, `(() => {
       const identities = [...document.querySelectorAll("[data-pack-identity]")].map((node) => ({
         identityId: node.getAttribute("data-pack-identity") ?? "",
         componentId: node.getAttribute("data-pack-component") ?? "",
@@ -767,7 +817,7 @@ export class PackPreviewRendererHost {
       const visibleText = (document.body.innerText ?? "")
         .split(/\\n+/u).map((value) => value.trim()).filter(Boolean);
       return { identities, visibleText };
-    })()`, true);
+    })()`, true));
     if (!result || typeof result !== "object") {
       throw new PackPreviewRendererHostError("The isolated consumer preview returned no DOM result.");
     }
@@ -791,7 +841,7 @@ export class PackPreviewRendererHost {
         JSON.stringify(active.binding) !== JSON.stringify(binding) || !execute) {
       throw new PackPreviewRendererHostError("The isolated consumer preview is unavailable.");
     }
-    const clicked = await execute.call(active.view.webContents.mainFrame, `(() => {
+    const clicked = await this.rendererCall(active, execute.call(active.view.webContents.mainFrame, `(() => {
       const expected = ${JSON.stringify(controlId)};
       const control = [...document.querySelectorAll(
         "[data-pack-control-id],[data-control-id],[aria-controls],button,a,input,select,textarea"
@@ -804,7 +854,7 @@ export class PackPreviewRendererHost {
       if (!(control instanceof HTMLElement)) return false;
       control.click();
       return true;
-    })()`, true);
+    })()`, true));
     if (clicked !== true) {
       throw new PackPreviewRendererHostError(`Pack control "${controlId}" is not rendered.`);
     }
@@ -983,6 +1033,7 @@ export class PackPreviewRendererHost {
         item.cancel();
       },
       closing: null,
+      stop: new AbortController(),
     };
     this.active = active;
     try {
@@ -1366,6 +1417,7 @@ export class PackPreviewRendererHost {
     if (active.closing) return active.closing;
     if (active.closed) return Promise.resolve();
     active.closed = true;
+    active.stop.abort();
     if (this.active === active) this.active = undefined;
     if (active.timer !== null) (this.options.clearInterval ?? clearInterval)(active.timer);
     active.session.webRequest.onBeforeRequest({ urls: ["<all_urls>"] }, null);

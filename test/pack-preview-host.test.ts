@@ -7,6 +7,7 @@ import {
   type PackPreviewEventV1,
 } from "../src/shared/pack-runtime.js";
 import {
+  packLimitsV1,
   packRuntimeProfileV1,
   type PackBuildResultV1,
   type PackComponentV1,
@@ -208,6 +209,7 @@ class FakeView {
   readonly webContents = new FakeContents();
   url = "";
   visible = false;
+  visibilityChanges: boolean[] = [];
   focused = 0;
   bounds: PackPreviewLayoutV1["bounds"] | undefined;
   destroyed = false;
@@ -218,7 +220,10 @@ class FakeView {
     return Promise.resolve();
   }
   setBounds(bounds: PackPreviewLayoutV1["bounds"]): void { this.bounds = { ...bounds }; }
-  setVisible(visible: boolean): void { this.visible = visible; }
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    this.visibilityChanges.push(visible);
+  }
   focus(): void { this.focused += 1; }
   close(): Promise<void> {
     this.destroyed = true;
@@ -635,6 +640,85 @@ test("embedded preview applies workspace bounds, visibility, focus, and close cl
   assert.equal(session.cleared, 2);
   assert.equal(harness.watchdogCleared, true);
   assert.deepEqual(harness.closedReasons, ["closed"]);
+});
+
+test("viewport screenshot capture keeps the embedded preview hidden", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  const view = harness.windows[0]!;
+  view.webContents.emit("did-finish-load");
+  emitReady(view, handle.binding);
+  Object.assign(view.webContents.mainFrame, {
+    executeJavaScript: async (code: string) => {
+      assert.doesNotMatch(code, /requestAnimationFrame/);
+      return null;
+    },
+  });
+  const png = Buffer.alloc(24);
+  png.writeUInt32BE(320, 16);
+  png.writeUInt32BE(200, 20);
+  const captureOptions: Array<{ stayHidden?: boolean }> = [];
+  Object.assign(view.webContents, {
+    capturePage: (_rect: unknown, opts: { stayHidden?: boolean }) => {
+      captureOptions.push(opts);
+      return Promise.resolve({ toPNG: () => png });
+    },
+  });
+
+  const result = await harness.host.captureAtViewport(handle.binding, {
+    cssWidth: 320,
+    cssHeight: 200,
+    crop: "viewport",
+  });
+
+  assert.equal(result.pixelRatio, 1);
+  assert.deepEqual(captureOptions, [{ stayHidden: true }]);
+  assert.equal(view.visible, false);
+  assert.equal(view.visibilityChanges.includes(true), false);
+  await handle.close();
+});
+
+function readyHiddenPreviewWithStuckRenderer(harness: ReturnType<typeof makeHarness>, handle: { binding: PackPreviewBindingV1 }) {
+  const view = harness.windows[0]!;
+  view.webContents.emit("did-finish-load");
+  emitReady(view, handle.binding);
+  Object.assign(view.webContents.mainFrame, {
+    executeJavaScript: async () => true,
+  });
+  Object.assign(view.webContents, { capturePage: () => new Promise(() => undefined) });
+  return view;
+}
+
+test("a preview capture whose page never paints closes the preview within the deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  const view = readyHiddenPreviewWithStuckRenderer(harness, handle);
+
+  const capture = assert.rejects(
+    harness.host.captureAtViewport(handle.binding, { cssWidth: 320, cssHeight: 200, crop: "viewport" }),
+    /did not render within 10 seconds\. Run the comparison again\./,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(packLimitsV1.previewDeadlineMs);
+  await capture;
+  await handle.close();
+
+  assert.equal(view.isDestroyed(), true);
+  assert.equal(view.focused, 0);
+  assert.deepEqual(harness.closedReasons, ["timeout"]);
+  await assert.rejects(harness.host.capturePng(handle.binding), /not ready for capture/);
+});
+
+test("closing the preview releases a pending capture at once", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  readyHiddenPreviewWithStuckRenderer(harness, handle);
+
+  const capture = harness.host.captureAtViewport(handle.binding, { cssWidth: 320, cssHeight: 200, crop: "viewport" });
+  await new Promise((resolve) => setImmediate(resolve));
+  await handle.close();
+  await assert.rejects(capture, /closed during capture\. Run the comparison again\./);
 });
 
 test("embedded preview reports unconfirmed session cleanup", async () => {
