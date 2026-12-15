@@ -9516,7 +9516,7 @@ export class PackCreatorWorkspaceService {
           browserEpoch: null,
         } };
         await this.markWorkspaceChoiceStale(window, migrated.workspaceId, choiceId,
-          aborted ? "The Pack choice stopped." : "The Pack operation failed.");
+          aborted ? "The Pack choice stopped." : "This choice could not be applied. Ask the Pack Chat to propose the change again.");
         return;
       }
       const currentOwner = this.options.browserOwners.getBrowserBinding(window);
@@ -9532,7 +9532,7 @@ export class PackCreatorWorkspaceService {
         messages: state.messages.map((message) => message.choice?.choiceId === choiceId
           ? { ...message, choice: { ...message.choice,
               status: pending ? "pending" : "stale",
-              ...(pending ? {} : { staleReason: aborted ? "The Pack choice stopped." : "The Pack operation failed." }),
+              ...(pending ? {} : { staleReason: aborted ? "The Pack choice stopped." : "This choice could not be applied. Ask the Pack Chat to propose the change again." }),
             } } : message),
         changeSets: state.changeSets?.map((item) => item.status === "proposed" && !pending &&
           state.messages.some((message) => message.choice?.choiceId === choiceId &&
@@ -9542,7 +9542,7 @@ export class PackCreatorWorkspaceService {
       return;
     }
     await this.markWorkspaceChoiceStale(window, active.owner.binding.workspaceId, choiceId,
-      aborted ? "The Pack choice stopped." : "The Pack operation failed.");
+      aborted ? "The Pack choice stopped." : "This choice could not be applied. Ask the Pack Chat to propose the change again.");
   }
 
   private async resolvePackIntakeChoice(
@@ -9667,7 +9667,7 @@ export class PackCreatorWorkspaceService {
       }
     } catch (error) {
       await this.markWorkspaceChoiceStale(window, binding.workspaceId, card.choiceId,
-        signal.aborted ? "The Pack choice stopped." : "The Pack operation failed.");
+        signal.aborted ? "The Pack choice stopped." : "This choice could not be applied. Ask the Pack Chat to propose the change again.");
       throw error;
     }
     let refreshed = this.currentChoiceSnapshot(window, binding);
