@@ -25789,7 +25789,7 @@ async function sendCurrentChatRequest(
     (!submitEvent || submitEvent.submitter === mustGet<HTMLButtonElement>("#chat-send"));
   const canSteerActivePack =
     Boolean(packScreen && packChatRequestActive && !packChatAdmissionPending &&
-      packChatWorkspaceSnapshot) &&
+      !packChoiceResolutionInFlight && packChatWorkspaceSnapshot) &&
     (source === "keyboard" || sendButtonClicked);
   if (canSteerActivePack && slashCommand) {
     packChatNotice = "Slash commands cannot steer a running Pack workspace request.";
@@ -25917,7 +25917,7 @@ async function steerPackChatMessage(): Promise<void> {
   const isCurrent = () => packChatSteeringClientTurnId === clientTurnId &&
     packScreen &&
     packChatWorkspaceSnapshot?.workspaceId === workspaceId &&
-    (!packChatRequestId || packChatRequestId === requestId) &&
+    packChatRequestId === requestId &&
     (!packChatMainActiveRequestId || packChatMainActiveRequestId === requestId);
   packChatSteeringClientTurnId = clientTurnId;
   packChatBusy = true;
