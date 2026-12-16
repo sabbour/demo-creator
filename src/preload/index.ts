@@ -255,6 +255,7 @@ const api: DesktopApi = {
     ipcRenderer.invoke(packChannels.chatSaveDraft, binding, draft, packReferences),
   preparePackChat: (request) => ipcRenderer.invoke(packChannels.chatPrepare, request),
   sendPackChat: (request) => ipcRenderer.invoke(packChannels.chatSend, request),
+  steerPackChat: (request) => ipcRenderer.invoke(packChannels.chatSteer, request),
   stopPackChat: (request) => ipcRenderer.invoke(packChannels.chatStop, request),
   updatePackChatFromCanvas: (request) => ipcRenderer.invoke(packChannels.chatCanvasEdit, request),
   acceptPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatAcceptChangeSet, request),

@@ -101,6 +101,8 @@ function isMissing(error: unknown): boolean {
 }
 
 export class PackIconCollectionStore {
+  private readonly savingWorkspaces = new Map<string, Promise<void>>();
+  private readonly deletingWorkspaces = new Set<string>();
   private readonly root: string;
   private readonly loadCache = new Map<string, {
     indexHash: string;
@@ -259,6 +261,29 @@ export class PackIconCollectionStore {
   }
 
   async save(value: PackIconCollectionStoredWorkspaceV2): Promise<void> {
+    const workspaceId = packIdSchema.parse(value.snapshot.workspaceId);
+    if (this.deletingWorkspaces.has(workspaceId)) {
+      throw new Error("The icon Pack is being deleted.");
+    }
+    const previous = this.savingWorkspaces.get(workspaceId) ?? Promise.resolve();
+    const operation = previous.then(async () => {
+      if (this.deletingWorkspaces.has(workspaceId)) {
+        throw new Error("The icon Pack is being deleted.");
+      }
+      await this.saveNow(value);
+    });
+    const settled = operation.then(() => undefined, () => undefined);
+    this.savingWorkspaces.set(workspaceId, settled);
+    try {
+      await operation;
+    } finally {
+      if (this.savingWorkspaces.get(workspaceId) === settled) {
+        this.savingWorkspaces.delete(workspaceId);
+      }
+    }
+  }
+
+  private async saveNow(value: PackIconCollectionStoredWorkspaceV2): Promise<void> {
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse(value.snapshot);
     if (value.assets.length !== snapshot.assets.length) throw new Error("The icon source inventory is incomplete.");
     const snapshotAssetById = new Map(snapshot.assets.map((asset) => [asset.assetId, asset]));
@@ -465,27 +490,37 @@ export class PackIconCollectionStore {
     if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
       throw new Error("The icon Pack deletion path is outside its storage root.");
     }
-    let info;
+    this.deletingWorkspaces.add(workspaceId);
     try {
-      info = await lstat(target);
+      let info;
+      try {
+        info = await lstat(target);
+      } catch (error) {
+        if (isMissing(error)) {
+          this.deletingWorkspaces.delete(workspaceId);
+          return false;
+        }
+        throw error;
+      }
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        throw new Error("The icon Pack deletion target is not a regular directory.");
+      }
+      const canonicalRoot = await realpath(this.root);
+      const canonicalTarget = await realpath(target);
+      const canonicalRelative = path.relative(canonicalRoot, canonicalTarget);
+      if (!canonicalRelative || canonicalRelative === ".." ||
+          canonicalRelative.startsWith(`..${path.sep}`) || path.isAbsolute(canonicalRelative)) {
+        throw new Error("The icon Pack deletion path escapes its storage root.");
+      }
+      await this.savingWorkspaces.get(workspaceId);
+      await rm(target, { recursive: true, force: true });
+      this.loadCache.delete(workspaceId);
+      this.previewCache.delete(workspaceId);
+      return true;
     } catch (error) {
-      if (isMissing(error)) return false;
+      this.deletingWorkspaces.delete(workspaceId);
       throw error;
     }
-    if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new Error("The icon Pack deletion target is not a regular directory.");
-    }
-    const canonicalRoot = await realpath(this.root);
-    const canonicalTarget = await realpath(target);
-    const canonicalRelative = path.relative(canonicalRoot, canonicalTarget);
-    if (!canonicalRelative || canonicalRelative === ".." ||
-        canonicalRelative.startsWith(`..${path.sep}`) || path.isAbsolute(canonicalRelative)) {
-      throw new Error("The icon Pack deletion path escapes its storage root.");
-    }
-    await rm(target, { recursive: true, force: true });
-    this.loadCache.delete(workspaceId);
-    this.previewCache.delete(workspaceId);
-    return true;
   }
 
   private async ensureDirectory(directory: string): Promise<void> {

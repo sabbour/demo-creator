@@ -1367,6 +1367,39 @@ test("cancelling a Pack evidence capture keeps the Pack browser open", async (t)
   assert.equal(next.browserId, opened.browserId);
 });
 
+test("opening an overlay preserves an eligible background Pack capture", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, sequence: 1, overlayEpoch: 0,
+  });
+  (h.host as unknown as { uri: string }).uri = "https://author.example.test/";
+  let finishCapture!: (bytes: Uint8Array) => void;
+  h.host.nextCapture = new Promise((resolve) => { finishCapture = resolve; });
+
+  const capture = h.controller.capturePackEvidence(h.window, opened.browserId);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const hidden = await h.controller.hideForOverlay(
+    h.window,
+    opened.browserId,
+    opened.overlayEpoch,
+  );
+  assert.equal(hidden.kind, "ready");
+  assert.equal(h.host.visible, false);
+  finishCapture(makePng(h.host.bounds.width, h.host.bounds.height));
+
+  const result = await capture;
+  assert.equal(result.browserId, opened.browserId);
+  assert.equal(result.pixelWidth, h.host.bounds.width);
+  assert.equal(result.pixelHeight, h.host.bounds.height);
+});
+
 test("Pack reference uses its own owner, browser controls, and isolated profile", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openPackReference(h.window, h.action);

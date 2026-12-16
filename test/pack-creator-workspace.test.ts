@@ -45,6 +45,7 @@ import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackProgress, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { packCaptureCoordinator } from "../src/main/pack-capture-coordinator.js";
 import { componentFidelityInputKey } from "../src/shared/pack-component-coverage.js";
 import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
@@ -6516,6 +6517,73 @@ test("stopping Pack Chat returns before an abort-ignoring model request settles"
   ]);
 });
 
+test("Pack Chat Stop fences a new Send behind capture and SDK cleanup", async () => {
+  const firstModelStarted = deferred<void>();
+  const firstModel = deferred<unknown>();
+  const capture = deferred<void>();
+  let modelCalls = 0;
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => {
+      modelCalls += 1;
+      if (modelCalls === 1) {
+        firstModelStarted.resolve();
+        return firstModel.promise;
+      }
+      return { message: "Replacement complete.", changeSet: null };
+    });
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const firstReview = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "First request.",
+    modelId: "model-live",
+  });
+  const first = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: firstReview.reviewId,
+  });
+  await firstModelStarted.promise;
+  const captureRun = packCaptureCoordinator.run(`pack:${workspace.workspaceId}`, {
+    timeoutMs: 10_000,
+    run: async () => capture.promise,
+  });
+  const captureRejected = assert.rejects(captureRun, /Pack capture stopped/u);
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  const stopped = await harness.service.stopPackChat(harness.window, {
+    binding,
+    requestId: firstReview.reviewId,
+  });
+  assert.deepEqual(stopped.messages.map(({ role, status }) => [role, status]), [
+    ["user", "stopped"],
+    ["assistant", "stopped"],
+  ]);
+  const secondReview = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Replacement request.",
+    modelId: "model-live",
+  });
+  const second = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: secondReview.reviewId,
+  });
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(modelCalls, 1);
+
+  capture.resolve();
+  await captureRejected;
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(modelCalls, 1);
+
+  firstModel.resolve(null);
+  await first;
+  const completed = await second;
+  assert.equal(modelCalls, 2);
+  assert.equal(completed.messages.filter((message) =>
+    message.role === "user" && message.text === "Replacement request.").at(-1)?.status,
+  "complete");
+});
+
 test("Pack Chat rejects a response after its Pack workspace binding changes", async () => {
   const response = deferred<unknown>();
   const modelStarted = deferred<void>();
@@ -8294,6 +8362,159 @@ test("pack_capture_evidence keeps a run active when same-origin capture saves a 
     message: "Capture the overview from this page.",
     modelId: "model-live",
   });
+
+  test("Pack workspace admits steering once and rejects stale owner or request", async () => {
+    const started = deferred<void>();
+    const gate = deferred<void>();
+    const steering: Array<{ prompt: string; clientTurnId: string }> = [];
+    const harness = createHarness(
+      async () => null,
+      true,
+      undefined,
+      realpathSync("."),
+      undefined,
+      async () => {
+        started.resolve();
+        await gate.promise;
+        return { message: "Working.", changeSet: null };
+      },
+    );
+    const workspace = harness.service.create(harness.window, makeBrief());
+    (harness.service as unknown as {
+      options: {
+        model: {
+          steerPackChatMessage: (
+            packId: string,
+            prompt: string,
+            clientTurnId: string,
+          ) => {
+            admitted: Promise<string>;
+            consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+            cancel(): void;
+          };
+        };
+      };
+    }).options.model.steerPackChatMessage = (_packId, prompt, clientTurnId) => {
+      steering.push({ prompt, clientTurnId });
+      return {
+        admitted: Promise.resolve("message-steering-1"),
+        consumed: Promise.resolve({ delivery: "steering", clientTurnId }),
+        cancel: () => {},
+      };
+    };
+    const binding = makeBinding(workspace);
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message: "Inspect the Pack.",
+      modelId: "model-live",
+    });
+    const sending = harness.service.sendPackChat(harness.window, {
+      binding,
+      reviewId: review.reviewId,
+    });
+    await started.promise;
+
+    const result = await harness.service.steerPackChat(harness.window, {
+      binding,
+      requestId: review.reviewId,
+      message: "Skip the header.",
+      clientTurnId: "steer-1",
+    });
+    assert.deepEqual(steering, [{ prompt: "Skip the header.", clientTurnId: "steer-1" }]);
+    assert.equal(result.chat.messages.filter((message) =>
+      message.clientTurnId === "steer-1").length, 1);
+    await assert.rejects(harness.service.steerPackChat(harness.window, {
+      binding,
+      requestId: "request-old",
+      message: "Do not send this.",
+      clientTurnId: "steer-2",
+    }), /changed before steering/u);
+    assert.equal(steering.length, 1);
+
+    gate.resolve();
+    await sending;
+    harness.destroy();
+  });
+
+  test("queued browser actions fail while steering awaits consumption and resume afterward", async () => {
+    const started = deferred<void>();
+    const gate = deferred<void>();
+    const consume = deferred<{ delivery: "steering"; clientTurnId: string }>();
+    const harness = createHarness(
+      async () => null,
+      true,
+      undefined,
+      realpathSync("."),
+      undefined,
+      async () => {
+        started.resolve();
+        await gate.promise;
+        return { message: "Done.", changeSet: null };
+      },
+    );
+    const workspace = harness.service.create(harness.window, makeBrief());
+    (harness.service as unknown as {
+      options: {
+        model: {
+          steerPackChatMessage: () => {
+            admitted: Promise<string>;
+            consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+            cancel(): void;
+          };
+        };
+      };
+    }).options.model.steerPackChatMessage = () => ({
+      admitted: Promise.resolve("message-steering-queued"),
+      consumed: consume.promise,
+      cancel: () => {},
+    });
+    const binding = makeBinding(workspace);
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message: "Inspect the browser.",
+      modelId: "model-live",
+    });
+    const sending = harness.service.sendPackChat(harness.window, {
+      binding,
+      reviewId: review.reviewId,
+    });
+    await started.promise;
+    const admission = harness.service.steerPackChat(harness.window, {
+      binding,
+      requestId: review.reviewId,
+      message: "Use a different path.",
+      clientTurnId: "steer-queued",
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    let calls = 0;
+    const tool = harness.service.guardQueuedDownloadTools(harness.window, [{
+      name: "browser_click",
+      description: "Click",
+      parameters: { type: "object", properties: {} },
+      handler: async () => { calls += 1; return { textResultForLlm: "ok", resultType: "success" }; },
+    }])[0]!;
+    const blocked = await tool.handler!({}, {
+      sessionId: "session",
+      toolCallId: "queued",
+      toolName: "browser_click",
+      arguments: {},
+    });
+    assert.match(JSON.stringify(blocked), /author sent steering/u);
+    assert.equal(calls, 0);
+    consume.resolve({ delivery: "steering", clientTurnId: "steer-queued" });
+    await admission;
+    const allowed = await tool.handler!({}, {
+      sessionId: "session",
+      toolCallId: "after",
+      toolName: "browser_click",
+      arguments: {},
+    });
+    assert.match(JSON.stringify(allowed), /"resultType":"success"/u);
+    assert.equal(calls, 1);
+    gate.resolve();
+    await sending;
+    harness.destroy();
+  });
   const sending = harness.service.sendPackChat(harness.window, {
     binding: makeBinding(current),
     reviewId: review.reviewId,
@@ -8699,6 +8920,61 @@ test("late browser capture after workspace close is discarded and its bytes are 
   assert.deepEqual(harness.evidenceStore.reviewItems(), []);
   assert.equal(harness.browserOwners.getCurrentOwner(harness.window), null);
   assert.deepEqual(harness.sent, [created]);
+});
+
+test("deleting a Pack owner blocks a late browser capture from writing evidence", async () => {
+  const browserId = "33333333-3333-4333-8333-333333333333";
+  const captureResult = deferred<ReferenceBrowserCapture>();
+  const captureStarted = deferred<void>();
+  const harness = createHarness(async () => null, false, async () => {
+    captureStarted.resolve();
+    return captureResult.promise;
+  });
+  const created = harness.service.create(harness.window, makeBrief());
+  const capturing = harness.service.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(created, browserId),
+  );
+  await captureStarted.promise;
+  await harness.service.deletePack(harness.window, created.workspaceId);
+  const late = makeBrowserCapture(browserId);
+  captureResult.resolve(late);
+
+  await assert.rejects(capturing, /Open a Pack workspace|owner changed/u);
+  assert.deepEqual(late.png, new Uint8Array(late.png.length));
+  assert.equal(harness.service.currentSnapshot(harness.window), null);
+  assert.deepEqual(harness.evidenceStore.reviewItems(), []);
+  assert.equal(harness.browserOwners.getCurrentOwner(harness.window), null);
+});
+
+test("failed Pack deletion waits for every irreversible delete to settle", async () => {
+  const iconDelete = deferred<boolean>();
+  const iconCollections = {
+    delete: () => iconDelete.promise,
+  };
+  const harness = createHarness(
+    async () => null,
+    false,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => iconCollections as never,
+  );
+  harness.store.delete = async () => {
+    throw new Error("Component storage failed.");
+  };
+  let settled = false;
+  const deleting = harness.service.deletePack(harness.window, "workspace-delete-race")
+    .then(
+      () => { settled = true; },
+      (error) => { settled = true; throw error; },
+    );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(settled, false);
+  iconDelete.resolve(false);
+  await assert.rejects(deleting, /Component storage failed/u);
 });
 
 test("pending browser capture bytes have a fixed aggregate memory limit", async () => {
@@ -13509,4 +13785,238 @@ test("full-page pack_capture_evidence records the site build ID when the page ha
   const receiptWithoutMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
     .find((item) => item.evidenceId === withoutMeta.evidenceId)!;
   assert.equal(receiptWithoutMeta.productBuild, "Product build not recorded.");
+});
+
+test("Stop settles Pack steering while the immediate send RPC is still pending", async () => {
+  const started = deferred<void>();
+  const modelGate = deferred<void>();
+  const admitted = deferred<string>();
+  const consumed = deferred<{ delivery: "steering"; clientTurnId: string }>();
+  let cancelled = 0;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      started.resolve();
+      await modelGate.promise;
+      return { message: "Done.", changeSet: null };
+    },
+  );
+  const workspace = harness.service.create(harness.window, makeBrief());
+  (harness.service as unknown as {
+    options: {
+      model: {
+        steerPackChatMessage: () => {
+          admitted: Promise<string>;
+          consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+          cancel(): void;
+        };
+      };
+    };
+  }).options.model.steerPackChatMessage = () => ({
+    admitted: admitted.promise,
+    consumed: consumed.promise,
+    cancel: () => { cancelled += 1; },
+  });
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Inspect the Pack.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await started.promise;
+  const steering = harness.service.steerPackChat(harness.window, {
+    binding,
+    requestId: review.reviewId,
+    message: "Skip the header.",
+    clientTurnId: "held-send",
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  await harness.service.stopPackChat(harness.window, {
+    binding,
+    requestId: review.reviewId,
+  });
+  await assert.rejects(steering, /ended before steering/u);
+  assert.equal(cancelled, 1);
+
+  modelGate.resolve();
+  await sending;
+  harness.destroy();
+});
+
+test("consumed steering releases the tool gate before slow transcript persistence", async () => {
+  const started = deferred<void>();
+  const modelGate = deferred<void>();
+  const saveStarted = deferred<void>();
+  const saveGate = deferred<void>();
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      started.resolve();
+      await modelGate.promise;
+      return { message: "Done.", changeSet: null };
+    },
+  );
+  const workspace = harness.service.create(harness.window, makeBrief());
+  (harness.service as unknown as {
+    options: {
+      model: {
+        steerPackChatMessage: () => {
+          admitted: Promise<string>;
+          consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+          cancel(): void;
+        };
+      };
+    };
+  }).options.model.steerPackChatMessage = () => ({
+    admitted: Promise.resolve("message-steering-slow-save"),
+    consumed: Promise.resolve({ delivery: "steering", clientTurnId: "slow-save" }),
+    cancel: () => {},
+  });
+  const originalSave = harness.store.saveChat.bind(harness.store);
+  harness.store.saveChat = async (state, expectedRevision) => {
+    if (state.messages.some((message) => message.clientTurnId === "slow-save")) {
+      saveStarted.resolve();
+      await saveGate.promise;
+    }
+    return originalSave(state, expectedRevision);
+  };
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Inspect the browser.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await started.promise;
+  const steering = harness.service.steerPackChat(harness.window, {
+    binding,
+    requestId: review.reviewId,
+    message: "Use a different path.",
+    clientTurnId: "slow-save",
+  });
+  await saveStarted.promise;
+
+  let calls = 0;
+  const tool = harness.service.guardQueuedDownloadTools(harness.window, [{
+    name: "browser_click",
+    description: "Click",
+    parameters: { type: "object", properties: {} },
+    handler: async () => { calls += 1; return { textResultForLlm: "ok", resultType: "success" }; },
+  }])[0]!;
+  await tool.handler!({}, {
+    sessionId: "session",
+    toolCallId: "after-consumption",
+    toolName: "browser_click",
+    arguments: {},
+  });
+  assert.equal(calls, 1);
+
+  saveGate.resolve();
+  await steering;
+  modelGate.resolve();
+  await sending;
+  harness.destroy();
+});
+
+test("steering rechecks the original Pack owner at the transcript save fence", async () => {
+  const started = deferred<void>();
+  const modelGate = deferred<void>();
+  const loadStarted = deferred<void>();
+  const loadGate = deferred<void>();
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      started.resolve();
+      await modelGate.promise;
+      return { message: "Done.", changeSet: null };
+    },
+  );
+  const workspace = harness.service.create(harness.window, makeBrief());
+  (harness.service as unknown as {
+    options: {
+      model: {
+        steerPackChatMessage: () => {
+          admitted: Promise<string>;
+          consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+          cancel(): void;
+        };
+      };
+    };
+  }).options.model.steerPackChatMessage = () => ({
+    admitted: Promise.resolve("message-steering-old-owner"),
+    consumed: Promise.resolve({ delivery: "steering", clientTurnId: "old-owner" }),
+    cancel: () => {},
+  });
+  const originalLoad = harness.store.loadChat.bind(harness.store);
+  let holdNextLoad = false;
+  harness.store.loadChat = async (workspaceId, kind) => {
+    const state = await originalLoad(workspaceId, kind);
+    if (holdNextLoad) {
+      holdNextLoad = false;
+      loadStarted.resolve();
+      await loadGate.promise;
+    }
+    return state;
+  };
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Inspect the Pack.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await started.promise;
+  holdNextLoad = true;
+  const steering = harness.service.steerPackChat(harness.window, {
+    binding,
+    requestId: review.reviewId,
+    message: "Stay on the original Pack.",
+    clientTurnId: "old-owner",
+  });
+  await loadStarted.promise;
+
+  harness.service.close(harness.window, undefined, true);
+  const replacement = harness.service.create(harness.window, {
+    ...makeBrief(),
+    product: {
+      ...makeBrief().product,
+      name: "Replacement Pack",
+    },
+  });
+  assert.notEqual(replacement.workspaceId, workspace.workspaceId);
+  loadGate.resolve();
+  await assert.rejects(steering, /owner changed before steering was recorded/u);
+  assert.equal(
+    harness.chatStates.get(workspace.workspaceId)?.messages.some(
+      (message) => message.clientTurnId === "old-owner",
+    ),
+    false,
+  );
+
+  modelGate.resolve();
+  await sending;
+  harness.destroy();
 });

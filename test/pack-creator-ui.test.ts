@@ -1549,6 +1549,170 @@ test("Pack renderer sends the composer message to an explicitly selected child",
   assert.equal(renders, 1);
 });
 
+test("Pack renderer steers an active workspace request without stopping it", async () => {
+  const sent: unknown[] = [];
+  let stopped = 0;
+  const input = { value: "Skip the header" };
+  const context: Record<string, unknown> = {
+    localVoiceController: null,
+    packScreen: true,
+    packIntakeRequestActive: false,
+    packChatRequestActive: true,
+    packLibraryChatRequestActive: false,
+    packChatWorkspaceSnapshot: { workspaceId: "pack-a" },
+    packChatBusy: false,
+    packChatRequestId: "request-active",
+    packChatMainActiveRequestId: "request-active",
+    packChatRequestBinding: { workspaceId: "pack-a" },
+    packChatNotice: "",
+    chatMessageInput: input,
+    composerValueBeforeInput: input.value,
+    parsePackSlashCommand: () => null,
+    isClearChatCommand: () => false,
+    getPackBrowserMessageError: () => null,
+    getPackReferenceMessageError: () => null,
+    rendererErrorText: (error: unknown) => String(error),
+    renderChatPanel: () => {},
+    queueChatHistoryBottom: () => {},
+    resizeChatComposer: () => {},
+    replacePackChatState: () => {},
+    stopPackChatRequest: async () => { stopped += 1; },
+    mustGet: () => ({ id: "chat-send" }),
+    crypto: { randomUUID: () => "turn-id" },
+    window: {
+      demoCreator: {
+        steerPackChat: async (request: unknown) => {
+          sent.push(request);
+          return { chat: { workspaceId: "pack-a" }, messageId: "message-1", clientTurnId: "turn-id" };
+        },
+      },
+    },
+  };
+  const send = await packRendererFunction("sendCurrentChatRequest", context);
+  const steer = await packRendererFunction("steerPackChatMessage", {
+    ...context,
+    packRendererFunction: undefined,
+  });
+  context.steerPackChatMessage = steer;
+
+  await send("submit");
+
+  assert.equal(stopped, 0);
+  assert.equal(sent.length, 1);
+  assert.equal(input.value, "");
+  assert.match(JSON.stringify(sent[0]), /steer-turn-id/u);
+});
+
+test("late steering ACK does not clear a new Pack owner or mutate its busy state", async () => {
+  const response = deferred<{
+    chat: { workspaceId: string };
+    messageId: string;
+    clientTurnId: string;
+  }>();
+  const input = { value: "Same text" };
+  const context: Record<string, unknown> = {
+    localVoiceController: null,
+    packScreen: true,
+    packChatBusy: false,
+    packChatSteeringClientTurnId: null,
+    packChatRequestId: "request-a",
+    packChatMainActiveRequestId: "request-a",
+    packChatRequestBinding: { workspaceId: "pack-a" },
+    packChatWorkspaceSnapshot: { workspaceId: "pack-a" },
+    packChatNotice: "",
+    chatMessageInput: input,
+    composerValueBeforeInput: input.value,
+    getPackBrowserMessageError: () => null,
+    getPackReferenceMessageError: () => null,
+    rendererErrorText: (error: unknown) => String(error),
+    renderChatPanel: () => {},
+    queueChatHistoryBottom: () => {},
+    resizeChatComposer: () => {},
+    replacePackChatState: () => {
+      throw new Error("The old owner must not receive the ACK.");
+    },
+    crypto: { randomUUID: () => "late" },
+    window: {
+      demoCreator: {
+        steerPackChat: async () => response.promise,
+      },
+    },
+  };
+  const steer = await packRendererFunction("steerPackChatMessage", context);
+  const sending = steer();
+
+  context.packChatWorkspaceSnapshot = { workspaceId: "pack-b" };
+  context.packChatRequestId = "request-b";
+  context.packChatMainActiveRequestId = "request-b";
+  context.packChatRequestBinding = { workspaceId: "pack-b" };
+  context.packChatBusy = true;
+  context.packChatNotice = "New owner message";
+  response.resolve({
+    chat: { workspaceId: "pack-a" },
+    messageId: "message-a",
+    clientTurnId: "steer-late",
+  });
+  await sending;
+
+  assert.equal(input.value, "Same text");
+  assert.equal(context.packChatBusy, true);
+  assert.equal(context.packChatNotice, "New owner message");
+});
+
+test("active Pack workspace composer keeps Send and a separate Stop control", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(source, /id="chat-send"[\s\S]{0,300}id="chat-stop"/u);
+  assert.match(source, /chatStopButtonHost\.hidden = !\(steeringActive \|\| packChatAdmissionPending\)/u);
+  assert.match(source, /ariaLabel: packChatAdmissionPending \? "Pack Chat Send pending"/u);
+});
+
+test("late Pack Stop completion preserves the draft and cannot clear a new request", async () => {
+  const response = deferred<{ messages: Array<{
+    requestId: string;
+    role: string;
+    status: string;
+  }> }>();
+  const context: Record<string, unknown> = {
+    packChatRequestId: "request-old",
+    packChatRequestBinding: { workspaceId: "pack-a" },
+    packChatRequestActive: true,
+    packChatBusy: false,
+    packChatAdmissionPending: false,
+    packChatAdoptedRequestId: "request-old",
+    packChatNotice: "",
+    chatMessageInput: { value: "Typed while stopping" },
+    composerValueBeforeInput: "Typed while stopping",
+    resizeChatComposer: () => {},
+    renderChatPanel: () => {},
+    replacePackChatState: () => {},
+    packChatActivityOutcome: () => undefined,
+    finishPackChatActivity: () => {},
+    stopPackChatActivityTracking: () => {},
+    refreshCopilotUsage: async () => {},
+    rendererErrorText: (error: unknown) => String(error),
+    window: { demoCreator: { stopPackChat: async () => response.promise } },
+  };
+  const stop = await packRendererFunction("stopPackChatRequest", context);
+  const stopping = stop(true) as Promise<void>;
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  assert.equal(context.packChatBusy, true);
+  assert.equal((context.chatMessageInput as { value: string }).value, "Typed while stopping");
+
+  context.packChatRequestId = "request-new";
+  context.packChatRequestBinding = { workspaceId: "pack-a" };
+  context.packChatRequestActive = true;
+  context.packChatBusy = true;
+  context.packChatAdmissionPending = true;
+  response.resolve({ messages: [] });
+  await stopping;
+
+  assert.equal(context.packChatRequestId, "request-new");
+  assert.equal(context.packChatRequestActive, true);
+  assert.equal(context.packChatBusy, true);
+  assert.equal(context.packChatAdmissionPending, true);
+  assert.equal((context.chatMessageInput as { value: string }).value, "Typed while stopping");
+});
+
 test("Pack renderer mounts child task list and selected transcript in Pack history", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
@@ -4240,6 +4404,42 @@ test("failed Pack deletion keeps the workspace and does not navigate", async (t)
   assert.equal(cleared, false);
   assert.equal(navigated, false);
   assert.match(mounted.root.textContent, /The Pack files are in use\./u);
+});
+
+test("deleting another Pack does not interrupt the open Pack run", async (t) => {
+  const snapshot = makeSnapshot("workspace-active", 1, null);
+  snapshot.request = {
+    requestId: "request-active",
+    sessionId: null,
+    status: "generating",
+    modelId: "gpt-6.2-sol",
+  };
+  const deleted: string[] = [];
+  let cleared = false;
+  const mounted = createMounted({
+    getPackWorkspace: async () => snapshot,
+    listPackWorkspaces: async () => [{
+      kind: "draft",
+      workspaceId: "workspace-other",
+      revision: 1,
+      name: "Other Pack",
+      brief: makeSnapshot("workspace-other", 1, null).brief,
+      candidate: null,
+    }],
+    deletePack: async (id) => { deleted.push(id); return true; },
+    onWorkspaceChange: (value) => { if (!value) cleared = true; },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  mounted.dispose.requestDelete("workspace-other", "Other Pack");
+  await flushPromises();
+  findByFocus(mounted.root, "confirm-delete-pack-workspace-other")!.click();
+  await flushPromises();
+
+  assert.deepEqual(deleted, ["workspace-other"]);
+  assert.equal(cleared, false);
+  assert.match(mounted.root.textContent, /Pack request generating/u);
 });
 
 test("Pack tabs use the canvas tab bar and the standard canvas controls stay in the header", async () => {

@@ -126,6 +126,22 @@ test("icon store load reuses an unchanged validated workspace", async (t) => {
   assert.equal(validations, 1);
 });
 
+test("a missing icon Pack deletion releases its write fence", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  const stored = await context.store.load(reviewed.workspaceId);
+  assert.ok(stored);
+  const workspaceId = "icon-workspace-missing-delete";
+  assert.equal(await context.store.delete(workspaceId), false);
+
+  await context.store.save({
+    ...stored,
+    snapshot: { ...stored.snapshot, workspaceId },
+  });
+  assert.equal((await context.store.load(workspaceId))?.snapshot.workspaceId, workspaceId);
+});
+
 test("icon store save invalidates its validated workspace cache", async (t) => {
   const context = await setup();
   t.after(() => rm(context.root, { recursive: true, force: true }));

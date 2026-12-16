@@ -183,8 +183,15 @@ function sameCandidate(
 export class PackStore {
   private readonly workspaceRoot: string;
   private readonly intakeRoot: string;
-  private readonly savingWorkspaces = new Set<string>();
-  private readonly savingIntakes = new Set<string>();
+  private readonly savingWorkspaces = new Map<string, {
+    completion: Promise<void>;
+    resolve: () => void;
+  }>();
+  private readonly deletingWorkspaces = new Set<string>();
+  private readonly savingIntakes = new Map<string, {
+    completion: Promise<void>;
+    resolve: () => void;
+  }>();
   private readonly workspaceReaderCounts = new Map<string, number>();
   private readonly pendingCandidatePrunes = new Set<string>();
 
@@ -238,10 +245,7 @@ export class PackStore {
   ): Promise<PackIntakeStateV1> {
     const state = packIntakeStateSchemaV1.parse(stateValue);
     if (expectedRevision !== null) packRevisionSchema.parse(expectedRevision);
-    if (this.savingIntakes.has(state.intakeId)) {
-      throw new Error("Another Pack intake save is in progress.");
-    }
-    this.savingIntakes.add(state.intakeId);
+    const saveKey = this.beginIntakeSave(state.intakeId);
     try {
       const directory = this.intakeDirectory(state.intakeId);
       const target = path.join(directory, "intake.json");
@@ -260,7 +264,7 @@ export class PackStore {
       await this.atomicWrite(target, serialized, true);
       return state;
     } finally {
-      this.savingIntakes.delete(state.intakeId);
+      this.endSave(this.savingIntakes, saveKey);
     }
   }
 
@@ -275,18 +279,29 @@ export class PackStore {
 
   async delete(id: string): Promise<boolean> {
     const parsed = z.union([packIdSchema, packHashSchema]).parse(id);
+    const saveKey = this.workspaceSaveKey(parsed);
+    this.deletingWorkspaces.add(saveKey);
     const rawStorageKey = packHashSchema.safeParse(parsed).success ? parsed : null;
     const workspaceKey = rawStorageKey
       ? path.join(this.workspaceRoot, rawStorageKey)
       : this.workspaceDirectory(parsed);
-    const workspace =
-      await this.removeDirectoryInside(this.workspaceRoot, workspaceKey);
-    const intakeKey = rawStorageKey
-      ? path.join(this.intakeRoot, rawStorageKey)
-      : this.intakeDirectory(parsed);
-    const intake =
-      await this.removeDirectoryInside(this.intakeRoot, intakeKey);
-    return workspace || intake;
+    try {
+      await this.savingWorkspaces.get(saveKey)?.completion;
+      await this.savingIntakes.get(saveKey)?.completion;
+      const workspace =
+        await this.removeDirectoryInside(this.workspaceRoot, workspaceKey);
+      const intakeKey = rawStorageKey
+        ? path.join(this.intakeRoot, rawStorageKey)
+        : this.intakeDirectory(parsed);
+      const intake =
+        await this.removeDirectoryInside(this.intakeRoot, intakeKey);
+      const deleted = workspace || intake;
+      if (!deleted) this.deletingWorkspaces.delete(saveKey);
+      return deleted;
+    } catch (error) {
+      this.deletingWorkspaces.delete(saveKey);
+      throw error;
+    }
   }
 
   async loadWorkspace(workspaceId: string): Promise<PackStoredWorkspaceV1 | null> {
@@ -368,52 +383,57 @@ export class PackStore {
     expectedRevision: string,
   ): Promise<{ workspaceRevision: string }> {
     packIdSchema.parse(workspaceId);
-    const directory = this.workspaceDirectory(workspaceId);
-    if (!await this.isRegularDirectory(directory)) {
-      throw new Error("The Pack workspace directory is missing.");
-    }
-    const workspacePath = path.join(directory, "workspace.json");
-    const currentBytes = await this.readRegularFile(workspacePath);
-    if (!currentBytes) {
-      throw new Error("The saved Pack workspace is missing.");
-    }
-    let raw: unknown;
+    const saveKey = this.beginWorkspaceSave(workspaceId);
     try {
-      raw = JSON.parse(currentBytes.toString("utf8"));
-    } catch {
-      throw new Error("The saved Pack workspace is not valid JSON.");
-    }
-    const currentEnvelope = storedSnapshotSchema.parse(raw);
-    const current = validatePackWorkspaceSnapshot(currentEnvelope.snapshot, this.sha256);
-    if (current.workspaceId !== workspaceId) {
-      throw new Error("The saved Pack workspace identity changed.");
-    }
-    if (String(current.revision) !== expectedRevision) {
-      throw new Error("The saved Pack workspace changed. Reload before saving.");
-    }
+      const directory = this.workspaceDirectory(workspaceId);
+      if (!await this.isRegularDirectory(directory)) {
+        throw new Error("The Pack workspace directory is missing.");
+      }
+      const workspacePath = path.join(directory, "workspace.json");
+      const currentBytes = await this.readRegularFile(workspacePath);
+      if (!currentBytes) {
+        throw new Error("The saved Pack workspace is missing.");
+      }
+      let raw: unknown;
+      try {
+        raw = JSON.parse(currentBytes.toString("utf8"));
+      } catch {
+        throw new Error("The saved Pack workspace is not valid JSON.");
+      }
+      const currentEnvelope = storedSnapshotSchema.parse(raw);
+      const current = validatePackWorkspaceSnapshot(currentEnvelope.snapshot, this.sha256);
+      if (current.workspaceId !== workspaceId) {
+        throw new Error("The saved Pack workspace identity changed.");
+      }
+      if (String(current.revision) !== expectedRevision) {
+        throw new Error("The saved Pack workspace changed. Reload before saving.");
+      }
 
-    const targetPath = await this.resolveSafeDraftTargetPath(directory, relativePath);
-    await this.atomicWrite(targetPath, Buffer.from(text, "utf8"), true);
+      const targetPath = await this.resolveSafeDraftTargetPath(directory, relativePath);
+      await this.atomicWrite(targetPath, Buffer.from(text, "utf8"), true);
 
-    const nextSnapshot: PackWorkspaceSnapshotV1 = {
-      ...current,
-      revision: current.revision + 1,
-      build: null,
-      creationTask: null,
-    };
-    const nextEnvelope = Buffer.from(
-      JSON.stringify({
-        schemaVersion: 1,
-        snapshot: nextSnapshot,
-        ...(currentEnvelope.evidence?.length ? { evidence: currentEnvelope.evidence } : {}),
-        ...(currentEnvelope.directorCreation ? {
-          directorCreation: currentEnvelope.directorCreation,
-        } : {}),
-      }),
-      "utf8",
-    );
-    await this.atomicWrite(workspacePath, nextEnvelope, true);
-    return { workspaceRevision: String(nextSnapshot.revision) };
+      const nextSnapshot: PackWorkspaceSnapshotV1 = {
+        ...current,
+        revision: current.revision + 1,
+        build: null,
+        creationTask: null,
+      };
+      const nextEnvelope = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          snapshot: nextSnapshot,
+          ...(currentEnvelope.evidence?.length ? { evidence: currentEnvelope.evidence } : {}),
+          ...(currentEnvelope.directorCreation ? {
+            directorCreation: currentEnvelope.directorCreation,
+          } : {}),
+        }),
+        "utf8",
+      );
+      await this.atomicWrite(workspacePath, nextEnvelope, true);
+      return { workspaceRevision: String(nextSnapshot.revision) };
+    } finally {
+      this.endSave(this.savingWorkspaces, saveKey);
+    }
   }
 
   async loadChat(workspaceId: string, kind: "components" | "icons" = "components"): Promise<PackChatStateV1> {
@@ -442,10 +462,7 @@ export class PackStore {
   ): Promise<PackChatStateV1> {
     const state = packChatStateSchemaV1.parse(stateValue);
     packRevisionSchema.parse(expectedRevision);
-    if (this.savingWorkspaces.has(state.workspaceId)) {
-      throw new Error("Another Pack save is in progress. Try again after it completes.");
-    }
-    this.savingWorkspaces.add(state.workspaceId);
+    const saveKey = this.beginWorkspaceSave(state.workspaceId);
     try {
       const directory = this.chatDirectory(state.workspaceId, kind);
       if (kind === "components") {
@@ -467,7 +484,7 @@ export class PackStore {
       await this.atomicWrite(file, Buffer.from(JSON.stringify(state), "utf8"), true);
       return state;
     } finally {
-      this.savingWorkspaces.delete(state.workspaceId);
+      this.endSave(this.savingWorkspaces, saveKey);
     }
   }
 
@@ -494,10 +511,7 @@ export class PackStore {
     const evidence = snapshot.candidate && draftPackage?.manifest.schemaVersion === 3 && !evidenceValue.length
       ? []
       : this.serializeEvidence(evidenceValue, snapshot.selectedEvidence, !shouldSerializeNonStrict);
-    if (this.savingWorkspaces.has(snapshot.workspaceId)) {
-      throw new Error("Another Pack save is in progress. Try again after it completes.");
-    }
-    this.savingWorkspaces.add(snapshot.workspaceId);
+    const saveKey = this.beginWorkspaceSave(snapshot.workspaceId);
     let referenceCreated = false;
     const directory = this.workspaceDirectory(snapshot.workspaceId);
     const referencePath = path.join(directory, `reference-${hash(Buffer.from(referenceId, "utf8"))}.json`);
@@ -516,7 +530,7 @@ export class PackStore {
       if (referenceCreated) await this.fileSystem.unlink(referencePath).catch(() => undefined);
       throw error;
     } finally {
-      this.savingWorkspaces.delete(snapshot.workspaceId);
+      this.endSave(this.savingWorkspaces, saveKey);
     }
   }
 
@@ -525,10 +539,15 @@ export class PackStore {
     packIdSchema.parse(referenceId);
     const url = parseReferenceAddress(address);
     const directory = this.workspaceDirectory(workspaceId);
-    await this.ensureDirectory(this.workspaceRoot);
-    await this.ensureDirectory(directory);
-    const target = path.join(directory, `reference-${hash(Buffer.from(referenceId, "utf8"))}.json`);
-    await this.atomicWrite(target, Buffer.from(JSON.stringify({ referenceId, url }), "utf8"), true);
+    const saveKey = this.beginWorkspaceSave(workspaceId);
+    try {
+      await this.ensureDirectory(this.workspaceRoot);
+      await this.ensureDirectory(directory);
+      const target = path.join(directory, `reference-${hash(Buffer.from(referenceId, "utf8"))}.json`);
+      await this.atomicWrite(target, Buffer.from(JSON.stringify({ referenceId, url }), "utf8"), true);
+    } finally {
+      this.endSave(this.savingWorkspaces, saveKey);
+    }
   }
 
   async resolveReference(workspaceId: string, referenceId: string): Promise<string | null> {
@@ -646,14 +665,11 @@ export class PackStore {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (snapshot.candidate) throw new Error("A candidate workspace requires candidate persistence.");
     const evidence = this.serializeEvidence(evidenceValue, snapshot.selectedEvidence);
-    if (this.savingWorkspaces.has(snapshot.workspaceId)) {
-      throw new Error("Another Pack save is in progress. Try again after it completes.");
-    }
-    this.savingWorkspaces.add(snapshot.workspaceId);
+    const saveKey = this.beginWorkspaceSave(snapshot.workspaceId);
     try {
       await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent, directorCreation);
     } finally {
-      this.savingWorkspaces.delete(snapshot.workspaceId);
+      this.endSave(this.savingWorkspaces, saveKey);
     }
   }
 
@@ -672,14 +688,11 @@ export class PackStore {
     const evidence = shouldPersistLocalEvidence && evidenceValue.length
       ? this.serializeEvidence(evidenceValue, supplementalEvidence, false)
       : [];
-    if (this.savingWorkspaces.has(snapshot.workspaceId)) {
-      throw new Error("Another Pack save is in progress. Try again after it completes.");
-    }
-    this.savingWorkspaces.add(snapshot.workspaceId);
+    const saveKey = this.beginWorkspaceSave(snapshot.workspaceId);
     try {
       await this.commitDraft(snapshot, draftPackage, expected, evidence, assertOwnerCurrent);
     } finally {
-      this.savingWorkspaces.delete(snapshot.workspaceId);
+      this.endSave(this.savingWorkspaces, saveKey);
     }
   }
 
@@ -1174,6 +1187,56 @@ export class PackStore {
         : [],
       admittedFromLibrary: record.admittedFromLibrary === true,
     });
+  }
+
+  private workspaceSaveKey(workspaceId: string): string {
+    return packHashSchema.safeParse(workspaceId).success
+      ? workspaceId
+      : this.sha256(new TextEncoder().encode(workspaceId));
+  }
+
+  private beginWorkspaceSave(workspaceId: string): string {
+    const key = this.workspaceSaveKey(workspaceId);
+    if (this.deletingWorkspaces.has(key)) throw new Error("The Pack is being deleted.");
+    return this.beginSave(
+      this.savingWorkspaces,
+      key,
+      "Another Pack save is in progress. Try again after it completes.",
+    );
+  }
+
+  private beginIntakeSave(intakeId: string): string {
+    const key = this.workspaceSaveKey(intakeId);
+    if (this.deletingWorkspaces.has(key)) throw new Error("The Pack is being deleted.");
+    return this.beginSave(
+      this.savingIntakes,
+      key,
+      "Another Pack intake save is in progress.",
+    );
+  }
+
+  private beginSave(
+    saves: Map<string, { completion: Promise<void>; resolve: () => void }>,
+    key: string,
+    busyMessage: string,
+  ): string {
+    if (saves.has(key)) throw new Error(busyMessage);
+    let resolve!: () => void;
+    saves.set(key, {
+      completion: new Promise<void>((settle) => { resolve = settle; }),
+      resolve,
+    });
+    return key;
+  }
+
+  private endSave(
+    saves: Map<string, { completion: Promise<void>; resolve: () => void }>,
+    key: string,
+  ): void {
+    const save = saves.get(key);
+    if (!save) return;
+    saves.delete(key);
+    save.resolve();
   }
 
   workspaceDirectory(workspaceId: string): string {

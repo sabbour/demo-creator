@@ -149,6 +149,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.preparePackChat(window, args[0]));
   handle(packCreatorIpcChannels.chatSend, 1, (window, args) =>
     options.workspaces.sendPackChat(window, args[0]));
+  handle(packCreatorIpcChannels.chatSteer, 1, (window, args) =>
+    options.workspaces.steerPackChat(window, args[0]));
   handle(packCreatorIpcChannels.chatStop, 1, (window, args) =>
     options.workspaces.stopPackChat(window, args[0]));
   handle(packCreatorIpcChannels.chatCanvasEdit, 1, (window, args) =>

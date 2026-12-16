@@ -311,6 +311,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
   sendPackChat(
     request: import("./pack-chat.js").PackChatSendRequestV1,
   ): Promise<import("./pack-chat.js").PackChatStateV1>;
+  steerPackChat(
+    request: import("./pack-chat.js").PackChatSteerRequestV1,
+  ): Promise<import("./pack-chat.js").PackChatSteerResultV1>;
   stopPackChat(
     request: import("./pack-chat.js").PackChatStopRequestV1,
   ): Promise<import("./pack-chat.js").PackChatStateV1>;

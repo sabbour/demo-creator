@@ -233,6 +233,8 @@ export const packChatMessageSchemaV1 = z.strictObject({
   role: z.enum(["user", "assistant"]),
   text: z.string().min(1).max(16_384),
   status: z.enum(["sending", "complete", "failed", "stopped"]),
+  delivery: z.literal("steering").optional(),
+  clientTurnId: packIdSchema.optional(),
   createdAt: z.iso.datetime({ offset: true }),
   a2uiSurface: z.strictObject({
     requestId: packIdSchema,
@@ -370,6 +372,21 @@ export const packChatSendRequestSchemaV1 = z.strictObject({
   reviewId: packIdSchema,
 });
 export type PackChatSendRequestV1 = z.infer<typeof packChatSendRequestSchemaV1>;
+
+export const packChatSteerRequestSchemaV1 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  requestId: packIdSchema,
+  message: z.string().trim().min(1).max(16_384),
+  clientTurnId: packIdSchema,
+});
+export type PackChatSteerRequestV1 = z.infer<typeof packChatSteerRequestSchemaV1>;
+
+export const packChatSteerResultSchemaV1 = z.strictObject({
+  chat: z.lazy(() => packChatStateSchemaV1),
+  messageId: packIdSchema,
+  clientTurnId: packIdSchema,
+});
+export type PackChatSteerResultV1 = z.infer<typeof packChatSteerResultSchemaV1>;
 
 export const packChatExecutionModeSchema = z.enum(["interactive", "plan", "autopilot"]);
 export type PackChatExecutionMode = z.infer<typeof packChatExecutionModeSchema>;

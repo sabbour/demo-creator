@@ -3932,6 +3932,16 @@ summary:focus-visible {
   padding: 0;
 }
 
+.chat-toolbar-stop-grid-item {
+  display: flex;
+}
+
+.chat-stop-button {
+  width: var(--size320);
+  min-width: var(--size320);
+  height: var(--size320);
+}
+
 #chat-microphone,
 #chat-voice-cancel {
   position: relative;

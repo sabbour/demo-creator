@@ -2940,7 +2940,6 @@ export class ReferenceBrowserController {
       true
     );
     session.pendingCaptures.add(operation);
-    if (background) session.pendingBackgroundCaptures.add(operation);
     try {
       const capture = await operation;
       if (this.windows.get(window.id) !== session.browserId ||
@@ -3054,6 +3053,7 @@ export class ReferenceBrowserController {
       background,
     );
     session.pendingCaptures.add(operation);
+    if (background) session.pendingBackgroundCaptures.add(operation);
     try {
       const capture = await operation;
       if (!allowPack) return capture;
@@ -3067,6 +3067,7 @@ export class ReferenceBrowserController {
       return { ...capture, origin: { kind: "public-web", url: pageAddress! } };
     } finally {
       session.pendingCaptures.delete(operation);
+      session.pendingBackgroundCaptures.delete(operation);
     }
   }
 

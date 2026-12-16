@@ -279,6 +279,63 @@ test("deletes an invalid draft by its listed workspace storage key", async () =>
   await assert.rejects(fileSystem.lstat(directory), /Missing/u);
 });
 
+test("delete by storage hash waits for an in-flight reference write and fences later writes", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-delete-reference-race", fileSystem);
+  const workspaceId = "workspace-reference-race";
+  const referenceId = "reference-race";
+  const originalWrite = fileSystem.writeFile.bind(fileSystem);
+  let start!: () => void;
+  let release!: () => void;
+  const writeStarted = new Promise<void>((resolve) => { start = resolve; });
+  const writeReleased = new Promise<void>((resolve) => { release = resolve; });
+  fileSystem.writeFile = async (target, bytes, options) => {
+    start();
+    await writeReleased;
+    await originalWrite(target, bytes, options);
+  };
+
+  const saving = store.saveReference(
+    workspaceId,
+    referenceId,
+    "https://example.test/reference",
+  );
+  await writeStarted;
+  const storageHash = sha256(Buffer.from(workspaceId, "utf8"));
+  let deleteFinished = false;
+  const deleting = store.delete(storageHash).then((result) => {
+    deleteFinished = true;
+    return result;
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(deleteFinished, false);
+  await assert.rejects(
+    store.saveReference(workspaceId, "reference-late", "https://example.test/late"),
+    /being deleted/u,
+  );
+
+  release();
+  await saving;
+  assert.equal(await deleting, true);
+  assert.equal(await store.resolveReference(workspaceId, referenceId), null);
+});
+
+test("a missing Pack deletion releases its write fence", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-delete-missing-test-root", fileSystem);
+  const workspaceId = "workspace-missing-delete";
+  assert.equal(await store.delete(workspaceId), false);
+  await store.saveReference(
+    workspaceId,
+    "reference-after-missing-delete",
+    "https://example.test/reference",
+  );
+  assert.equal(
+    await store.resolveReference(workspaceId, "reference-after-missing-delete"),
+    "https://example.test/reference",
+  );
+});
+
 test("loads hashless stored Pack intake choices as stale retry cards", async () => {
   const fileSystem = new MemoryFileSystem();
   const store = new PackStore("C:\\pack-intake-legacy-test-root", fileSystem);

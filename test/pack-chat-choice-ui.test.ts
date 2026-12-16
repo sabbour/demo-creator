@@ -686,7 +686,7 @@ test("Pack choice rendering stays inline and the continuation resend path is abs
   const { code } = await rendererFunctions(["renderPackChatHistory"]);
   assert.doesNotMatch(source, /packIntakeContinuation|continuePackIntakeInWorkspace/u);
   assert.match(source, /if \(entry\.choice\) body\.append\(renderPackChoiceCard\(entry\.choice\)\)/u);
-  assert.match(source, /ariaLabel: requestActive \? "Stop response" : "Send Pack Chat message"/u);
+  assert.match(source, /requestActive \? "Stop response" : "Send Pack Chat message"/u);
   assert.doesNotMatch(code, /m1dBrowserTabActive|packView/u);
 });
 

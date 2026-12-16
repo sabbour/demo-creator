@@ -209,6 +209,7 @@ class FakeClient implements DraftClient {
   toolDispatchRepeat = 1;
   toolResults: unknown[] = [];
   toolEventListener: Parameters<NonNullable<DraftSession["onToolEvent"]>>[0] | undefined;
+  immediate: Array<{ prompt: string; clientTurnId: string }> = [];
 
   async start(): Promise<void> {
     this.startCalls += 1;
@@ -430,6 +431,14 @@ class FakeClient implements DraftClient {
           };
         }
         return generatedStory;
+      },
+      sendImmediate: (prompt, clientTurnId) => {
+        this.immediate.push({ prompt, clientTurnId });
+        return {
+          admitted: Promise.resolve(`message-${this.immediate.length}`),
+          consumed: Promise.resolve({ delivery: "steering" as const, clientTurnId }),
+          cancel: () => {},
+        };
       },
       abort: async () => {
         this.abortCount += 1;
@@ -3824,6 +3833,51 @@ test("Pack Chat exits once the loop guard reaches its blocked-call stop threshol
     assert.equal(fake.toolResults.length, 6);
     assert.equal(fake.abortCount, 1);
   } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat sends immediate steering with the matching client turn ID", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const gate = deferred<void>();
+  fake.sendGate = gate.promise;
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    const request = copilot.generatePackChatResponse(
+      JSON.stringify({ message: "Build the Pack." }),
+      "model-live",
+      [],
+      new AbortController().signal,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "pack-steering",
+    );
+    while (!copilot.packAgentTaskSession("pack-steering")) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const delivery = await copilot.steerPackChatMessage(
+      "pack-steering",
+      "Skip the marketing header.",
+      "steer-client-1",
+    );
+    assert.equal(await delivery.admitted, "message-1");
+    assert.deepEqual(await delivery.consumed, {
+      delivery: "steering",
+      clientTurnId: "steer-client-1",
+    });
+    assert.deepEqual(fake.immediate, [{
+      prompt: "Skip the marketing header.",
+      clientTurnId: "steer-client-1",
+    }]);
+    gate.resolve();
+    await request;
+  } finally {
+    gate.resolve();
     await copilot.stop();
     await directory.cleanup();
   }

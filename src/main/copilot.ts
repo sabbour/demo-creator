@@ -203,6 +203,14 @@ export interface DraftSession {
   sendWithAttachments?(
     prompt: string, schema: z.ZodType, attachments: ResourceBlob[], timeout?: number, responseGrammarBudget?: number,
   ): Promise<unknown>;
+  sendImmediate?(
+    prompt: string,
+    clientTurnId: string,
+  ): {
+    admitted: Promise<string>;
+    consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+    cancel(): void;
+  };
   abort?(): Promise<void>;
   disconnect(): Promise<void>;
 }
@@ -949,6 +957,51 @@ export class CopilotService {
               session.sendAndWait(prompt, timeout),
             sendWithAttachments: (prompt, schema, attachments, timeout, budget) =>
               session.sendAndWait({ prompt, attachments }, strictResponseSchema(schema, budget), timeout),
+            sendImmediate: (prompt, clientTurnId) => {
+              let resolve!: (event: Extract<SessionEvent, { type: "user.message" }>) => void;
+              let reject!: (error: Error) => void;
+              const consumed = new Promise<Extract<SessionEvent, { type: "user.message" }>>((settle, fail) => {
+                resolve = settle;
+                reject = fail;
+              });
+              let cancelled = false;
+              const cancel = () => {
+                if (cancelled) return;
+                cancelled = true;
+                unsubscribe();
+                reject(new Error("The Pack steering wait was cancelled."));
+              };
+              const unsubscribe = session.on("user.message", (event) => {
+                if (!event.agentId &&
+                    event.data.clientTurnId === clientTurnId &&
+                    event.data.delivery === "steering") {
+                  resolve(event);
+                }
+              });
+              const admitted = session.send({
+                prompt,
+                mode: "immediate",
+                clientTurnId,
+              });
+              void admitted.catch(() => undefined);
+              void consumed.catch(() => undefined);
+              return {
+                admitted,
+                consumed: consumed.then(async (event) => {
+                    const messageId = await admitted;
+                    if (event.data.messageId !== messageId ||
+                        event.data.content !== prompt ||
+                        event.data.clientTurnId !== clientTurnId) {
+                      throw new Error("The Pack steering message changed before delivery.");
+                    }
+                    return {
+                      delivery: "steering" as const,
+                      clientTurnId,
+                    };
+                }).finally(unsubscribe),
+                cancel,
+              };
+            },
             abort: () => session.abort(), disconnect: () => session.disconnect()
           };
       }
@@ -2721,6 +2774,22 @@ export class CopilotService {
 
   packAgentTaskSession(packId: string): AgentTaskSession | undefined {
     return this.packTaskSessions.get(packId)?.agentTaskSession;
+  }
+
+  steerPackChatMessage(
+    packId: string,
+    prompt: string,
+    clientTurnId: string,
+  ): {
+    admitted: Promise<string>;
+    consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+    cancel(): void;
+  } {
+    const active = this.packTaskSessions.get(packId);
+    if (!active || !this.requestInFlight || !active.session.sendImmediate) {
+      throw new Error("The Pack Chat request changed before steering was admitted.");
+    }
+    return active.session.sendImmediate(prompt, clientTurnId);
   }
 
   async retirePackTaskSession(packId: string): Promise<void> {

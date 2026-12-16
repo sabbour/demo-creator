@@ -3701,10 +3701,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   ): HTMLElement {
     const control = node("button", undefined, "pack-library-delete");
     control.type = "button";
-    const targetHasActiveWorkspaceWork = Boolean(
-      busy && (current?.workspaceId === id || iconSnapshot?.workspaceId === id),
-    );
-    control.disabled = deletingPackInProgress || targetHasActiveWorkspaceWork;
+    control.disabled = deletingPackInProgress;
     control.dataset.packFocus = `delete-pack-${id}`;
     const label = scope === "saved-versions" ? `Delete saved versions of ${name}` : `Delete ${name}`;
     control.setAttribute("aria-label", label);
@@ -3739,14 +3736,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     actions.append(remove, actionButton("Cancel", () => {
       deletingPackId = null;
       render();
-    }, { disabled: Boolean(busy), focusKey: `cancel-delete-pack-${id}` }));
+    }, { disabled: deletingPackInProgress, focusKey: `cancel-delete-pack-${id}` }));
     confirmation.append(copy, actions);
     row.append(confirmation);
   }
 
   async function deletePack(target: { id: string; name: string; usedByProjectCount: number }): Promise<void> {
-    if (deletingPackInProgress ||
-        (busy && (current?.workspaceId === target.id || iconSnapshot?.workspaceId === target.id))) return;
+    if (deletingPackInProgress) return;
     deletingPackInProgress = true;
     setNotice("");
     render();
@@ -4501,6 +4497,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }));
     }
     pageHeader.append(headerActions);
+    if (deletingPackId &&
+        deletingPackId.id !== current?.workspaceId &&
+        deletingPackId.id !== acceptedPackDetails?.record.packId &&
+        deletingPackId.id !== acceptedIconPackDetails?.record.packId) {
+      appendPackDeleteConfirmation(pageHeader, deletingPackId.id);
+    }
     if (current) appendPackDeleteConfirmation(pageHeader, current.workspaceId);
     if (acceptedPackDetails) appendPackDeleteConfirmation(pageHeader, acceptedPackDetails.record.packId);
     if (acceptedIconPackDetails) appendPackDeleteConfirmation(pageHeader, acceptedIconPackDetails.record.packId);

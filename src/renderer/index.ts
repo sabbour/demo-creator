@@ -910,6 +910,7 @@ root.innerHTML = `
                     </div>
                     <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Dictate" title="Dictate"></button>
                     <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
+                     <button id="chat-stop" class="button button-quiet icon-button chat-stop-button" type="button" aria-label="Stop response" title="Stop response" hidden>Stop</button>
                   </div>
                 </div>
               </div>
@@ -3130,6 +3131,10 @@ const chatSendButton = mustGet<HTMLButtonElement>("#chat-send");
 const chatSendButtonHostElement = chatSendButton.closest<HTMLElement>(".fluent-button-host");
 if (!chatSendButtonHostElement) throw new Error("The Chat send control is missing its Fluent host.");
 const chatSendButtonHost = chatSendButtonHostElement as HTMLButtonElement;
+const chatStopButton = mustGet<HTMLButtonElement>("#chat-stop");
+const chatStopButtonHostElement = chatStopButton.closest<HTMLElement>(".fluent-button-host");
+if (!chatStopButtonHostElement) throw new Error("The Chat stop control is missing its Fluent host.");
+const chatStopButtonHost = chatStopButtonHostElement as HTMLButtonElement;
 if (!copilotUsageControlElement) throw new Error("The Copilot usage control is missing.");
 const copilotUsageControl = copilotUsageControlElement;
 const chatContextMenu = mustGet<HTMLElement>("#chat-context-menu");
@@ -3389,6 +3394,8 @@ let packChatAdoptedRequestId: string | null = null;
 /** The Pack Chat request that main reports as running, also when the Pack workspace is not shown. */
 let packChatMainActiveRequestId: string | null = null;
 let packChatBusy = false;
+let packChatAdmissionPending = false;
+let packChatSteeringClientTurnId: string | null = null;
 let packChatNotice = "";
 let packChatActivityState: PackChatActivityState | null = null;
 type ChatActivityWidget = {
@@ -4777,6 +4784,7 @@ function upgradeStaticControls(container: HTMLElement): void {
     "settings-local-voice-install-folder": "folder",
     "settings-local-voice-install-cancel": "dismiss",
     "chat-send": "send",
+    "chat-stop": "stop",
     "toggle-sidebar": "panel-left",
     "collapse-canvas": "panel-left-contract",
     "close-canvas": "dismiss",
@@ -4804,7 +4812,8 @@ function upgradeStaticControls(container: HTMLElement): void {
       hidden: original.hidden,
       appearance,
       ...(iconById[original.id] ? { size: "small" } : {}),
-      ...((original.id === "chat-microphone" || original.id === "chat-send")
+      ...((original.id === "chat-microphone" || original.id === "chat-send" ||
+        original.id === "chat-stop")
         ? { shape: "circular" }
         : {}),
       ...(className.includes("window-control") || className.includes("settings-close")
@@ -4834,6 +4843,8 @@ function upgradeStaticControls(container: HTMLElement): void {
       ? "chat-toolbar-microphone-grid-item"
       : original.id === "chat-send"
         ? "chat-toolbar-send-grid-item"
+        : original.id === "chat-stop"
+          ? "chat-toolbar-stop-grid-item"
         : undefined;
     if (toolbarGridClass) {
       replacement.querySelector<HTMLElement>(".fui-FluentProvider")?.classList.add(toolbarGridClass);
@@ -7269,12 +7280,15 @@ function restoreChatComposerControls(): void {
   if (copilotUsageControl.parentElement !== chatComposerTrailingControls ||
       chatMicrophoneHost.parentElement !== chatComposerTrailingControls ||
       chatSendButtonHost.parentElement !== chatComposerTrailingControls ||
+      chatStopButtonHost.parentElement !== chatComposerTrailingControls ||
       copilotUsageControl.nextElementSibling !== chatMicrophoneHost ||
-      chatMicrophoneHost.nextElementSibling !== chatSendButtonHost) {
+      chatMicrophoneHost.nextElementSibling !== chatSendButtonHost ||
+      chatSendButtonHost.nextElementSibling !== chatStopButtonHost) {
     chatComposerTrailingControls.append(
       copilotUsageControl,
       chatMicrophoneHost,
       chatSendButtonHost,
+      chatStopButtonHost,
     );
   }
   if (chatVoiceStatusRow.parentElement !== chatForm) {
@@ -7447,6 +7461,7 @@ function renderChatPanel(): void {
     renderVoiceControllerUi();
     return;
   }
+  chatStopButtonHost.hidden = true;
 
   chatModelCapabilityDescription.textContent = [
     ...(activeModel?.maxContextWindowTokens
@@ -9958,7 +9973,10 @@ function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): vo
     return;
   }
   if (request && packChatActivityState?.requestId === request.requestId &&
-      packChatRequestActive) return;
+      packChatRequestActive) {
+    packChatRequestBinding = request.binding;
+    return;
+  }
   if (!shouldAdoptActivePackChatRequest(
     request,
     packChatWorkspaceSnapshot?.workspaceId ?? null,
@@ -9966,6 +9984,7 @@ function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): vo
     packChatAdoptedRequestId,
   )) return;
   packChatRequestActive = true;
+  packChatAdmissionPending = false;
   packChatRequestId = request.requestId;
   packChatRequestBinding = request.binding;
   packChatAdoptedRequestId = request.requestId;
@@ -10013,6 +10032,7 @@ async function refreshActivePackChatRequest(): Promise<void> {
 function settleAdoptedPackChatRequest(): void {
   const binding = packChatRequestBinding;
   packChatBusy = false;
+  packChatAdmissionPending = false;
   packChatAdoptedRequestId = null;
   packChatRequestActive = false;
   packChatRequestId = null;
@@ -10249,6 +10269,11 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
         if (finalState.messages.some((message) =>
           message.requestId === review.reviewId && message.role === "user")) {
           admitted = true;
+          if (packChatRequestId === review.reviewId) {
+            packChatAdmissionPending = false;
+            packChatBusy = false;
+            if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
+          }
         }
         break;
       }
@@ -10376,6 +10401,7 @@ async function sendReviewedPackChat(
     return;
   }
   packChatBusy = true;
+  packChatAdmissionPending = true;
   packChatRequestActive = true;
   packChatAdoptedRequestId = null;
   packChatRequestId = review.reviewId;
@@ -10396,10 +10422,7 @@ async function sendReviewedPackChat(
   });
   queueChatHistoryBottom();
   renderChatPanel();
-  packChatBusy = false;
   try {
-    if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
-    renderChatPanel();
     const sending = window.demoCreator.sendPackChat({
       binding: review.binding,
       reviewId: review.reviewId,
@@ -10414,6 +10437,11 @@ async function sendReviewedPackChat(
       if (current.messages.some((message) =>
         message.requestId === review.reviewId && message.role === "user")) {
         admitted = true;
+        if (packChatRequestId === review.reviewId) {
+          packChatAdmissionPending = false;
+          packChatBusy = false;
+          if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
+        }
         replacePackChatState(current);
         markPackChatMessageAccepted(review.reviewId);
         renderChatPanel();
@@ -10451,44 +10479,53 @@ async function sendReviewedPackChat(
     packChatNotice = rendererErrorText(error, "Pack Chat could not send this message.");
     activityOutcome = "error";
   } finally {
-    if (activityOutcome) finishPackChatActivity(review.reviewId, activityOutcome);
-    stopPackChatActivityTracking();
-    packChatBusy = false;
-    packChatRequestActive = false;
-    packChatRequestId = null;
-    packChatRequestBinding = null;
-    renderChatPanel();
-    void refreshCopilotUsage(true);
+    if (packChatRequestId === review.reviewId) {
+      if (activityOutcome) finishPackChatActivity(review.reviewId, activityOutcome);
+      stopPackChatActivityTracking();
+      packChatAdmissionPending = false;
+      packChatBusy = false;
+      packChatRequestActive = false;
+      packChatRequestId = null;
+      packChatRequestBinding = null;
+      renderChatPanel();
+      void refreshCopilotUsage(true);
+    }
   }
 }
 
 async function stopPackChatRequest(force = false): Promise<void> {
   if (!packChatRequestId || !packChatRequestBinding || (packChatBusy && !force)) return;
+  const requestId = packChatRequestId;
+  const binding = packChatRequestBinding;
+  const composerDraft = chatMessageInput.value;
   packChatBusy = true;
   renderChatPanel();
   try {
-    const requestId = packChatRequestId;
     const state = await window.demoCreator.stopPackChat({
-      binding: packChatRequestBinding,
-      requestId: packChatRequestId,
+      binding,
+      requestId,
     });
+    if (packChatRequestId !== requestId) return;
     replacePackChatState(state);
     const outcome = packChatActivityOutcome(requestId, state.messages);
     if (outcome) finishPackChatActivity(requestId, outcome);
-    chatMessageInput.value = state.draft;
-    composerValueBeforeInput = state.draft;
+    chatMessageInput.value = composerDraft;
+    composerValueBeforeInput = composerDraft;
     resizeChatComposer();
   } catch (error) {
     packChatNotice = rendererErrorText(error, "Pack Chat could not stop the request.");
   } finally {
-    packChatAdoptedRequestId = null;
-    stopPackChatActivityTracking();
-    packChatBusy = false;
-    packChatRequestActive = false;
-    packChatRequestId = null;
-    packChatRequestBinding = null;
-    renderChatPanel();
-    void refreshCopilotUsage(true);
+    if (packChatRequestId === requestId) {
+      packChatAdmissionPending = false;
+      packChatAdoptedRequestId = null;
+      stopPackChatActivityTracking();
+      packChatBusy = false;
+      packChatRequestActive = false;
+      packChatRequestId = null;
+      packChatRequestBinding = null;
+      renderChatPanel();
+      void refreshCopilotUsage(true);
+    }
   }
 }
 
@@ -11522,10 +11559,13 @@ function renderPackChatControls(): void {
   const requestActive = packIntakeRequestActive || packChatRequestActive ||
     packLibraryChatRequestActive ||
     packChoiceResolutionInFlight;
+  const steeringActive = packChatRequestActive && !packChatAdmissionPending &&
+    workspaceChatReady &&
+    !packChoiceResolutionInFlight;
   const allowRevokeInActive = requestActive && packBrowserAllSitesEnabled &&
     !packChatBusy && !packChoiceResolutionInFlight;
   chatMessageInput.disabled = !chatReady || migrationPending || packChatBusy ||
-    (requestActive && !allowRevokeInActive);
+    (requestActive && !steeringActive && !allowRevokeInActive);
   chatModeSelect.disabled = true;
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
   const isSlashCommand = Boolean(parsePackSlashCommand(chatMessageInput.value));
@@ -11533,6 +11573,9 @@ function renderPackChatControls(): void {
   const replyingToPackTask = Boolean(
     taskConversation?.state.selected && taskConversation.state.replyToTask,
   );
+  const canSteer = steeringActive && Boolean(chatMessageInput.value.trim()) &&
+    !isSlashCommand &&
+    !localVoiceController?.sendBlocked && !mentionError && !packReferenceError;
   const canReview = replyingToPackTask
     ? Boolean(
       chatMessageInput.value.trim() &&
@@ -11550,10 +11593,19 @@ function renderPackChatControls(): void {
       !localVoiceController?.sendBlocked && !mentionError && !packReferenceError
     );
   updateFluentButton(sendButton, {
-    icon: requestActive ? "stop" : "send",
-    disabled: requestActive ? packChatBusy : !canReview,
-    ariaLabel: requestActive ? "Stop response" : "Send Pack Chat message",
-    tooltip: requestActive ? "Stop response"
+    icon: steeringActive ? "send" : requestActive ? "stop" : "send",
+    disabled: packChatAdmissionPending ||
+      (steeringActive ? !canSteer : requestActive ? packChatBusy : !canReview),
+    ariaLabel: packChatAdmissionPending ? "Pack Chat Send pending"
+      : steeringActive ? "Send steering message"
+      : requestActive ? "Stop response" : "Send Pack Chat message",
+    tooltip: packChatAdmissionPending ? "Waiting for the stopped Pack request to finish cleanup"
+      : steeringActive
+      ? !chatMessageInput.value.trim() ? "Enter a message to steer"
+      : isSlashCommand ? "Slash commands are unavailable while steering"
+      : localVoiceController?.sendBlocked ? "Stop local voice input before sending"
+      : "Send steering message"
+      : requestActive ? "Stop response"
       : migrationPending ? "Save Pack Chat history before editing"
       : !chatReady ? "Open a Pack workspace"
       : !copilotReady || !selectedModelId ? "Check Copilot and choose a model"
@@ -11564,6 +11616,13 @@ function renderPackChatControls(): void {
       : packChatBusy ? "Wait for the current Pack Chat action"
       : "Send this message"
   });
+  updateFluentButton(chatStopButton, {
+    icon: "stop",
+    disabled: false,
+    ariaLabel: "Stop response",
+    tooltip: "Stop response",
+  });
+  chatStopButtonHost.hidden = !(steeringActive || packChatAdmissionPending);
   renderChatMentionPicker();
   renderMentionTokens();
   updateFluentButton(mustGet<HTMLButtonElement>("#chat-mention-action"), {
@@ -25726,9 +25785,18 @@ async function sendCurrentChatRequest(
       ? packIntakeRequestActive || packChatRequestActive
       : chatRequestActive || (isHomeDestination() && welcomeRequestActive)),
   );
-  const stopButtonClicked = source === "submit" &&
+  const sendButtonClicked = source === "submit" &&
     (!submitEvent || submitEvent.submitter === mustGet<HTMLButtonElement>("#chat-send"));
-  if (requestActive && !stopButtonClicked) {
+  const canSteerActivePack =
+    Boolean(packScreen && packChatRequestActive && !packChatAdmissionPending &&
+      packChatWorkspaceSnapshot) &&
+    (source === "keyboard" || sendButtonClicked);
+  if (canSteerActivePack && slashCommand) {
+    packChatNotice = "Slash commands cannot steer a running Pack workspace request.";
+    renderChatPanel();
+    return;
+  }
+  if (requestActive && !sendButtonClicked && !canSteerActivePack) {
     const notice = "Only /allow-all off can run while a request is active. Select Stop to stop the request.";
     if (typeof packScreen !== "undefined" && packScreen) {
       packChatNotice = notice;
@@ -25739,6 +25807,10 @@ async function sendCurrentChatRequest(
     return;
   }
   if (packScreen) {
+    if (canSteerActivePack) {
+      await steerPackChatMessage();
+      return;
+    }
     if (packIntakeRequestActive) {
       await stopPackIntakeRequest();
       return;
@@ -25828,6 +25900,55 @@ async function sendCurrentChatRequest(
     return;
   }
   await sendChatRequest();
+}
+
+async function steerPackChatMessage(): Promise<void> {
+  const message = chatMessageInput.value.trim();
+  const requestId = packChatRequestId;
+  const binding = packChatRequestBinding;
+  if (!message || !requestId || !binding || packChatBusy ||
+      localVoiceController?.sendBlocked ||
+      getPackBrowserMessageError(message) ||
+      typeof getPackReferenceMessageError === "function" &&
+        getPackReferenceMessageError(message)) return;
+  const draft = chatMessageInput.value;
+  const clientTurnId = `steer-${crypto.randomUUID()}`;
+  const workspaceId = binding.workspaceId;
+  const isCurrent = () => packChatSteeringClientTurnId === clientTurnId &&
+    packScreen &&
+    packChatWorkspaceSnapshot?.workspaceId === workspaceId &&
+    (!packChatRequestId || packChatRequestId === requestId) &&
+    (!packChatMainActiveRequestId || packChatMainActiveRequestId === requestId);
+  packChatSteeringClientTurnId = clientTurnId;
+  packChatBusy = true;
+  packChatNotice = "";
+  renderChatPanel();
+  try {
+    const result = await window.demoCreator.steerPackChat({
+      binding,
+      requestId,
+      message,
+      clientTurnId,
+    });
+    if (!isCurrent()) return;
+    replacePackChatState(result.chat);
+    if (chatMessageInput.value === draft) {
+      chatMessageInput.value = "";
+      composerValueBeforeInput = "";
+      resizeChatComposer();
+    }
+    queueChatHistoryBottom();
+  } catch (error) {
+    if (isCurrent()) {
+      packChatNotice = rendererErrorText(error, "Pack Chat could not send this steering message.");
+    }
+  } finally {
+    if (isCurrent()) {
+      packChatSteeringClientTurnId = null;
+      packChatBusy = false;
+      renderChatPanel();
+    }
+  }
 }
 
 async function openRecentProject(projectFilePath: string): Promise<void> {
@@ -26363,6 +26484,17 @@ mustGet<HTMLButtonElement>("#generate-description-draft").addEventListener("clic
   run(requestDraft);
 });
 const chatForm = mustGet<HTMLFormElement>("#chat-form");
+chatStopButton.addEventListener("click", () => {
+  void run(async () => {
+    if (packScreen) {
+        if (packChatRequestActive) await stopPackChatRequest(true);
+      else if (packIntakeRequestActive) await stopPackIntakeRequest();
+      return;
+    }
+    if (isHomeDestination() && welcomeRequestActive) await stopWelcomeChatRequest();
+    else if (chatRequestActive) await stopChatRequest();
+  });
+});
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
   run(() => sendCurrentChatRequest("submit", event));

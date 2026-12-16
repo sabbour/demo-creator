@@ -36,6 +36,7 @@ export const packCreatorIpcChannels = {
   chatSaveDraft: "pack-creator:chat-save-draft",
   chatPrepare: "pack-creator:chat-prepare",
   chatSend: "pack-creator:chat-send",
+  chatSteer: "pack-creator:chat-steer",
   chatStop: "pack-creator:chat-stop",
   chatCanvasEdit: "pack-creator:chat-canvas-edit",
   chatAcceptChangeSet: "pack-creator:chat-accept-change-set",

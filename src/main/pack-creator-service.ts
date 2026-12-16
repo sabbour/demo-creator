@@ -150,6 +150,15 @@ export interface PackCreatorModel {
     activityRequestId?: string,
     packId?: string,
   ): Promise<unknown>;
+  steerPackChatMessage?(
+    packId: string,
+    prompt: string,
+    clientTurnId: string,
+  ): {
+    admitted: Promise<string>;
+    consumed: Promise<{ delivery: "steering"; clientTurnId: string }>;
+    cancel(): void;
+  };
   generatePackIntakeResponse?(
     prompt: string,
     modelId: string,

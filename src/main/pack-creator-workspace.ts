@@ -63,6 +63,8 @@ import {
   type PackIconChatChangeSetV2,
   type PackChatReviewV1,
   type ActivePackChatRequestV1,
+  packChatSteerRequestSchemaV1,
+  type PackChatSteerResultV1,
   type PackChatStateV1,
   type PackChatMessageV1,
   type PackChatWorkspaceChangeV1,
@@ -393,6 +395,12 @@ interface ActivePackChatRequest extends PendingPackChatReview {
   dependencyBaseline?: PackCandidateOutputV1["dependencies"];
   selfCommitDepth?: number;
   events: ChatStreamEvent[];
+  pendingSteering?: {
+    clientTurnId: string;
+    messageId?: string;
+    cancel?: () => void;
+    interrupt(): void;
+  };
   requestedDownload?: {
     inventory: PackBrowserIconInventorySummaryV2;
     change: z.infer<typeof packIconAcquisitionChangeSchemaV2>;
@@ -1612,6 +1620,10 @@ export class PackCreatorWorkspaceService {
   private readonly creationTasks = new WeakMap<ReferenceBrowserWindow, ActivePackCreationTask>();
   private readonly pendingPackChatReviews = new WeakMap<ReferenceBrowserWindow, PendingPackChatReview>();
   private readonly activePackChatRequests = new Map<ReferenceBrowserWindow, ActivePackChatRequest>();
+  private readonly packChatAdmissionFences = new WeakMap<
+    ReferenceBrowserWindow,
+    Map<string, Promise<void>>
+  >();
   private readonly acceptingPackChatChangeSets = new WeakMap<
     ReferenceBrowserWindow,
     Promise<PackChatStateV1>
@@ -5335,6 +5347,16 @@ export class PackCreatorWorkspaceService {
       return {
         ...tool,
         handler: async (args, invocation) => {
+          const activeChat = this.activePackChatRequests.get(window);
+          const supersedesBrowserAction =
+            Boolean(activeChat?.pendingSteering) &&
+            (tool.name.startsWith("browser_") || tool.name === "pack_capture_evidence");
+          if (supersedesBrowserAction) {
+            return {
+              textResultForLlm: "The author sent steering while a browser action was queued. Replan from the steering message.",
+              resultType: "failure" as const,
+            };
+          }
           if (this.isPlanModeRequestActive(window) && !this.planModeReadOnlyTools.has(tool.name)) {
             return {
               textResultForLlm: "Plan mode is active. Return a plan without executing browser mutations, downloads, or workspace writes.",
@@ -6158,6 +6180,35 @@ export class PackCreatorWorkspaceService {
     });
     return result;
   }
+
+  private fencePackChatAdmission(
+    window: ReferenceBrowserWindow,
+    workspaceId: string,
+    ...settlements: Array<Promise<void> | undefined>
+  ): void {
+    const previous = this.packChatAdmissionFences.get(window)?.get(workspaceId);
+    const fence = Promise.all([
+      previous,
+      ...settlements,
+    ].filter(Boolean) as Promise<void>[]).then(() => undefined);
+    let fences = this.packChatAdmissionFences.get(window);
+    if (!fences) {
+      fences = new Map();
+      this.packChatAdmissionFences.set(window, fences);
+    }
+    fences.set(workspaceId, fence);
+  }
+
+  private async waitForPackChatAdmission(
+    window: ReferenceBrowserWindow,
+    workspaceId: string,
+  ): Promise<void> {
+    const fences = this.packChatAdmissionFences.get(window);
+    const fence = fences?.get(workspaceId);
+    if (!fence) return;
+    await fence;
+    if (fences?.get(workspaceId) === fence) fences.delete(workspaceId);
+  }
   /**
    * Fills the component's capture fixture with the text and icons of the compared capture. Returns
    * undefined when the component has no capture fixture, so the preview uses its first test fixture.
@@ -6962,6 +7013,7 @@ export class PackCreatorWorkspaceService {
     if (workspace.kind === "icons") {
       active.workspace = workspace;
     }
+    this.publishActivePackChatRequest(window);
   }
 
   async saveReference(window: ReferenceBrowserWindow, address: string, expected: PackWorkspaceOwner): Promise<string> {
@@ -7865,6 +7917,7 @@ export class PackCreatorWorkspaceService {
     }
     for (const [activeWindow, active] of this.activePackChatRequests) {
       if (active.review.binding.workspaceId !== id) continue;
+      this.cancelPendingPackChatSteering(active);
       active.controller.abort();
       this.componentContinuations.get(activeWindow) &&
         (this.componentContinuations.get(activeWindow)!.stopped = true);
@@ -7883,23 +7936,32 @@ export class PackCreatorWorkspaceService {
     void packCaptureCoordinator.stop(`pack:${id}`).catch(() => undefined);
     const iconCollections = this.options.getIconCollections?.();
     try {
-      const [componentDeleted, iconDeleted, libraryDeleted] = await Promise.all([
+      const deletions = await Promise.allSettled([
         this.options.store.delete(id),
         iconCollections?.delete(window, id) ?? Promise.resolve(false),
-        this.options.library?.delete(id) ?? Promise.resolve(0),
+        this.options.library && "delete" in this.options.library
+          ? this.options.library.delete(id)
+          : Promise.resolve(0),
         this.options.downloadSources?.deletePack(id) ?? Promise.resolve(),
       ]);
+      const failed = deletions.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (failed) throw failed.reason;
+      const componentDeleted = deletions[0] as PromiseFulfilledResult<boolean>;
+      const iconDeleted = deletions[1] as PromiseFulfilledResult<boolean>;
+      const libraryDeleted = deletions[2] as PromiseFulfilledResult<number>;
       await Promise.all([
         this.options.forgetPackSiteApprovals?.(`pack:${id}`),
         this.options.forgetPackSiteApprovals?.(`intake:${id}`),
       ]);
+      const deleted = componentDeleted.value || iconDeleted.value || libraryDeleted.value > 0;
+      if (!deleted) this.deletingPackIds.delete(id);
+      return deleted;
+    } finally {
       if (this.options.browserOwners.getBinding(window)?.workspaceId === id) {
         this.options.browserOwners.clear(window);
       }
-      return componentDeleted || iconDeleted || libraryDeleted > 0;
-    } catch (error) {
-      this.deletingPackIds.delete(id);
-      throw error;
     }
   }
 
@@ -8429,6 +8491,7 @@ export class PackCreatorWorkspaceService {
     this.assertPackChatMigrationComplete(window, request.binding.workspaceId);
     const active = this.activePackChatRequests.get(window);
     if (active) {
+      this.cancelPendingPackChatSteering(active);
       active.controller.abort();
       if (active.completion) await active.completion;
       workspace = this.requirePackChatWorkspace(window, request.binding);
@@ -8724,6 +8787,7 @@ export class PackCreatorWorkspaceService {
   ): Promise<PackChatStateV1> {
     const { review } = pending;
     try {
+      await this.waitForPackChatAdmission(window, review.binding.workspaceId);
       active.packReferences = await this.validatePackChatReferences(
         review.message,
         pending.packReferences,
@@ -8847,7 +8911,16 @@ export class PackCreatorWorkspaceService {
         samePackChatBinding(choice.owner.binding, request.binding) &&
         choice.requestId === request.requestId) {
       choice.controller.abort();
-      await choice.completion.catch(() => undefined);
+      this.fencePackChatAdmission(
+        window,
+        request.binding.workspaceId,
+        packCaptureCoordinator.fence(`pack:${request.binding.workspaceId}`),
+        choice.completion.then(() => undefined, () => undefined),
+      );
+      if (this.activePackChoiceRequests.get(window) === choice) {
+        this.activePackChoiceRequests.delete(window);
+      }
+      this.clearPackChatToolStatus(window, choice.requestId);
       return this.options.store.loadChat(
         request.binding.workspaceId,
         this.packChatKindForWindow(window, request.binding.workspaceId),
@@ -8861,8 +8934,14 @@ export class PackCreatorWorkspaceService {
       continuation.consumerCheckController?.abort();
       if (active && (active.review.reviewId === request.requestId || active.continuationOf === request.requestId)) {
         this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
-        await packCaptureCoordinator.stop(`pack:${request.binding.workspaceId}`);
+        this.cancelPendingPackChatSteering(active);
         active.controller.abort();
+        this.fencePackChatAdmission(
+          window,
+          request.binding.workspaceId,
+          packCaptureCoordinator.fence(`pack:${request.binding.workspaceId}`),
+          active.completion?.then(() => undefined, () => undefined),
+        );
         this.activePackChatRequests.delete(window);
         this.publishActivePackChatRequest(window);
         this.clearPreparedPackChat(active);
@@ -8870,6 +8949,7 @@ export class PackCreatorWorkspaceService {
         this.componentContinuations.delete(window);
         return this.markPackChatRequestStopped(window, active);
       }
+
       this.componentContinuations.delete(window);
       return this.options.store.loadChat(request.binding.workspaceId, "components");
     }
@@ -8879,30 +8959,146 @@ export class PackCreatorWorkspaceService {
       throw new Error("The Pack Chat request changed before it could stop.");
     }
     this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
-    await packCaptureCoordinator.stop(`pack:${request.binding.workspaceId}`);
+    this.cancelPendingPackChatSteering(active);
     active.controller.abort();
+    this.fencePackChatAdmission(
+      window,
+      request.binding.workspaceId,
+      packCaptureCoordinator.fence(`pack:${request.binding.workspaceId}`),
+      active.completion?.then(() => undefined, () => undefined),
+    );
+    let iconStop: Promise<void> | undefined;
     if (active.workspace.kind === "icons" && active.requestedDownload) {
       const snapshot = active.workspace.service.currentSnapshot(window);
       if (snapshot?.creationTask?.status === "running") {
-        await active.workspace.service.stopCreationTask(
+        iconStop = active.workspace.service.stopCreationTask(
           window,
           iconWorkspaceBinding(snapshot),
           snapshot.creationTask.taskId,
-        ).catch(() => undefined);
+        ).then(() => undefined, () => undefined);
       }
     }
+    this.fencePackChatAdmission(
+      window,
+      request.binding.workspaceId,
+      iconStop,
+    );
     if (active.completion) void active.completion.catch(() => undefined);
     if (this.activePackChatRequests.get(window) === active) {
       this.activePackChatRequests.delete(window);
       this.publishActivePackChatRequest(window);
     }
     this.clearPreparedPackChat(active);
-    this.clearPackChatToolStatus(window);
+    this.clearPackChatToolStatus(window, active.review.reviewId);
     if (continuation) {
       continuation.stopped = true;
       this.componentContinuations.delete(window);
     }
     return this.markPackChatRequestStopped(window, active);
+  }
+
+  async steerPackChat(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+  ): Promise<PackChatSteerResultV1> {
+    const request = packChatSteerRequestSchemaV1.parse(requestValue);
+    const active = this.activePackChatRequests.get(window);
+    const continuation = this.componentContinuations.get(window);
+    if (!active ||
+        active.review.reviewId !== request.requestId ||
+        !samePackChatBinding(active.review.binding, request.binding) ||
+        active.controller.signal.aborted ||
+        continuation?.stopped ||
+        !this.options.model.steerPackChatMessage) {
+      throw new Error("The Pack Chat request changed before steering was admitted.");
+    }
+    if (active.pendingSteering) {
+      throw new Error("The previous steering message is still being delivered.");
+    }
+    this.assertPackChatWorkspaceCurrent(window, active.workspace, request.binding);
+    let interruptPending!: () => void;
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      interruptPending = () => reject(
+        new Error("The Pack Chat request ended before steering was consumed."),
+      );
+    });
+    active.pendingSteering = {
+      clientTurnId: request.clientTurnId,
+      interrupt: interruptPending,
+    };
+    const currentCompletion = active.completion;
+    const ended = (currentCompletion ?? Promise.resolve())
+      .then(
+        () => Promise.reject(new Error("The Pack Chat request ended before steering was consumed.")),
+        () => Promise.reject(new Error("The Pack Chat request ended before steering was consumed.")),
+      );
+    const releasePending = () => {
+      if (active.pendingSteering?.clientTurnId !== request.clientTurnId) return;
+      const cancel = active.pendingSteering.cancel;
+      delete active.pendingSteering.cancel;
+      cancel?.();
+      delete active.pendingSteering;
+    };
+    try {
+      const delivery = this.options.model.steerPackChatMessage(
+        request.binding.workspaceId,
+        request.message,
+        request.clientTurnId,
+      );
+      active.pendingSteering.cancel = delivery.cancel;
+      const messageId = await Promise.race([delivery.admitted, ended, interrupted]);
+      if (active.pendingSteering?.clientTurnId !== request.clientTurnId ||
+          this.activePackChatRequests.get(window) !== active ||
+          active.review.reviewId !== request.requestId ||
+          active.controller.signal.aborted) {
+        throw new Error("The Pack Chat request changed before steering was delivered.");
+      }
+      const consumed = await Promise.race([
+        delivery.consumed,
+        ended,
+        interrupted,
+      ]);
+      if (consumed.delivery !== "steering" ||
+          consumed.clientTurnId !== request.clientTurnId ||
+          this.activePackChatRequests.get(window) !== active ||
+          active.review.reviewId !== request.requestId ||
+          active.controller.signal.aborted) {
+        throw new Error("The Pack steering message changed before consumption.");
+      }
+      active.pendingSteering.messageId = messageId;
+      releasePending();
+      const chat = await this.mutatePackChat(window, request.binding.workspaceId, (state) => ({
+        ...state,
+        messages: state.messages.some((message) =>
+          message.messageId === messageId ||
+          message.clientTurnId === request.clientTurnId)
+          ? state.messages
+          : [...state.messages, {
+              messageId,
+              requestId: request.requestId,
+              role: "user" as const,
+              text: request.message,
+              status: "complete" as const,
+              delivery: "steering" as const,
+              clientTurnId: request.clientTurnId,
+              createdAt: new Date().toISOString(),
+            }].slice(-200),
+      }), () => {
+        if (this.activePackChatRequests.get(window) !== active ||
+            active.review.reviewId !== request.requestId ||
+            active.controller.signal.aborted) {
+          throw new Error("The Pack Chat owner changed before steering was recorded.");
+        }
+        this.assertPackChatWorkspaceCurrent(window, active.workspace, active.review.binding);
+      });
+      return {
+        chat,
+        messageId,
+        clientTurnId: request.clientTurnId,
+      };
+    } finally {
+      releasePending();
+    }
   }
 
   async cancelIconPackChatForClose(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<void> {
@@ -8916,6 +9112,7 @@ export class PackCreatorWorkspaceService {
     }
     const active = this.activePackChatRequests.get(window);
     if (!active || !samePackChatBinding(active.review.binding, binding)) return;
+    this.cancelPendingPackChatSteering(active);
     active.controller.abort("window-closed");
     if (this.activePackChatRequests.get(window) === active) {
       this.activePackChatRequests.delete(window);
@@ -10496,9 +10693,9 @@ export class PackCreatorWorkspaceService {
       if (this.activePackChatRequests.get(window) === active) {
         this.activePackChatRequests.delete(window);
         this.publishActivePackChatRequest(window);
+        this.clearPackChatToolStatus(window, active.review.reviewId);
+        this.clearPreparedPackChat(active);
       }
-      this.clearPreparedPackChat(active);
-      this.clearPackChatToolStatus(window);
     }
   }
 
@@ -10721,6 +10918,7 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     workspaceId: string,
     update: (state: PackChatStateV1) => PackChatStateV1,
+    beforeSave?: () => void,
   ): Promise<PackChatStateV1> {
     if (this.deletingPackIds.has(workspaceId)) {
       throw new Error("This Pack is being deleted.");
@@ -10730,6 +10928,7 @@ export class PackCreatorWorkspaceService {
     const operation = previous.then(async () => {
       const kind = this.packChatKindForWindow(window, workspaceId);
       const state = await this.options.store.loadChat(workspaceId, kind);
+      beforeSave?.();
       const updated = packChatStateSchemaV1.parse(update(structuredClone(state)));
       if (JSON.stringify(updated) === JSON.stringify(state)) {
         result = state;
@@ -10775,9 +10974,12 @@ export class PackCreatorWorkspaceService {
     this.options.onPackChatToolStatus?.(window, structuredClone(status));
   }
 
-  private clearPackChatToolStatus(window: ReferenceBrowserWindow): void {
+  private clearPackChatToolStatus(
+    window: ReferenceBrowserWindow,
+    requestId?: string,
+  ): void {
     const status = this.packChatToolStatuses.get(window);
-    if (!status) return;
+    if (!status || (requestId && status.taskId !== requestId)) return;
     this.packChatToolStatuses.delete(window);
     this.options.onPackChatToolStatus?.(window, { ...status, status: "idle" });
   }
@@ -11465,6 +11667,7 @@ export class PackCreatorWorkspaceService {
         this.refreshActivePackChatBinding(window, { kind: "icons", service: active.workspace.service });
       } else {
         this.options.downloadSources?.cancelActiveForPack(snapshot.workspaceId);
+        this.cancelPendingPackChatSteering(active);
         active.controller.abort();
       }
     }
@@ -11508,7 +11711,9 @@ export class PackCreatorWorkspaceService {
     if (!force && this.activePackChatRequests.has(window)) {
       throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
     }
-    this.activePackChatRequests.get(window)?.controller.abort();
+    const active = this.activePackChatRequests.get(window);
+    if (active) this.cancelPendingPackChatSteering(active);
+    active?.controller.abort();
     if (force) {
       this.activePackChatRequests.delete(window);
       this.publishActivePackChatRequest(window);
@@ -11537,8 +11742,18 @@ export class PackCreatorWorkspaceService {
     return true;
   }
 
+  private cancelPendingPackChatSteering(active: ActivePackChatRequest): void {
+    const pending = active.pendingSteering;
+    if (!pending) return;
+    pending.interrupt();
+    const cancel = pending.cancel;
+    delete pending.cancel;
+    cancel?.();
+  }
+
   closeForWindow(window: ReferenceBrowserWindow): void {
     const active = this.activePackChatRequests.get(window);
+    if (active) this.cancelPendingPackChatSteering(active);
     active?.controller.abort();
     if (active?.completion) void active.completion.catch(() => undefined);
     this.activePackChatRequests.delete(window);
@@ -12191,6 +12406,9 @@ export class PackCreatorWorkspaceService {
     workspace: OpenPackWorkspace,
     binding: PackWorkspaceBindingV1,
   ): void {
+    if (this.deletingPackIds.has(binding.workspaceId)) {
+      throw new Error("The Pack is being deleted.");
+    }
     const owner = this.options.browserOwners.getBinding(window);
     if (this.openWorkspaces.get(window) !== workspace || !owner || owner !== workspace.owner ||
         owner.workspaceId !== binding.workspaceId ||
