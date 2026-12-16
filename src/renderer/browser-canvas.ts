@@ -55,6 +55,7 @@ export interface BrowserCanvasProps {
   onSelectTab(tabId: string): void | Promise<void>;
   onShare(browserId: string): void | Promise<void>;
   onStopSharing(browserId: string): void | Promise<void>;
+  onTakeOver?(browserId: string): void | Promise<void>;
   onHandoff(takingControl: boolean): void | Promise<void>;
   onClosePopup(browserId: string, generation: string): void | Promise<void>;
   onCloseBrowser(): void | Promise<void>;
@@ -268,7 +269,7 @@ export function appendBrowserCanvasControls(
   if (state && sharedHere) {
     addMenuAction(
       "Take control",
-      () => props.onStopSharing(state.browserId),
+      () => (props.onTakeOver ?? props.onStopSharing)(state.browserId),
       props.operationPending,
       "m1d-browser-take-control",
     );
@@ -365,7 +366,7 @@ export function appendBrowserCanvasControls(
   statusBar.append(systemOneIndicator);
   if (agentDriving) {
     const takeover = props.dependencies.button("Take over", () => {
-      if (state) void props.onStopSharing(state.browserId);
+      if (state) void (props.onTakeOver ?? props.onStopSharing)(state.browserId);
     }, {
       className: "button button-quiet reference-browser-driver-action",
       disabled: props.operationPending || !state,

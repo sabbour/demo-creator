@@ -356,6 +356,17 @@ class FakeElement {
   focus() {
     FakeElement.activeElement = this;
   }
+  click() {
+    if (this.disabled) return;
+    this.action?.();
+  }
+  querySelectorAll(selector: string): FakeElement[] {
+    const matches = (element: FakeElement): FakeElement[] => [
+      ...(selector === "button" && element.label ? [element] : []),
+      ...element.children.flatMap(matches),
+    ];
+    return matches(this);
+  }
   get classList() {
     return {
       add: (...tokens: string[]) => {
@@ -925,6 +936,7 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
     packLandingChatDraft: input.value,
     packIntakeRequestActive: false,
     packChatRequestActive: false,
+    packChatAdmissionPending: false,
     packChatBusy: false,
     copilotReady: true,
     selectedModelId: "model-live",
@@ -941,6 +953,8 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
     chatRequestStatus: element("chat-request-status"),
     retryChatStateButton: element("retry-chat-state"),
     chatMentionTokensContainer: element("chat-mention-tokens"),
+    chatStopButton: element("chat-stop"),
+    chatStopButtonHost: element("chat-stop-host"),
     markComposerDraftChange: () => {},
     resizeChatComposer: () => {},
     getPackBrowserMentionError: () => null,
@@ -978,6 +992,7 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
     },
     { disabled: false, icon: "stop", ariaLabel: "Stop response" },
   );
+  assert.equal(element("chat-stop-host").hidden, true);
 
   context.packIntakeState = null;
   context.packIntakeRequestActive = false;
@@ -991,8 +1006,9 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
       icon: sendUpdates.at(-1)?.icon,
       ariaLabel: sendUpdates.at(-1)?.ariaLabel,
     },
-    { disabled: false, icon: "stop", ariaLabel: "Stop response" },
+    { disabled: false, icon: "send", ariaLabel: "Send steering message" },
   );
+  assert.equal(element("chat-stop-host").hidden, false);
 });
 
 test("sending from Packs Chat uses library conversation before admission", async () => {
@@ -1808,6 +1824,93 @@ test("Pack Chat keeps value-bearing approval inline until the decision completes
   assert.equal(completed[0]!.requestedAt, Date.parse(createdAt));
 });
 
+test("inline Pack browser approval locks across rerenders and only its failed request re-enables", async () => {
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderInlineBrowserOriginApprovals");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const request = (requestId: string) => ({
+    request: {
+      requestId,
+      origin: `https://${requestId}.example`,
+      ownerKind: "pack",
+      packScopeKey: "pack:workspace",
+    },
+    status: "pending",
+    requestedAt: Date.now(),
+  });
+  const approvals = new Map([
+    ["approval-a", request("approval-a")],
+    ["approval-b", request("approval-b")],
+  ]);
+  let rejectFirst: ((error: Error) => void) | null = null;
+  let calls = 0;
+  let renders = 0;
+  const context = {
+    packChatWorkspaceSnapshot: { workspaceId: "workspace" },
+    packIntakeState: null,
+    directorDecisions: { decisions: [] },
+    inlineBrowserOriginApprovals: approvals,
+    pendingBrowserOriginApprovals: new Map(),
+    packChatNotice: "",
+    currentPackOriginApprovalScope: () => "pack:workspace",
+    syncPendingInlineBrowserOriginApprovals() {},
+    directorDecisionActions: () => ({}),
+    renderDirectorDecisionCard: () => new FakeElement(),
+    renderChatPanel: () => { renders += 1; },
+    rendererErrorText: (error: Error) => error.message,
+    window: {
+      demoCreator: {
+        browserAgent: {
+          resolveOriginApproval(requestId: string) {
+            calls += 1;
+            if (requestId === "approval-a") {
+              return new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+            }
+            return new Promise<void>(() => undefined);
+          },
+        },
+      },
+    },
+    document: { createElement: () => new FakeElement() },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    button: (label: string, action: () => void) => new FakeElement(label, action),
+    URL,
+  };
+  const render = runInNewContext(
+    `${code}; renderInlineBrowserOriginApprovals`,
+    context,
+  ) as () => Array<{ node: FakeElement }>;
+  const cardA = render().find((card) =>
+    card.node.dataset.originApproval === "approval-a")!.node;
+  const allowA = cardA.find("Allow for this Pack")!;
+  const denyA = cardA.find("Do not allow")!;
+  allowA.click();
+  allowA.click();
+  assert.equal(calls, 1);
+  assert.equal(allowA.disabled, true);
+  assert.equal(denyA.disabled, true);
+
+  const rerenderedA = render().find((card) =>
+    card.node.dataset.originApproval === "approval-a")!.node;
+  assert.equal(rerenderedA.find("Allow for this Pack")!.disabled, true);
+  assert.equal(rerenderedA.find("Do not allow")!.disabled, true);
+  const rerenderedB = render().find((card) =>
+    card.node.dataset.originApproval === "approval-b")!.node;
+  assert.equal(rerenderedB.find("Allow for this Pack")!.disabled, false);
+  rerenderedB.find("Do not allow")!.click();
+  assert.equal(calls, 2);
+
+  rejectFirst!(new Error("IPC failed"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(approvals.get("approval-a")!.status, "pending");
+  assert.equal("submission" in approvals.get("approval-a")!, false);
+  assert.equal(approvals.get("approval-b")!.status, "pending");
+  assert.equal(renders, 1);
+});
+
 test("background Pack origin approval stays pending when no Pack is open and syncs when opened", async () => {
   const names = [
     "currentPackOriginApprovalScope",
@@ -2525,7 +2628,7 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     }],
   }]);
   assert.equal(sends, 1);
-  assert.equal(composerAtSend, "");
+  assert.equal(composerAtSend, "Add @Icons @ 1.0.0");
   assert.equal(context.chatMessageInput.value, "");
 });
 
@@ -4266,6 +4369,8 @@ test("adopted Pack continuation keeps Stop enabled and stops from the composer",
     changeSets: [],
   };
   const sendButton = element("chat-send");
+  const stopButton = element("chat-stop");
+  const stopButtonHost = element("chat-stop-host");
   const input = Object.assign(new FakeElement(), { value: "", disabled: false });
   let stopCount = 0;
   let latestSendLabel = "";
@@ -4280,6 +4385,7 @@ test("adopted Pack continuation keeps Stop enabled and stops from the composer",
     packIntakeRequestActive: false,
     packLibraryChatRequestActive: false,
     packChatRequestActive: false,
+    packChatAdmissionPending: false,
     packChatBusy: false,
     packChatRequestId: null as string | null,
     packChatRequestBinding: null as typeof binding | null,
@@ -4305,6 +4411,8 @@ test("adopted Pack continuation keeps Stop enabled and stops from the composer",
     chatRequestStatus: element("chat-request-status"),
     retryChatStateButton: element("retry-chat-state"),
     chatMentionTokensContainer: element("chat-mention-tokens"),
+    chatStopButton: stopButton,
+    chatStopButtonHost: stopButtonHost,
     shouldAdoptActivePackChatRequest,
     parsePackSlashCommand,
     getPackBrowserMessageError: () => null,
@@ -4355,11 +4463,13 @@ test("adopted Pack continuation keeps Stop enabled and stops from the composer",
   const actions = runInNewContext(`${javascript}; ({
     adopt: adoptActivePackChatRequest,
     render: renderPackChatControls,
-    send: sendCurrentChatRequest
+    send: sendCurrentChatRequest,
+    stop: stopPackChatRequest
   })`, context) as {
     adopt(request: unknown): void;
     render(): void;
     send(source?: "keyboard" | "submit", event?: SubmitEvent): Promise<void>;
+    stop(force?: boolean): Promise<void>;
   };
   render = actions.render;
   actions.adopt({
@@ -4374,10 +4484,12 @@ test("adopted Pack continuation keeps Stop enabled and stops from the composer",
 
   assert.equal(context.packChatBusy, false);
   assert.equal(context.packChatRequestActive, true);
-  assert.equal(sendButton.disabled, false);
-  assert.equal(latestSendLabel, "Stop response");
+  assert.equal(sendButton.disabled, true);
+  assert.equal(latestSendLabel, "Send steering message");
+  assert.equal(stopButton.disabled, false);
+  assert.equal(stopButtonHost.hidden, false);
 
-  await actions.send("submit", { submitter: sendButton } as unknown as SubmitEvent);
+  await actions.stop(true);
   assert.equal(stopCount, 1);
   assert.equal(context.packChatRequestActive, false);
   assert.equal(context.packChatBusy, false);

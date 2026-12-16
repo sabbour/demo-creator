@@ -1001,6 +1001,7 @@ test("the browser status bar exposes the driver and share action", async () => {
       assert.equal(browserId, "browser");
     },
     onStopSharing: async () => {},
+    onTakeOver: async () => {},
     onHandoff: async () => {},
     onClosePopup: async () => {},
     onCloseBrowser: async () => {},
@@ -1018,12 +1019,18 @@ test("the browser status bar exposes the driver and share action", async () => {
     kind: "ready", browserId: "browser", controlState: "app", active: true, visible: true,
     overlayHidden: false, navigationStatus: "loaded", manualInputEnabled: false
   };
+  let takeovers = 0;
+  const onTakeOver = async (browserId: string) => {
+    assert.equal(browserId, "browser");
+    takeovers++;
+  };
   const renderState = () => {
     const toolbar = new Element();
     const panel = new Element();
     render(panel, toolbar, {
       state,
       ...context,
+      onTakeOver,
     });
     const statusBar = panel.children.find((child) =>
       child.className.includes("reference-browser-status-bar"));
@@ -1045,6 +1052,8 @@ test("the browser status bar exposes the driver and share action", async () => {
   assert.equal(renderState().share?.label, "Shared");
   assert.equal(renderState().share?.attributes.get("aria-pressed"), "true");
   assert.equal(renderState().takeOver?.label, "Take over");
+  await renderState().takeOver?.action?.();
+  assert.equal(takeovers, 1);
   assert.match(renderState().statusBar?.className ?? "", /is-agent-driving/);
   const activityLabels = renderState().statusBar?.children
     .flatMap((child) => child.children)

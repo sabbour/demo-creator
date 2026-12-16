@@ -1667,28 +1667,32 @@ function directorDecisionActions(): DirectorDecisionRendererActions {
       }
     },
     ownerLabel: (decision) => directorDecisionDisplayOwnerLabel(decision),
-    resolve: (decision, action) => {
-      void (async () => {
-        try {
-          const result = await window.demoCreator.resolveDirectorDecision({
-            decisionId: decision.id,
-            sourceKind: decision.sourceKind,
-            sourceId: decision.sourceId,
-            ownerId: decision.owner.id,
-            expectedRevision: decision.revision,
-            actionId: action.id,
-          });
-          if (result.error) {
-            setNotice(result.error, true);
-          } else {
-            setNotice(`Decision recorded: ${result.decision.redactedOutcome ?? action.label}.`);
-          }
-          await refreshDirectorDecisions();
-        } catch (error) {
-          setNotice(rendererErrorText(error, "The decision could not be recorded."), true);
-          await refreshDirectorDecisions();
+    resolve: async (decision, action) => {
+      try {
+        const result = await window.demoCreator.resolveDirectorDecision({
+          decisionId: decision.id,
+          sourceKind: decision.sourceKind,
+          sourceId: decision.sourceId,
+          ownerId: decision.owner.id,
+          expectedRevision: decision.revision,
+          actionId: action.id,
+        });
+        await refreshDirectorDecisions();
+        if (!result.accepted) {
+          const error = new Error(result.error ?? "The decision could not be recorded.");
+          setNotice(error.message, true);
+          throw error;
         }
-      })();
+        if (result.error) {
+          setNotice(result.error, true);
+          return;
+        }
+        setNotice(`Decision recorded: ${result.decision.redactedOutcome ?? action.label}.`);
+      } catch (error) {
+        await refreshDirectorDecisions();
+        setNotice(rendererErrorText(error, "The decision could not be recorded."), true);
+        throw error;
+      }
     },
     openOwner: (decision) => {
       const owner = directorProjection?.owners.find((item) =>
@@ -3767,6 +3771,7 @@ type InlineBrowserOriginApproval = {
   request: BrowserOriginApprovalRequest;
   status: "pending" | "approved" | "blocked" | "open-myself" | "skipped";
   requestedAt: number;
+  submission?: object;
 };
 const pendingBrowserOriginApprovals = new Map<string, () => void>();
 const inlineBrowserOriginApprovals = new Map<string, InlineBrowserOriginApproval>();
@@ -4108,22 +4113,26 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
     const actions = document.createElement("div");
     actions.className = "chat-card-actions";
     if (isComponentAction) {
-      let submitted = false;
       const resolveChoice = (
         choice: "approve-once" | "open-myself" | "skip",
         nextStatus: InlineBrowserOriginApproval["status"],
       ) => {
-        if (submitted) return;
-        submitted = true;
+        if (approval.submission) return;
+        const submission = {};
+        approval.submission = submission;
         for (const btn of Array.from(actions.querySelectorAll("button"))) btn.disabled = true;
         void window.demoCreator.browserAgent.resolveOriginApproval(
           approval.request.requestId,
           { choice },
         ).then(() => {
+          if (approval.submission !== submission) return;
+          delete approval.submission;
           approval.status = nextStatus;
           pendingBrowserOriginApprovals.delete(approval.request.requestId);
           renderChatPanel();
         }).catch((error: unknown) => {
+          if (approval.submission !== submission) return;
+          delete approval.submission;
           approval.status = "pending";
           packChatNotice = rendererErrorText(error, "The browser approval could not be recorded.");
           renderChatPanel();
@@ -4142,20 +4151,27 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
           className: "button button-quiet",
         }),
       );
+      for (const action of Array.from(actions.querySelectorAll("button"))) {
+        action.disabled = Boolean(approval.submission);
+      }
     } else {
-      let submitted = false;
       const resolveOrigin = (approved: boolean) => {
-        if (submitted) return;
-        submitted = true;
+        if (approval.submission) return;
+        const submission = {};
+        approval.submission = submission;
         for (const btn of Array.from(actions.querySelectorAll("button"))) btn.disabled = true;
         void window.demoCreator.browserAgent.resolveOriginApproval(
           approval.request.requestId,
           approved ? { approved: true } : { approved: false, reason: "denied" },
         ).then(() => {
+          if (approval.submission !== submission) return;
+          delete approval.submission;
           approval.status = approved ? "approved" : "blocked";
           pendingBrowserOriginApprovals.delete(approval.request.requestId);
           renderChatPanel();
         }).catch((error: unknown) => {
+          if (approval.submission !== submission) return;
+          delete approval.submission;
           approval.status = "pending";
           packChatNotice = rendererErrorText(error, "The browser approval could not be recorded.");
           renderChatPanel();
@@ -4171,6 +4187,9 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
           className: "button button-quiet",
         }),
       );
+      for (const action of Array.from(actions.querySelectorAll("button"))) {
+        action.disabled = Boolean(approval.submission);
+      }
     }
     card.append(actions);
     cards.push({
@@ -22054,6 +22073,7 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     }),
     onShare: shareBrowserWithAgent,
     onStopSharing: stopSharingBrowserAgent,
+    onTakeOver: takeOverBrowserAgent,
     onHandoff: handoffM1dBrowser,
     onClosePopup: closeM1dPopup,
     onCloseBrowser: closeM1dReferenceBrowser,
@@ -22260,6 +22280,72 @@ async function stopSharingBrowserAgent(browserId: string): Promise<void> {
     m1dBrowserNotice = "The agent stopped. You can control the browser.";
   });
   await focusM1dBrowserAfterTakeover(browserId);
+}
+
+async function takeOverBrowserAgent(browserId: string): Promise<void> {
+  let tookControl = false;
+  await runM1dBrowserOperation(async () => {
+    const before = m1dReferenceBrowserState;
+    if (m1dPageAcquisitionPending ||
+        !before || before.kind !== "ready" || before.browserId !== browserId ||
+        !before.active || !before.visible || before.overlayHidden) {
+      m1dBrowserNotice = "The browser cannot be handed to manual control right now.";
+      return;
+    }
+    const current = await window.demoCreator.referenceBrowser.stateV3(browserId);
+    const nativeCurrent = await window.demoCreator.referenceBrowser.state(browserId);
+    const ownerIsCurrent = m1dReferenceBrowserState?.browserId === browserId &&
+      m1dReferenceBrowserState.kind === "ready" &&
+      m1dReferenceBrowserState.ownerGeneration === before.ownerGeneration;
+    if (!ownerIsCurrent || current.kind !== "ready" ||
+        current.browserId !== browserId ||
+        current.ownerGeneration !== before.ownerGeneration ||
+        nativeCurrent.kind !== "ready" ||
+        nativeCurrent.browserId !== browserId ||
+        nativeCurrent.ownerGeneration !== before.ownerGeneration ||
+        nativeCurrent.controlState !== "agent" ||
+        !nativeCurrent.taskBound ||
+        nativeCurrent.controlEpoch !== before.controlEpoch ||
+        nativeCurrent.controlEpoch !== current.controlEpoch ||
+        !current.active || !current.visible || current.overlayHidden) {
+      m1dBrowserNotice = "Browser control changed before takeover completed.";
+      return;
+    }
+    const native = await (async () => {
+      try {
+        return await window.demoCreator.referenceBrowser.takeOver(
+          browserId,
+          nativeCurrent.controlEpoch,
+        );
+      } finally {
+        m1dBrowserAgentState = await window.demoCreator.browserAgent.share(browserId, false);
+      }
+    })();
+    if (native.kind !== "ready" || native.browserId !== browserId ||
+        native.controlState !== "manual" ||
+        native.controlEpoch !== nativeCurrent.controlEpoch + 1 ||
+        m1dReferenceBrowserState?.browserId !== browserId ||
+        m1dReferenceBrowserState.ownerGeneration !== current.ownerGeneration) {
+      m1dBrowserNotice = "Manual control was not confirmed.";
+      return;
+    }
+    const confirmed = await window.demoCreator.referenceBrowser.stateV3(browserId);
+    if (confirmed.kind !== "ready" || confirmed.browserId !== browserId ||
+        confirmed.ownerGeneration !== current.ownerGeneration ||
+        confirmed.controlEpoch !== native.controlEpoch ||
+        confirmed.controlState !== "manual" ||
+        confirmed.manualInputEnabled !== true ||
+        m1dReferenceBrowserState?.browserId !== browserId ||
+        m1dReferenceBrowserState.ownerGeneration !== current.ownerGeneration ||
+        m1dReferenceBrowserState.controlEpoch > confirmed.controlEpoch) {
+      m1dBrowserNotice = "The agent stopped, but manual control was not confirmed.";
+      return;
+    }
+    m1dReferenceBrowserState = confirmed;
+    m1dBrowserNotice = "The agent stopped. You can control the browser.";
+    tookControl = true;
+  });
+  if (tookControl) await focusM1dBrowserAfterTakeover(browserId);
 }
 
 async function focusM1dBrowserAfterTakeover(browserId: string): Promise<void> {

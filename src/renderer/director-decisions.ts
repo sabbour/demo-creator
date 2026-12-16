@@ -60,6 +60,8 @@ function textEl<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+const pendingDecisionSubmissions = new Map<string, object>();
+
 export function renderDirectorDecisionCard(
   decision: DirectorDecisionRecord,
   actions: DirectorDecisionRendererActions,
@@ -169,16 +171,29 @@ export function renderDirectorDecisionCard(
     const list = document.createElement("div");
     list.className = "choice-list";
     const actionButtons: HTMLButtonElement[] = [];
-    let resolvedOnce = false;
+    const submissionKey = `${decision.id}:${decision.revision}`;
+    const persistsAcrossRenders = decision.sourceKind === "browser-approval";
+    const activeSubmission = persistsAcrossRenders
+      ? pendingDecisionSubmissions.get(submissionKey)
+      : undefined;
+    let submitted = activeSubmission ?? null;
     const submitAction = async (action: DirectorDecisionAction) => {
-      if (resolvedOnce) return;
-      resolvedOnce = true;
+      if (submitted || (persistsAcrossRenders &&
+          pendingDecisionSubmissions.has(submissionKey))) return;
+      const submission = {};
+      submitted = submission;
+      if (persistsAcrossRenders) {
+        pendingDecisionSubmissions.set(submissionKey, submission);
+      }
       for (const actionBtn of actionButtons) actionBtn.disabled = true;
       try {
-        await actions.resolve(decision, action);
+        const resolution = actions.resolve(decision, action);
+        if (!resolution || typeof resolution.then !== "function") {
+          pendingDecisionSubmissions.delete(submissionKey);
+          return;
+        }
+        await resolution;
       } catch (error) {
-        resolvedOnce = false;
-        for (const actionBtn of actionButtons) actionBtn.disabled = false;
         const message =
           error instanceof Error && error.message.trim()
             ? error.message.trim()
@@ -190,6 +205,17 @@ export function renderDirectorDecisionCard(
         } else {
           errorNote.textContent = message;
         }
+        if (!persistsAcrossRenders ||
+            pendingDecisionSubmissions.get(submissionKey) === submission) {
+          pendingDecisionSubmissions.delete(submissionKey);
+          submitted = null;
+          for (const actionBtn of actionButtons) actionBtn.disabled = false;
+          actions.refresh();
+        }
+        return;
+      }
+      if (pendingDecisionSubmissions.get(submissionKey) === submission) {
+        pendingDecisionSubmissions.delete(submissionKey);
       }
     };
     for (const action of decision.actions) {
@@ -197,13 +223,14 @@ export function renderDirectorDecisionCard(
       btn.type = "button";
       btn.className = `button choice${action.tone === "positive" ? " button-primary" : " button-quiet"}`;
       btn.dataset.decisionAction = action.id;
+      btn.disabled = submitted !== null;
 
       btn.append(textEl("strong", action.label));
       if (action.description) {
         btn.append(textEl("small", action.description));
       }
       btn.addEventListener("click", () => {
-        if (resolvedOnce) return;
+        if (submitted) return;
         if (action.requiresConfirmation && actions.confirm) {
           actions.confirm(decision, action, () => {
             void submitAction(action);

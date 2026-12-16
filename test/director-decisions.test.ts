@@ -697,6 +697,197 @@ test("renderer decision card cancels confirmation without resolving and renders 
   ));
 });
 
+test("renderer browser approval stays disabled across rerenders and settles only its exact request", async () => {
+  type PendingElement = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    disabled: boolean;
+    dataset: Record<string, string>;
+    children: PendingElement[];
+    attributes: Record<string, string>;
+    listeners: Record<string, Array<() => void>>;
+    classList: { add: (...names: string[]) => void };
+    setAttribute(name: string, value: string): void;
+    addEventListener(event: string, listener: () => void): void;
+    append(...nodes: PendingElement[]): void;
+    click(): void;
+  };
+  const createElement = (tag: string): PendingElement => {
+    const element: PendingElement = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      disabled: false,
+      dataset: {},
+      children: [],
+      attributes: {},
+      listeners: {},
+      classList: { add: () => undefined },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      addEventListener(event, listener) {
+        this.listeners[event] ??= [];
+        this.listeners[event]!.push(listener);
+      },
+      append(...nodes) { this.children.push(...nodes); },
+      click() {
+        if (this.disabled) return;
+        for (const listener of this.listeners.click ?? []) listener();
+      },
+    };
+    return element;
+  };
+  (globalThis as unknown as { document: { createElement: typeof createElement } }).document = {
+    createElement,
+  };
+  const decision = (requestId: string): DirectorDecisionRecord => ({
+    id: `browser-approval:${requestId}`,
+    sourceKind: "browser-approval",
+    sourceId: requestId,
+    owner: { id: "pack:p1", kind: "pack", label: "Pack 1", routeKey: "pack:p1" },
+    question: `Allow ${requestId}?`,
+    reason: "Open the site.",
+    actions: [
+      { id: "allow-pack", label: "Allow for this Pack", tone: "positive" },
+      { id: "deny", label: "Do not allow", tone: "negative" },
+    ],
+    state: "pending",
+    revision: 1,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    actionable: true,
+  });
+  const buttons = (node: PendingElement): PendingElement[] => [
+    ...(node.tagName === "BUTTON" ? [node] : []),
+    ...node.children.flatMap(buttons),
+  ];
+  let release: (() => void) | null = null;
+  let submissions = 0;
+  let rerenders = 0;
+  const first = decision("request-a");
+  const actions = {
+    resolve: (record: DirectorDecisionRecord) => {
+      submissions += 1;
+      if (record.sourceId === "request-a") {
+        return new Promise<void>((resolve) => { release = resolve; });
+      }
+      return Promise.resolve();
+    },
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => { rerenders += 1; },
+  };
+
+  const original = renderDirectorDecisionCard(first, actions) as unknown as PendingElement;
+  const originalButtons = buttons(original).filter((button) =>
+    Boolean(button.dataset.decisionAction));
+  originalButtons[0]!.click();
+  originalButtons[0]!.click();
+  assert.equal(submissions, 1);
+  assert.ok(originalButtons.every((button) => button.disabled));
+
+  const rerendered = renderDirectorDecisionCard(first, actions) as unknown as PendingElement;
+  assert.ok(buttons(rerendered)
+    .filter((button) => Boolean(button.dataset.decisionAction))
+    .every((button) => button.disabled));
+
+  const unrelated = renderDirectorDecisionCard(
+    decision("request-b"),
+    actions,
+  ) as unknown as PendingElement;
+  const unrelatedButtons = buttons(unrelated)
+    .filter((button) => Boolean(button.dataset.decisionAction));
+  assert.ok(unrelatedButtons.every((button) => !button.disabled));
+  unrelatedButtons[1]!.click();
+  assert.equal(submissions, 2);
+
+  release!();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(rerenders, 0);
+});
+
+test("renderer browser approval re-enables on exact request failure", async () => {
+  type FailureElement = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    disabled: boolean;
+    dataset: Record<string, string>;
+    children: FailureElement[];
+    attributes: Record<string, string>;
+    listeners: Record<string, Array<() => void>>;
+    classList: { add: (...names: string[]) => void };
+    setAttribute(name: string, value: string): void;
+    addEventListener(event: string, listener: () => void): void;
+    append(...nodes: FailureElement[]): void;
+    click(): void;
+  };
+  const createElement = (tag: string): FailureElement => {
+    const element: FailureElement = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      disabled: false,
+      dataset: {},
+      children: [],
+      attributes: {},
+      listeners: {},
+      classList: { add: () => undefined },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      addEventListener(event, listener) {
+        this.listeners[event] ??= [];
+        this.listeners[event]!.push(listener);
+      },
+      append(...nodes) { this.children.push(...nodes); },
+      click() {
+        if (this.disabled) return;
+        for (const listener of this.listeners.click ?? []) listener();
+      },
+    };
+    return element;
+  };
+  (globalThis as unknown as { document: { createElement: typeof createElement } }).document = {
+    createElement,
+  };
+  const record: DirectorDecisionRecord = {
+    id: "browser-approval:request-failure",
+    sourceKind: "browser-approval",
+    sourceId: "request-failure",
+    owner: { id: "pack:p1", kind: "pack", label: "Pack 1", routeKey: "pack:p1" },
+    question: "Allow access?",
+    reason: "Open the site.",
+    actions: [
+      { id: "allow-pack", label: "Allow for this Pack", tone: "positive" },
+      { id: "deny", label: "Do not allow", tone: "negative" },
+    ],
+    state: "pending",
+    revision: 1,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    actionable: true,
+  };
+  const findButtons = (node: FailureElement): FailureElement[] => [
+    ...(node.tagName === "BUTTON" ? [node] : []),
+    ...node.children.flatMap(findButtons),
+  ];
+  let reject: ((error: Error) => void) | null = null;
+  let refreshes = 0;
+  const card = renderDirectorDecisionCard(record, {
+    resolve: () => new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; }),
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => { refreshes += 1; },
+  }) as unknown as FailureElement;
+  const actionButtons = findButtons(card).filter((button) =>
+    Boolean(button.dataset.decisionAction));
+  actionButtons[0]!.click();
+  assert.ok(actionButtons.every((button) => button.disabled));
+  reject!(new Error("IPC failed"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(refreshes, 1);
+  assert.ok(actionButtons.every((button) => !button.disabled));
+});
+
 test("bindProjectQuestionsToProjectStore cancels pending questions on project switch and close", async () => {
   const questions = new ProjectQuestionProducer();
   let currentProjectId: string | null = "proj-1";
@@ -1013,6 +1204,7 @@ test("scoped browser approvals resolve in one click without confirmation dialog 
   assert.equal(asyncAlerts[0]!.textContent, "network error");
   retryAllowBtn.click();
   assert.equal(attemptCount, 2);
+  await new Promise((resolve) => setTimeout(resolve, 0));
 
   let syncAttemptCount = 0;
   const syncRetryCard = renderDirectorDecisionCard(packDecision, {

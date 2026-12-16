@@ -869,6 +869,215 @@ test("switching Pack canvas tabs keeps the shared browser active", async () => {
   assert.equal(stopped, 0);
 });
 
+test("browser takeover revokes sharing and claims manual control only after confirmation", async () => {
+  const source = await readSource("index.ts");
+  const run = async (
+    overrides: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> => {
+    const ready = {
+      kind: "ready",
+      browserId: "browser",
+      ownerGeneration: 4,
+      controlState: "app",
+      controlEpoch: 7,
+      active: true,
+      visible: true,
+      overlayHidden: false,
+      manualInputEnabled: false,
+    };
+    const calls: string[] = [];
+    let nativeControlState: "agent" | "manual" = "agent";
+    let nativeControlEpoch = 7;
+    const context: TestContext = {
+      m1dReferenceBrowserState: ready,
+      m1dBrowserAgentState: { sharing: true, browserId: "browser", error: null },
+      m1dPageAcquisitionPending: false,
+      m1dBrowserNotice: "",
+      document: { activeElement: null, getElementById: () => null },
+      focusM1dBrowserAfterTakeover: async () => { calls.push("focus"); },
+      runM1dBrowserOperation: async (action: () => Promise<void>) => action(),
+      window: { demoCreator: {
+        browserAgent: {
+          share: async (_browserId: string, sharing: boolean) => {
+            assert.equal(nativeControlState, "manual");
+            calls.push(`share:${sharing}`);
+            return { sharing, browserId: "browser", error: null };
+          },
+        },
+        referenceBrowser: {
+          stateV3: async () => {
+            calls.push("stateV3");
+            return nativeControlState === "agent"
+              ? { ...ready }
+              : {
+                  ...ready,
+                  controlState: "manual",
+                  controlEpoch: nativeControlEpoch,
+                  manualInputEnabled: true,
+                };
+          },
+          state: async () => {
+            calls.push("state");
+            return {
+              kind: "ready",
+              protocolVersion: 2,
+              browserId: "browser",
+              ownerGeneration: 4,
+              controlState: nativeControlState,
+              controlEpoch: nativeControlEpoch,
+              taskBound: true,
+              visible: true,
+              overlayHidden: false,
+            };
+          },
+          takeOver: async (browserId: string, epoch: number) => {
+            assert.equal(browserId, "browser");
+            assert.equal(epoch, 7);
+            assert.equal(nativeControlState, "agent");
+            calls.push("takeover");
+            nativeControlState = "manual";
+            nativeControlEpoch++;
+            return {
+              kind: "ready",
+              protocolVersion: 2,
+              browserId,
+              controlState: "manual",
+              controlEpoch: nativeControlEpoch,
+            };
+          },
+        },
+      } },
+      ...overrides,
+    };
+    const takeover = loadFunction(source, "takeOverBrowserAgent", context);
+    await takeover("browser");
+    context.calls = calls;
+    return context;
+  };
+
+  const success = await run();
+  assert.deepEqual(success.calls, [
+    "stateV3",
+    "state",
+    "takeover",
+    "share:false",
+    "stateV3",
+    "focus",
+  ]);
+  assert.equal(
+    (success.m1dReferenceBrowserState as { controlState: string }).controlState,
+    "manual",
+  );
+  assert.equal(
+    (success.m1dReferenceBrowserState as { manualInputEnabled: boolean }).manualInputEnabled,
+    true,
+  );
+
+  const gated = await run({ m1dPageAcquisitionPending: true });
+  assert.deepEqual(gated.calls, []);
+  assert.equal(
+    (gated.m1dReferenceBrowserState as { controlState: string }).controlState,
+    "app",
+  );
+
+  const inFlightCalls: string[] = [];
+  const inFlight: TestContext = {
+    m1dBrowserOperationPending: true,
+    m1dBrowserOperationPromise: null,
+    m1dBrowserOpening: null,
+    m1dReferenceBrowserState: {
+      kind: "ready",
+      browserId: "browser",
+      ownerGeneration: 4,
+      controlState: "app",
+      controlEpoch: 7,
+      active: true,
+      visible: true,
+      overlayHidden: false,
+      manualInputEnabled: false,
+    },
+    window: { demoCreator: {
+      browserAgent: { share: async () => { inFlightCalls.push("share"); } },
+      referenceBrowser: {
+        stateV3: async () => { inFlightCalls.push("state"); },
+        state: async () => { inFlightCalls.push("native-state"); },
+        takeOver: async () => { inFlightCalls.push("takeover"); },
+      },
+    } },
+  };
+  inFlight.runM1dBrowserOperation = loadFunction(
+    source,
+    "runM1dBrowserOperation",
+    inFlight,
+  );
+  await loadFunction(source, "takeOverBrowserAgent", inFlight)("browser");
+  assert.deepEqual(inFlightCalls, []);
+  assert.equal(
+    (inFlight.m1dReferenceBrowserState as { controlState: string }).controlState,
+    "app",
+  );
+
+  const overlay = await run({
+    m1dReferenceBrowserState: {
+      kind: "ready",
+      browserId: "browser",
+      ownerGeneration: 4,
+      controlState: "app",
+      controlEpoch: 7,
+      active: true,
+      visible: true,
+      overlayHidden: true,
+      manualInputEnabled: false,
+    },
+  });
+  assert.deepEqual(overlay.calls, []);
+  assert.equal(
+    (overlay.m1dReferenceBrowserState as { controlState: string }).controlState,
+    "app",
+  );
+
+  const staleEpoch = await run({
+    window: { demoCreator: {
+      browserAgent: {
+        share: async () => { throw new Error("sharing must not be revoked on stale state"); },
+      },
+      referenceBrowser: {
+        stateV3: async () => ({
+          kind: "ready",
+          browserId: "browser",
+          ownerGeneration: 4,
+          controlState: "app",
+          controlEpoch: 8,
+          active: true,
+          visible: true,
+          overlayHidden: false,
+          manualInputEnabled: false,
+        }),
+        state: async () => ({
+          kind: "ready",
+          protocolVersion: 2,
+          browserId: "browser",
+          ownerGeneration: 4,
+          controlState: "agent",
+          controlEpoch: 7,
+          taskBound: true,
+          visible: true,
+          overlayHidden: false,
+        }),
+        takeOver: async () => { throw new Error("stale takeover must not run"); },
+      },
+    } },
+  });
+  assert.equal(
+    (staleEpoch.m1dReferenceBrowserState as { controlState: string }).controlState,
+    "app",
+  );
+  assert.equal(
+    (staleEpoch.m1dBrowserNotice as string).includes("changed before takeover"),
+    true,
+  );
+});
+
 test("mention keyboard navigation selects a visible row without sending", async () => {
   const source = await readSource("index.ts");
   const options = [
