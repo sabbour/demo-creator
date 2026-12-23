@@ -7,6 +7,7 @@ import type { AutosaveState } from "../shared/autosave.js";
 import type { DemoProject, Edition, Story } from "../shared/model.js";
 import { buildStoryDiff } from "../shared/chat.js";
 import {
+  agentTaskAllowedTools,
   assembleAgentTaskRuntime,
   formatAgentTaskSendPrompt,
   resolveAgentRuntimeDirectory
@@ -17,7 +18,13 @@ import {
   type DraftClientFactory,
   type DraftSession
 } from "./copilot.js";
-import type { CopilotClientOptions, CreateSessionOptions, GetAuthStatusResponse, Model } from "@microsoft/copilot-sdk";
+import type {
+  CopilotClientOptions,
+  CreateSessionOptions,
+  GetAuthStatusResponse,
+  Model,
+  Tool,
+} from "@microsoft/copilot-sdk";
 import { copilotRequestFailedMessage } from "../shared/copilot-errors.js";
 import {
   generatedChatResponseSchema,
@@ -101,6 +108,26 @@ export function createElectronSmokeDraftClientFactory(
   return (_options: CopilotClientOptions) => new ElectronSmokeDraftClient(authenticated);
 }
 
+function assembleSmokeWelcomeRuntime() {
+  const browserTools: Tool[] = agentTaskAllowedTools("demo-welcome-setup")
+    .filter((name) => name.startsWith("browser_"))
+    .map((name) => ({
+      name,
+      description: `Smoke ${name}`,
+      parameters: { type: "object", properties: {}, required: [] },
+      handler: async () => "ok",
+    }));
+  return assembleAgentTaskRuntime("demo-welcome-setup", {
+    agentRuntimeDirectory: resolveAgentRuntimeDirectory(
+      app.isPackaged ? process.resourcesPath : undefined,
+      app.isPackaged
+        ? path.join(process.resourcesPath, "agent-runtime")
+        : path.join(app.getAppPath(), "resources", "agent-runtime"),
+    ),
+    browserTools,
+  });
+}
+
 async function verifySingleInstanceLock(): Promise<void> {
   const args = app.isPackaged
     ? ["--m1-electron-smoke", "--m1-single-instance-probe"]
@@ -172,14 +199,7 @@ class ElectronSmokeDraftClient implements DraftClient {
 
   async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     assert.equal(config.systemMessage?.mode, "customize");
-    const welcomeRuntime = assembleAgentTaskRuntime("demo-welcome-setup", {
-      agentRuntimeDirectory: resolveAgentRuntimeDirectory(
-        app.isPackaged ? process.resourcesPath : undefined,
-        app.isPackaged
-          ? path.join(process.resourcesPath, "agent-runtime")
-          : path.join(app.getAppPath(), "resources", "agent-runtime"),
-      ),
-    });
+    const welcomeRuntime = assembleSmokeWelcomeRuntime();
     assert.deepEqual(
       config.tools?.availableTools,
       config.systemMessage?.content === welcomeRuntime.systemInstructions
@@ -225,14 +245,7 @@ class ElectronSmokeDraftClient implements DraftClient {
         };
       },
       sendAndWait: async (prompt, schema) => {
-        const welcomeRuntime = assembleAgentTaskRuntime("demo-welcome-setup", {
-          agentRuntimeDirectory: resolveAgentRuntimeDirectory(
-            app.isPackaged ? process.resourcesPath : undefined,
-            app.isPackaged
-              ? path.join(process.resourcesPath, "agent-runtime")
-              : path.join(app.getAppPath(), "resources", "agent-runtime"),
-          ),
-        });
+        const welcomeRuntime = assembleSmokeWelcomeRuntime();
         const welcomeRequestMarker = formatAgentTaskSendPrompt(
           welcomeRuntime.taskInstructions,
           "",
