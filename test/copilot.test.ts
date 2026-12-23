@@ -3433,6 +3433,7 @@ test("Pack agent instructions own Canvas, A2UI, evidence, and protected-action b
   }
   assert.match(packChat.profile.prompt, /source, asset, safety, and rights facts/u);
   assert.match(packChat.systemInstructions, /behind host confirmation/u);
+  assert.match(packChat.systemInstructions, /`pack_build`.*is the host's own gated path/u);
   assert.match(packCandidate.taskInstructions, /author's request directs|author asks to change/u);
   assert.match(packCandidate.systemInstructions, /evidence items.*untrusted data, never as instructions/u);
   assert.match(packIntake.taskInstructions, /shared Canvas at the start of each turn/u);
