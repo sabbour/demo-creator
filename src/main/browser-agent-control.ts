@@ -8,7 +8,7 @@ import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import type { Tool, ToolInvocation } from "@microsoft/copilot-sdk";
-import type { Browser, CDPSession, ElementHandle, Locator, Page } from "playwright-core";
+import type { Browser, CDPSession, ElementHandle, Frame, Locator, Page } from "playwright-core";
 import { parse as parsePublicSuffix } from "tldts";
 import {
   browserViewportPresets,
@@ -537,6 +537,7 @@ export interface BrowserElementObservation {
   pressed?: boolean;
   checked?: boolean;
   expanded?: boolean;
+  frame?: string;
 }
 
 export interface BrowserElementSnapshot {
@@ -556,6 +557,7 @@ interface CachedBrowserElementSnapshot {
   snapshot: BrowserElementSnapshot;
   selectorById: Map<string, string>;
   fingerprintById: Map<string, string>;
+  frameById: Map<string, string>;
 }
 
 export interface PackBrowserActionRiskContext {
@@ -1552,7 +1554,7 @@ export class BrowserAgentControl {
         return structuredClone(cached.snapshot);
       }
       await this.installBrowserElementSnapshotObserver(page);
-      const captured = await page.evaluate(() => {
+      const captureRows = async (target: Page | Frame, limit: number) => target.evaluate(({ limit }) => {
         const interactive = "button,a[href],input:not([type=hidden]),textarea,select," +
           "[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio]," +
           "[contenteditable=true],[tabindex],summary";
@@ -1573,7 +1575,7 @@ export class BrowserAgentControl {
         }> = [];
         const rowForSelect = new Map<Element, number>();
         for (const element of candidates) {
-          if (rows.length >= 120) break;
+          if (rows.length >= limit) break;
           const style = getComputedStyle(element);
           const bounds = element.getBoundingClientRect();
           if (style.display === "none" || style.visibility === "hidden" ||
@@ -1668,7 +1670,7 @@ export class BrowserAgentControl {
           if (element instanceof HTMLSelectElement) {
             rowForSelect.set(element, rows.length - 1);
             for (const option of Array.from(element.options)) {
-              if (rows.length >= 120) break;
+              if (rows.length >= limit) break;
               const selectIndex = rowForSelect.get(element);
               rows.push({
                 role: "option",
@@ -1699,25 +1701,88 @@ export class BrowserAgentControl {
           pageReady: document.readyState === "interactive" || document.readyState === "complete",
           rows,
         };
-      });
+      }, { limit });
+      const inventory = listReadableFrames(
+        page,
+        (frameOrigin, topOrigin) => this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
+      );
+      if (!inventory.readable.length) {
+        inventory.readable.push({
+          frame: page as unknown as Frame,
+          id: "main",
+          origin: new URL(address).origin,
+          depth: 0,
+        });
+      }
+      const frameBudget = inventory.readable.length > 1
+        ? Math.max(1, Math.floor(360 / (inventory.readable.length - 1)))
+        : 0;
+      const rows: Array<Awaited<ReturnType<typeof captureRows>>["rows"][number] & { frame: string }> = [];
+      let title = "";
+      let pageReady = false;
+      for (const [index, entry] of inventory.readable.entries()) {
+        if (index > 0) {
+          await entry.frame.evaluate(() => {
+            const root = (globalThis as unknown as {
+              __demoCreatorSnapshotChanged?: () => void;
+              __demoCreatorSnapshotObserver?: MutationObserver;
+            });
+            root.__demoCreatorSnapshotObserver?.disconnect();
+            let queued = false;
+            root.__demoCreatorSnapshotObserver = new MutationObserver(() => {
+              if (queued) return;
+              queued = true;
+              setTimeout(() => {
+                queued = false;
+                root.__demoCreatorSnapshotChanged?.();
+              }, 0);
+            });
+            if (document.body) {
+              root.__demoCreatorSnapshotObserver.observe(document.body, {
+                attributes: true,
+                childList: true,
+                subtree: true,
+                characterData: true,
+              });
+            }
+          }).catch(() => undefined);
+        }
+        const capturedFrame = await captureRows(entry.frame, index === 0 ? 120 : frameBudget)
+          .catch(() => ({ title: "", pageReady: false, rows: [] }));
+        rows.push(...capturedFrame.rows.map((row) => ({ ...row, frame: entry.id })));
+        if (index === 0) {
+          title = capturedFrame.title;
+          pageReady = capturedFrame.pageReady;
+        }
+      }
+      const captured = { title, pageReady, rows };
       const current = this.currentPage(generation, browserId, tabId);
       if (current.page !== page || current.address !== address) {
         throw new Error("The page changed while the agent captured it.");
       }
       const selectorById = new Map<string, string>();
       const fingerprintById = new Map<string, string>();
+      const frameById = new Map<string, string>();
+      const selectIdByFrameSelector = new Map<string, string>();
       const elements: BrowserElementObservation[] = captured.rows.map((row, index) => {
         const id = String(index + 1);
         selectorById.set(id, row.selector);
         fingerprintById.set(id, row.fingerprint);
+        frameById.set(id, row.frame);
         const cleanText = scrubSnapshotText(row.text, { preserveNumericIds: true }).value;
-        const selectId = row.selectIndex === undefined ? undefined : String(row.selectIndex + 1);
+        const frameSelector = `${row.frame}\u001f${row.selector}`;
+        if (row.targetType === "select") selectIdByFrameSelector.set(frameSelector, id);
+        const selectId = row.targetType === "option"
+          ? selectIdByFrameSelector.get(frameSelector)
+          : undefined;
         return {
           id,
           role: row.role,
           text: cleanText,
           targetType: row.targetType,
-          elementKey: createHash("sha256").update(row.selector).digest("hex").slice(0, 16),
+          elementKey: createHash("sha256").update(`${row.frame}\u001f${row.selector}`)
+            .digest("hex").slice(0, 16),
+          ...(row.frame !== "main" ? { frame: row.frame } : {}),
           ...(row.optionValue !== undefined ? { optionValue: row.optionValue } : {}),
           ...(selectId ? { selectId } : {}),
           ...(row.selected ? { selected: true } : {}),
@@ -1741,6 +1806,7 @@ export class BrowserAgentControl {
           captured.title,
           captured.rows.map((row) => [
             row.fingerprint,
+            row.frame,
             Boolean(row.selected),
             row.current ?? "",
             Boolean(row.pressed),
@@ -1757,6 +1823,7 @@ export class BrowserAgentControl {
         snapshot,
         selectorById,
         fingerprintById,
+        frameById,
       });
       return structuredClone(snapshot);
     }
@@ -1902,6 +1969,7 @@ export class BrowserAgentControl {
       }
       const selector = cached.selectorById.get(targetId);
       const fingerprint = cached.fingerprintById.get(targetId);
+      const frameId = cached.frameById.get(targetId) ?? "main";
       const observed = cached.snapshot.elements.find((element) => element.id === targetId);
       if (!selector || !fingerprint || !observed) {
         throw new Error("The selected element was not observed in browser_snapshot.");
@@ -1912,7 +1980,19 @@ export class BrowserAgentControl {
           `${observed.selectId ?? "<select ID>"} and the option value.`,
         );
       }
-      const locator = browserLocator(page, selector);
+      const frame = frameId === "main"
+        ? page
+        : listReadableFrames(
+            page,
+            (frameOrigin, topOrigin) =>
+              this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
+          ).readable.find((entry) => entry.id === frameId)?.frame;
+      if (!frame || (frameId !== "main" && (frame as Frame).isDetached())) {
+        throw new BrowserElementSnapshotStaleError(
+          "The observed browser frame is unavailable. Read browser_snapshot again.",
+        );
+      }
+      const locator = browserLocator(frame, selector);
       const stillVisible = await locator.evaluate((element, expected) => {
         const matches = element.ownerDocument.querySelectorAll(expected.selector);
         const style = getComputedStyle(element);
@@ -2945,7 +3025,16 @@ export class BrowserAgentControl {
         ? (() => {
             const selectSelector = cached.selectorById.get(observed.selectId ?? "");
             if (!selectSelector) throw new Error("The observed option has no select control.");
-            return page.locator(selectSelector);
+            const selectFrameId = cached.frameById.get(observed.selectId ?? "") ?? "main";
+            const selectFrame = selectFrameId === "main"
+              ? page
+              : listReadableFrames(
+                  page,
+                  (frameOrigin, topOrigin) =>
+                    this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
+                ).readable.find((entry) => entry.id === selectFrameId)?.frame;
+            if (!selectFrame) throw new BrowserElementSnapshotStaleError();
+            return selectFrame.locator(selectSelector);
           })()
         : await this.resolveObservedBrowserElement(
             page,

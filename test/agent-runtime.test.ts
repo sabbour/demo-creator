@@ -387,6 +387,10 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.match(componentInstructions, /arrays of named row objects/u);
     assert.match(componentInstructions, /stable icon names/u);
     assert.match(componentInstructions, /referenced Component Packs/u);
+    assert.match(componentInstructions,
+      /only the page types and states shown by the brief's requested surfaces/u);
+    assert.match(componentInstructions,
+      /Do not turn unrequested surfaces into planned entries or blockers/u);
     assert.doesNotMatch(componentInstructions, /Fluent UI|Fluent React/u);
     assert.doesNotMatch(componentInstructions, /raw capture replay|one page component per pattern/u);
 

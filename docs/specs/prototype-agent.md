@@ -4,6 +4,8 @@
 
 **Status of Project setup from Pack names:** Proposed. **Acceptance:** Planned.
 
+**Status of making a demo from a Prototype version:** Proposed. **Acceptance:** Planned.
+
 This specification defines the first Prototype agent workflow for demo authors
 within a Project.
 
@@ -104,6 +106,122 @@ owns its references. A Prototype version identifies an immutable applied
 result by Project ID, Prototype ID, saved revision, and content hash.
 Editing the draft leaves earlier versions unchanged. See the
 [Edition and Story models](./demo-authoring-pipeline.md#data-model).
+
+### Make a demo from a Prototype version — Proposed
+
+The applied Prototype supplies the demo stage. The Edition supplies the
+Story and controls the order of its actions. See
+[ADR 0050](../architecture/decisions/0050-pin-prototype-preview-for-demos.md).
+
+**Save and pin the preview.** The offline preview includes a versioned
+manifest of its initial screen, stable screen and element IDs, and declared
+interactions. Each interaction names its target element, action kind, allowed input,
+and any destination screen. Main checks the manifest and the preview's
+control interface before review. Main computes the candidate review digest
+after the build. Include the existing candidate inputs and SHA-256 hashes
+of the exact preview and manifest bytes in that digest. Bind approval to
+the digest for the displayed candidate. At Apply, Main recomputes the digest
+from the staged bytes and compares it with the approved digest before any
+write. A mismatch requires fresh review. Commit the preview, manifest, and
+immutable version together: a failed commit leaves none of them visible.
+Keep the artifact hashes with the version and verify both before loading
+the preview. The version's `contentHash` is the approved review digest.
+Apply creates no Edition.
+
+**Isolate each preview.** Main hosts review, preflight, and rehearsal previews
+in a script-only sandbox with an opaque origin and no preload or app bridge.
+The host denies network requests, navigation away from the loaded artifact,
+and new windows. These restrictions apply even while the machine is online.
+Use a private typed channel bound to the exact preview instance. Validate
+message type and payload on both ends. Reject messages from other or closed
+instances. Close the channel with the instance.
+
+**Create the Edition.**
+
+1. In the Project's Prototype view, select an applied version and choose
+   **Create demo**. Show the exact version and proposed Edition name in a
+   Project Chat review card. Collect any name change in Chat and reflect
+   the review in the Project Canvas. Use the existing
+   [Chat and Canvas contract](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md).
+2. Bind confirmation to the reviewed Project revision. Within the existing
+   serialized, version-checked `ProjectStore` save path, Main checks that
+   the Project still has a Pack link, that the applied version belongs to
+   that Project and matches the review, and that the saved preview passes
+   integrity and compatibility checks. A stale confirmation writes nothing.
+   Ask the author to review again. Main saves `prototypeVersionRef` with
+   `projectId`, `prototypeId`, the applied `revision`, and `contentHash`.
+   The applied revision is the revision on the version record, not the
+   current draft revision. Main resolves this pin from the Project's version
+   records, not from a path in the Edition.
+3. Open the new draft Edition in the Project Canvas with an empty Story and
+   the pinned preview ready for cue authoring. Keep the Project's references
+   and all other Editions unchanged. The author adds and reviews the Story
+   before rehearsal.
+
+**Author and resolve cues.** A Prototype cue uses `prototypeScreenId` to name
+the screen that must be visible when the cue starts. A targeted planned
+action uses `target` for the element ID within that screen and
+`prototypeInteraction` for the declared interaction ID and any
+schema-checked input. A `hold` needs neither an element nor an interaction.
+Use IDs from the pinned manifest for authoring choices. Main checks the cue's
+screen, the action kind, the element, and the interaction and its input
+against that manifest. The same element ID on two screens refers to two
+different targets. A screen-changing interaction ends its cue; the next cue
+starts on the resulting screen. Start the first cue at the preview's initial
+screen. A cue does not navigate by naming a screen.
+
+**Run a forward-only rehearsal.** Preflight checks the exact reviewed Story
+against the verified preview. Start a disposable isolated instance at the
+initial screen. Dispatch the reviewed actions in Story order and wait for
+each to settle. The typed interface checks the active screen and target
+state before dispatch and reports the settled result. It accepts no
+arbitrary selectors or scripts. Reject a missing, ambiguous, or unusable
+target. Dispose of the preflight instance after the check. Report failures
+by cue and action in the authoring view. Start rehearsal only after a pass,
+in a fresh instance at the initial screen with the same preview and Story.
+
+Use the [Stage view](./playback-and-stage-mode.md#stage-mode) without
+narration, captions, player controls, or error overlays. Right Arrow runs
+actions in Story order through the next visible change. Wait for each
+action to settle. Holds complete without a timer. Ignore repeated key
+events and presses during a step or after the last step. The physical pointer
+moves without sending clicks or hover to the preview. Left Arrow, Z, C,
+and Esc do nothing. The first release needs no timed compile, recording,
+or rewind.
+
+**Later playback and capture.** Compile the same actions to timed
+choreography for narrated playback and recording. Add rewind by resetting
+to the initial screen and replaying through the previous settled step.
+Use the same preview and state transitions with the capture clock for filming.
+Record the pin, preview hash, and cue and action IDs with each capture. The
+[live capture browser](./live-capture-browser.md#captures) remains the
+source for reference evidence.
+
+**Handle changes and missing inputs.** Draft edits, a later Apply, and a
+change to the Project's current Pack pins leave the Edition and its stage
+unchanged. To use a newer Prototype version, create another Edition and
+review its Story against that version. Main keeps versions and their previews
+while an Edition pins them. If the exact version is missing, the hashes
+do not match, or the preview is missing or incompatible, keep the Edition
+and Story readable. Block demo creation, playback, and capture as applicable.
+Show the affected revision and reason in the authoring view. Restore the
+exact version and preview, or apply a new demo-ready version and create a
+new Edition. Older applied versions without a saved demo-ready preview
+remain in history. Do not silently rebuild, substitute a draft, or select a
+different version. Report a playback failure outside the audience view and
+keep the last settled stage visible.
+
+**Keep M1 data readable.** Add a Prototype-only Edition variant using the
+existing YAML layouts. Require a Pack link at **Create demo**, not to read,
+save, or rehearse an existing Prototype Edition. Preserve the variant when
+removing the last Pack link changes the Project schema version. The required
+`prototypeVersionRef` selects that variant. Its cues use
+`prototypeScreenId` instead of `componentRef`. Reject mixed cue targets or
+Prototype cue fields in an Edition without a pin. Keep the M1 Edition file
+format unchanged in both nested and split layouts. Existing Editions need no
+migration; preserve their fields and `PackComponentRef` values on save.
+Readers that do not support the new variant reject it rather than strip its
+fields. See the [Edition and Story models](./demo-authoring-pipeline.md#data-model).
 
 ### Compose a screen from several Packs
 
@@ -230,6 +348,23 @@ Apply slice. The full acceptance matrix remains **Planned**.
 | Apply changes only the reviewed draft. | Build a valid candidate and compare the saved draft before and after Apply. Repeat with a denial, changed draft, and Stop before commit. Verify that the prior draft remains and no downstream result is released. | Planned |
 | Failed checks protect the saved draft. | Build a candidate with a region out of order. Verify that Main reports the failing check, blocks Apply and output release, and leaves the saved draft and Pack readiness unchanged. | Planned |
 | Stop and reopen preserve isolation. | Stop a task with a pending decision. Verify a late approval cannot write. Restart during unsettled cleanup and verify conflicting work stays blocked. After settlement, send a new request and verify a fresh child task under the same Project session receives the reviewed checkpoint without replaying actions. | Planned |
+| Apply commits the exact reviewed preview. | Change the staged preview bytes and manifest bytes separately after review. Verify that Apply writes neither the version nor its artifact, and asks for fresh review. Interrupt a valid commit and reopen. Verify that the version and artifact are both present or both absent. On success, compare the saved bytes with the reviewed bytes. | Planned |
+| Preview isolation holds with the network connected. | With a reachable test server, attempt a request, navigation, and new window from review, preflight, and rehearsal previews. Verify that no request reaches the server, no preview navigates, and no new window opens. Verify the app bridge is absent and the host rejects a message from a different or closed preview instance. Verify that a valid interaction still works. | Planned |
+| Create a demo from an exact applied version. | Apply two versions. Choose the first and confirm. Reopen the Project and verify all four pin fields and an empty draft Story. Repeat after changing the Project revision without changing the selected Prototype. Verify that the stale confirmation writes nothing and asks for fresh review. Repeat with a cancelled review and a removed version; verify neither creates an Edition. | Planned |
+| Rehearsal starts fresh and advances in Story order. | Play a two-screen Story with a shared element ID and an action that changes local state. Verify preflight finishes in a separate instance. Check that rehearsal starts on the initial screen with untouched state. Press Right Arrow through the Story and verify ordered dispatch and correct targets. Press Left Arrow and verify the current step and settled state remain the same. | Planned |
+| An invalid target or input blocks rehearsal. | Try a missing screen, a missing or duplicate target, and a disallowed interaction input. Verify preflight reports the cue and action, does not dispatch the invalid action, and never starts rehearsal. Force a target failure during a rehearsal step and verify the last settled stage remains visible with no audience error. | Planned |
+| The applied version stays pinned after Prototype edits. | Edit the draft, apply a new version, and change the Project's Pack pins. Verify the original Edition still runs the original preview and Story. | Planned |
+| Unlinking the last Pack preserves a pinned demo. | Remove the last Pack link, save, and reopen. Verify the Project has no Pack links and retains the exact Edition pin and Story. Rehearse the same preview. Verify **Create demo** still requires a Pack link. | Planned |
+| A missing or altered version does not fall back. | Remove the pinned version, change its recorded version hash, and alter the preview bytes in separate runs. Verify the Story still opens, rehearsal is blocked, and no newer version loads. Restore the exact files and retry. Also verify that an older version without a saved demo-ready preview cannot create an Edition. | Planned |
+| Creating and editing a Prototype Edition preserves M1 data. | In a Pack-linked Project with an M1 cue that has `componentRef`, choose **Create demo** and edit a Prototype cue. Reopen and compare the original Edition and Project references with their saved values before creation. Require exact field and value matches, including `PackComponentRef`. Check that the new cue persists. Try to save a mixed cue and verify rejection. Repeat for nested and split layouts. | Planned |
+
+### Later playback and capture acceptance
+
+| Criterion | How to verify | State |
+| --- | --- | --- |
+| Compile timed choreography from the reviewed Story. | Verify that narration anchors schedule the same validated actions in the same order as rehearsal. | Planned |
+| Record the pinned stage. | Capture the timed sequence. Compare the settled states, version pin, preview hash, and action IDs with rehearsal. | Planned |
+| Rewind to the previous settled step. | Step forward through a screen change and a state change. Step back and verify that replay restores the prior screen and state without applying future actions. | Planned |
 
 ## Rollout and compatibility
 
@@ -240,12 +375,9 @@ keeps its existing uses but cannot supply the kit for this workflow.
 
 ## Open questions and decisions
 
-**Edition integration:** The current [Edition and Story models](./demo-authoring-pipeline.md#data-model)
-have no Prototype version field. The later surface contract (PIPE-DM-4)
-also defines a cue's surface as a Pack component, not a Prototype screen.
-Before Edition integration, define how the Edition pins a Prototype version
-and how its cues target that version's screens. Keep `PackComponentRef`
-and the M1 file format unchanged for this workflow.
+See [Make a demo from a Prototype version](#make-a-demo-from-a-prototype-version--proposed)
+and [ADR 0050](../architecture/decisions/0050-pin-prototype-preview-for-demos.md)
+for the proposed Edition integration.
 
 See the [architecture overview](../architecture/overview.md#specifications)
 for related capabilities.

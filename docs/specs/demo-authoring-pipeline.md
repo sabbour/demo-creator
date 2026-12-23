@@ -2159,9 +2159,17 @@ reusable product screen from a [product pack](./product-packs.md). A cue's
 `componentRef` identifies the Pack component and version. When the component
 is a screen surface, its `componentId` identifies that surface.
 
-**Fixtures.** **PIPE-DM-5:** Every surface reads values from the edition's
-fixture set, so a value such as a cluster name or price agrees on every screen.
-Surfaces must not hard-code scenario values.
+For the proposed [Prototype-backed Edition](./prototype-agent.md#make-a-demo-from-a-prototype-version--proposed),
+the Edition pins one applied Prototype version. Cues target screens and
+interactions in that version's offline preview instead of using
+`PackComponentRef`.
+[ADR 0050](../architecture/decisions/0050-pin-prototype-preview-for-demos.md)
+records the choice.
+
+**Fixtures.** **PIPE-DM-5:** Pack-backed surfaces read values from the
+Edition's fixture set, so a value such as a cluster name or price agrees on
+every screen. Pack-backed surfaces must not hard-code scenario values.
+Prototype-backed Editions read fixtures from the pinned offline preview.
 
 **Run settings.** **PIPE-DM-6:** Each edition has run settings with these
 defaults:

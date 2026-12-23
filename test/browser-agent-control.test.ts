@@ -260,7 +260,10 @@ test("direct browser actions accept current element IDs and keep selector compat
       <a id="resource-groups-hidden" aria-label="Resource groups" hidden href="#groups">Resource groups</a>
       <a id="resource-groups" aria-label="Resource groups" href="#groups">Resource groups</a>
       <select id="choice" aria-label="Choice"><option value="one">One</option><option value="two">Two</option></select>
-      <footer id="footer" tabindex="0">Footer</footer>`);
+      <footer id="footer" tabindex="0">Footer</footer>
+      <iframe id="portal-content" srcdoc="<button id=&quot;inside-frame&quot; onclick=&quot;this.dataset.clicked='true'&quot;>Inside frame</button>"></iframe>`);
+    const frameButton = page.frameLocator("#portal-content").locator("#inside-frame");
+    await frameButton.waitFor();
     const owner = {
       kind: "pack" as const,
       id: "direct-element-id",
@@ -304,6 +307,10 @@ test("direct browser actions accept current element IDs and keep selector compat
       elementId: await idFor("Choice", "select"),
       value: "two",
     }) as string, /Selected two/u);
+    assert.match(await getTool(control, "browser_click")({
+      elementId: await idFor("Inside frame", "click"),
+    }) as string, /Clicked element/u);
+    assert.equal(await frameButton.getAttribute("data-clicked"), "true");
     assert.match(await getTool(control, "browser_scroll_to_element")({
       elementId: await idFor("Footer", "click"),
     }) as string, /Scrolled element/u);

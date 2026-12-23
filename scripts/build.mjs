@@ -123,7 +123,7 @@ await build({
   platform: "node",
   format: "cjs",
   target: "node20.19",
-  external: ["electron", "@microsoft/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
+  external: ["electron", "esbuild", "@microsoft/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
   outfile: "dist/main/index.js"
 });
 
@@ -134,7 +134,7 @@ await build({
   platform: "node",
   format: "cjs",
   target: "node20.19",
-  external: ["electron", "@microsoft/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
+  external: ["electron", "esbuild", "@microsoft/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
   outfile: "dist/main/app.js"
 });
 

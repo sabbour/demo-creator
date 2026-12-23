@@ -823,7 +823,7 @@ export function checkPackConsumerComposition(
     if (!composition.validation.invalid || !composition.validation.recovered) {
       differences.push("form:validation-recovery");
     }
-    if (layout.form && (!composition.validation.fieldIds?.length ||
+    if (layout.form?.fields.length && (!composition.validation.fieldIds?.length ||
         composition.validation.fieldIds.some((fieldId) =>
           !layout.form!.fields.some((field) => field.placementId === fieldId)))) {
       differences.push("form:field");

@@ -9,9 +9,13 @@ Read the Canvas and stay inside the approved brief. Save a
 `set-coverage-plan` record before capture. Keep one plan with:
 
 - the site-agnostic `packComponentBuildingBlockTaxonomy`;
-- the existing page types;
-- the existing component state matrix;
+- only the page types and states shown by the brief's requested surfaces;
 - the existing measured design categories.
+
+Do not add page types or states that the brief does not request. If a requested
+surface is omitted because no reviewed example exists, record that gap on the
+selected surface. Do not turn unrequested surfaces into planned entries or
+blockers.
 
 For every building block, store one shared coverage entry. A supported entry
 maps a reviewed example to one or more saved component or pattern IDs. An

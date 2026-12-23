@@ -5576,7 +5576,6 @@ function applySnapshot(
     projectPackLoading = false;
     projectPackBusy = false;
     projectPackGeneration += 1;
-    void loadPrototypeState();
   }
   if ((projectChanged || projectPathChanged) && m1dReferenceBrowserState) {
     m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
@@ -5640,6 +5639,7 @@ function applySnapshot(
   renderCopilotConnectionCard();
   renderCopilotUsage();
   render();
+  if (projectChanged || projectPathChanged) void loadPrototypeState();
 }
 
 function saveWhileLocked<T>(action: () => Promise<T>): Promise<T> {

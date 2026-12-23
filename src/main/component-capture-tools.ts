@@ -421,7 +421,7 @@ export async function capturePairedComponentSnapshot<T>(input: {
     beforeBuildId = await readSiteBuildId(input.page);
     const selector = before?.selector ?? input.target.selector;
     if (!selector) throw new Error("The selected browser region is no longer available.");
-    raw = await captureComponentSnapshot(input.page, selector, "component", input.frameOptions);
+    raw = await captureComponentSnapshot(input.page, selector, "component", input.frameOptions, true);
   } catch (error) {
     readGap = error instanceof Error ? error.message : String(error);
   }
@@ -451,7 +451,7 @@ export async function capturePairedComponentSnapshot<T>(input: {
     return { capture, structure: { status: "gap", gap: readGap ?? "The structural read failed." } };
   }
 
-  const compact = JSON.parse(compactComponentCaptureResult(raw)) as Record<string, unknown>;
+  const complete = JSON.parse(compactComponentCaptureStructure(raw)) as Record<string, unknown>;
   const observation = {
     browserId: before.snapshot.browserId,
     tabId: before.snapshot.tabId,
@@ -459,19 +459,19 @@ export async function capturePairedComponentSnapshot<T>(input: {
     revision: before.snapshot.revision,
     viewport: before.viewport,
   };
-  if (compact.truncated === true) {
+  if (complete.truncated === true) {
     return {
       capture,
       structure: {
         status: "gap",
         observation,
-        data: compact,
+        data: complete,
         siteBuildId: beforeBuildId,
         gap: "The structural read reached its limit. Refine the selected region and capture again.",
       },
     };
   }
-  return { capture, structure: { status: "paired", observation, data: compact, siteBuildId: beforeBuildId } };
+  return { capture, structure: { status: "paired", observation, data: complete, siteBuildId: beforeBuildId } };
 }
 
 type ComponentCaptureReadType = "styles" | "fonts" | "snapshot" | "state" | "breakpoints" | "css";
@@ -936,6 +936,14 @@ function attachCaptureMetadata(
 }
 
 export function compactComponentCaptureResult(result: string): string {
+  return boundedResult(compactComponentCaptureValue(result), componentCaptureLimits.outputBytes);
+}
+
+function compactComponentCaptureStructure(result: string): string {
+  return JSON.stringify(compactComponentCaptureValue(result));
+}
+
+function compactComponentCaptureValue(result: string): Record<string, unknown> {
   const value = JSON.parse(result) as Record<string, unknown>;
   const copy = structuredClone(value);
   const seen = new Map<string, number>();
@@ -963,7 +971,7 @@ export function compactComponentCaptureResult(result: string): string {
   };
   visit(copy);
   if (styles.length) copy.styles = styles;
-  return boundedResult(copy, componentCaptureLimits.outputBytes);
+  return copy;
 }
 
 export function compactComponentCssResult(result: string): string {
@@ -1175,9 +1183,10 @@ export async function captureComponentSnapshot(
   selector: string,
   mode: "component" | "layout" = "component",
   frameOptions: CaptureFrameOptions = {},
+  preserveStructure = false,
 ): Promise<string> {
   return boundedCaptureOperation(
-    captureComponentSnapshotNow(page, selector, mode, frameOptions),
+    captureComponentSnapshotNow(page, selector, mode, frameOptions, preserveStructure),
     snapshotTimeoutMs,
     "component snapshot",
   );
@@ -1188,9 +1197,10 @@ async function captureComponentSnapshotNow(
   selector: string,
   mode: "component" | "layout" = "component",
   frameOptions: CaptureFrameOptions = {},
+  preserveStructure = false,
 ): Promise<string> {
   const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
-  if (mode !== "layout") return snapshotInScope(scope, selector);
+  if (mode !== "layout") return snapshotInScope(scope, selector, preserveStructure);
   await waitForBodyLoad(scope, selector);
   const matchCount = await locatorCountBounded(scope.locator);
   if (matchCount !== 1) {
@@ -1246,7 +1256,11 @@ async function captureComponentSnapshotNow(
   }), componentCaptureLimits.stylesChars);
 }
 
-async function snapshotInScope(scope: CaptureScope, selector: string): Promise<string> {
+async function snapshotInScope(
+  scope: CaptureScope,
+  selector: string,
+  preserveStructure = false,
+): Promise<string> {
   const target = scope.locator;
   const matchCount = await locatorCountBounded(target);
   if (matchCount !== 1) {
@@ -1650,11 +1664,14 @@ async function snapshotInScope(scope: CaptureScope, selector: string): Promise<s
 
   const scrubbedNodes = redactCapturedComponentNodes(result.nodes as RawCapturedComponentNode[]);
 
-  return boundedResult(withFrame({
+  const complete = withFrame({
     selector: result.selector,
     nodes: scrubbedNodes,
     truncated: result.truncated,
-  }, scope), componentCaptureLimits.stylesChars);
+  }, scope);
+  return preserveStructure
+    ? JSON.stringify(complete)
+    : boundedResult(complete, componentCaptureLimits.stylesChars);
 }
 
 async function captureComponentLayout(

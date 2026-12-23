@@ -172,6 +172,36 @@ test("agent task refresh syncs only tasks reported by the runtime", async () => 
   assert.equal(synced.length, 1);
 });
 
+test("agent task lookup recovers an idle child response from owned events", async () => {
+  const childEvent = event("assistant.message", "child-response", "Idle candidate");
+  const session: AgentTaskSession = {
+    sessionId: parentSessionId,
+    rpc: {
+      tasks: {
+        list: async () => ({
+          tasks: [{
+            type: "agent",
+            id: agentTaskId,
+            description: "Build",
+            status: "idle",
+            startedAt: "2026-11-30T00:00:00.000Z",
+            prompt: "Build",
+          }],
+        }),
+        getProgress: async () => ({}),
+        sendMessage: async () => ({ sent: true }),
+      },
+    },
+    getEvents: async () => [
+      childEvent,
+      { ...event("assistant.message", "other-response", "Other response"), agentId: "other-agent" },
+    ],
+  };
+  const adapter = new AgentTasksAdapter(provider(session), metadata());
+  const task = await adapter.task(context(), agentTaskId);
+  assert.equal(task?.latestResponse, "Idle candidate");
+});
+
 test("agent task event refresh filters deltas and coalesces overlapping meaningful events", async () => {
   assert.equal(shouldRefreshAgentTasks({ type: "assistant.message_delta" } as never), false);
   assert.equal(shouldRefreshAgentTasks({ type: "assistant.reasoning_delta" } as never), false);

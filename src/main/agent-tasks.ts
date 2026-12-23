@@ -124,7 +124,13 @@ export class AgentTasksAdapter {
     const result = await session.rpc.tasks.list();
     const task = result.tasks.find((item): item is TaskAgentInfo =>
       item.type === "agent" && item.id === taskId);
-    return task ?? null;
+    if (!task || task.status !== "idle" || task.result || task.latestResponse) return task ?? null;
+    const latest = [...await session.getEvents()].reverse().find((event) =>
+      event.agentId === task.id &&
+      event.type === "assistant.message" &&
+      typeof (event.data as { content?: unknown })?.content === "string");
+    const content = latest && (latest.data as { content?: unknown }).content;
+    return typeof content === "string" ? { ...task, latestResponse: content } : task;
   }
 
   async cancelProject(

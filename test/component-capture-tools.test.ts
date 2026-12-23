@@ -114,6 +114,35 @@ test("paired component capture keeps its image but reports stale, failed, and tr
   }
 });
 
+test("paired component capture stores complete structure above the agent output limit", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
+    await page.setContent(`<section id="menu">${Array.from({ length: 36 }, (_, index) =>
+      `<button style="color:rgb(${index},${index + 1},${index + 2});margin:${index}px;` +
+      `padding:${index + 1}px;border:${index + 2}px solid rgb(${index + 3},0,0)">` +
+      `Row ${index} ${"x".repeat(700)}</button>`).join("")}</section>`);
+    const raw = await captureComponentSnapshot(page, "#menu");
+    assert.equal(JSON.parse(raw).truncated, true);
+
+    const paired = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#menu" },
+      observe: async () => ({
+        snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+        scopeKey: "pack",
+        selector: "#menu",
+        viewport: { width: 320, height: 240, scale: 1 },
+      }),
+      capture: async () => ({ bytes: "image" }),
+    });
+    assert.equal(paired.structure.status, "paired");
+    assert.equal((paired.structure.data?.nodes as unknown[]).length, 37);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("reuses browser capture results by revision and stable evidence id", async () => {
   const page = {} as import("playwright-core").Page;
   let revision = 4;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { build, type Plugin } from "esbuild";
+import type { Plugin } from "esbuild";
 import { z } from "zod";
 import type { IpcMain } from "electron";
 import {
@@ -26,6 +26,14 @@ import type { AgentTasksAdapter } from "./agent-tasks.js";
 import type { DemoProject } from "../shared/model.js";
 import { isProjectReferencePath } from "../shared/validation.js";
 
+if (process.platform === "win32" && process.versions.electron &&
+    !process.env.ESBUILD_BINARY_PATH) {
+  process.env.ESBUILD_BINARY_PATH = path.join(
+    `${process.resourcesPath}`, "app.asar.unpacked", "node_modules", "@esbuild",
+    process.arch === "arm64" ? "win32-arm64" : "win32-x64", "esbuild.exe",
+  );
+}
+
 const agentOutputSchema = z.strictObject({
   files: z.array(prototypeFileSchemaV1).min(1).max(128),
   basePackId: z.string().min(1).max(255),
@@ -36,18 +44,40 @@ const agentOutputSchema = z.strictObject({
       profileId: z.string().min(1),
       regions: z.array(z.strictObject({
         regionId: z.string().min(1),
-        componentIds: z.array(z.string().min(1)).max(128),
-      })).max(128),
+        componentIds: z.array(z.string().min(1)).max(128).optional(),
+        componentPlacementIds: z.array(z.string().min(1)).max(128).optional(),
+        fieldIds: z.array(z.string().min(1)).max(128).optional(),
+        placements: z.array(z.strictObject({
+          placementId: z.string().min(1),
+          componentId: z.string().min(1),
+          identityId: z.string().min(1).optional(),
+        })).max(128).optional(),
+      }).transform((region) => ({
+        regionId: region.regionId,
+        componentIds: region.componentIds ??
+          (region.placements ?? []).map((placement) => placement.componentId),
+      }))).max(128),
       gaps: z.array(z.strictObject({
         tokenId: z.string().min(1),
         value: z.number(),
       })).max(256),
       validation: z.strictObject({
-        invalid: z.boolean(),
-        recovered: z.boolean(),
+        invalid: z.boolean().optional(),
+        invalidObserved: z.boolean().optional(),
+        recovered: z.boolean().optional(),
         fieldIds: z.array(z.string().min(1)).max(128).optional(),
+        fieldPlacementIds: z.array(z.string().min(1)).max(128).optional(),
         errorMessage: z.string().max(4000).optional(),
-      }).nullable(),
+      }).transform((validation) => ({
+        invalid: validation.invalid ?? validation.invalidObserved ?? false,
+        recovered: validation.recovered ?? false,
+        ...(validation.fieldIds ?? validation.fieldPlacementIds
+          ? { fieldIds: validation.fieldIds ?? validation.fieldPlacementIds }
+          : {}),
+        ...(validation.errorMessage !== undefined
+          ? { errorMessage: validation.errorMessage }
+          : {}),
+      })).nullable(),
     }).strict(),
   })).min(1).max(32),
 });
@@ -141,7 +171,7 @@ export class PrototypeWorkspace {
           manifest: pack.consumer,
           files: pack.package.files
             .filter((file) => file.path.startsWith("consumer/") ||
-              file.path === "design/patterns.json")
+              file.path.startsWith("src/") || file.path === "design/patterns.json")
             .map((file) => ({
               path: file.path,
               text: new TextDecoder("utf-8", { fatal: true }).decode(file.bytes),
@@ -200,11 +230,33 @@ export class PrototypeWorkspace {
     if (!info) {
       task.status = "interrupted";
       task.message = "The runtime no longer reports this Prototype task.";
-    } else if (info.status === "running" || info.status === "idle") {
-      task.status = info.status === "idle" ? "needs-input" : "running";
-      task.message = info.displayName ?? (info.status === "idle"
-        ? "The Prototype task needs input."
-        : "The Prototype task is running.");
+    } else if (info.status === "running") {
+      task.status = "running";
+      task.message = info.displayName ?? "The Prototype task is running.";
+    } else if (info.status === "idle") {
+      const fromResult = info.result !== undefined;
+      const raw = fromResult ? info.result : info.latestResponse;
+      if (raw) {
+        try {
+          prototype.candidate = await this.buildCandidate(context, prototype, task, raw);
+          task.status = "done";
+          task.message = "A Prototype candidate is ready for review.";
+        } catch (error) {
+          if (fromResult) {
+            task.status = "failed";
+            task.error = error instanceof Error ? error.message : String(error);
+            task.message = "The Prototype task result was invalid.";
+          } else {
+            task.status = "needs-input";
+            task.message = info.displayName ?? "The Prototype task needs input.";
+            delete task.error;
+          }
+          delete prototype.candidate;
+        }
+      } else {
+        task.status = "needs-input";
+        task.message = info.displayName ?? "The Prototype task needs input.";
+      }
     } else if (info.status === "failed" || info.status === "cancelled") {
       task.status = info.status === "cancelled" ? "interrupted" : "failed";
       task.error = info.error ?? "The Prototype task ended without a candidate.";
@@ -416,7 +468,8 @@ export class PrototypeWorkspace {
     const packFiles = new Map<string, Uint8Array>();
     for (const pack of packs) {
       for (const file of pack.package.files) {
-        if (file.path.startsWith("consumer/") || file.path === "design/patterns.json") {
+        if (file.path.startsWith("consumer/") || file.path.startsWith("src/") ||
+            file.path === "design/patterns.json") {
           packFiles.set(`${pack.packId}:${file.path}`, file.bytes);
         }
       }
@@ -425,19 +478,19 @@ export class PrototypeWorkspace {
       name: "prototype-virtual-files",
       setup(instance) {
         instance.onResolve({ filter: /^react-dom\/client$/ }, () => ({
-          path: require.resolve("react-dom/client"),
+          path: packagedModulePath("react-dom/client"),
         }));
         instance.onResolve({ filter: /^react\/jsx-runtime$/ }, () => ({
-          path: require.resolve("react/jsx-runtime"),
+          path: packagedModulePath("react/jsx-runtime"),
         }));
         instance.onResolve({ filter: /^react$/ }, () => ({
-          path: require.resolve("react"),
+          path: packagedModulePath("react"),
         }));
         instance.onResolve({ filter: /^@fluentui\/react-components$/ }, () => ({
-          path: require.resolve("@fluentui/react-components"),
+          path: packagedModulePath("@fluentui/react-components"),
         }));
         instance.onResolve({ filter: /^@fluentui\/react-icons$/ }, () => ({
-          path: require.resolve("@fluentui/react-icons"),
+          path: packagedModulePath("@fluentui/react-icons"),
         }));
         instance.onResolve({ filter: /^pack:/ }, (args) => ({
           path: args.path.slice("pack:".length), namespace: "pack",
@@ -450,8 +503,20 @@ export class PrototypeWorkspace {
             const separator = args.importer.indexOf(":");
             const packId = args.importer.slice(0, separator);
             const file = args.importer.slice(separator + 1);
+            const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), args.path));
+            const extension = packFiles.has(`${packId}:${resolved}`)
+              ? ""
+              : packFiles.has(`${packId}:${resolved}.tsx`)
+                ? ".tsx"
+                : packFiles.has(`${packId}:${resolved}.ts`)
+                  ? ".ts"
+                  : packFiles.has(`${packId}:${resolved}/index.tsx`)
+                    ? "/index.tsx"
+                    : packFiles.has(`${packId}:${resolved}/index.ts`)
+                      ? "/index.ts"
+                      : "";
             return {
-              path: `${packId}:${path.posix.normalize(path.posix.join(path.posix.dirname(file), args.path))}`,
+              path: `${packId}:${resolved}${extension}`,
               namespace: "pack",
             };
           }
@@ -494,6 +559,7 @@ export class PrototypeWorkspace {
       },
     };
     try {
+      const { build } = await import("esbuild");
       const result = await build({
         stdin: {
           contents: [
@@ -701,6 +767,13 @@ function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function packagedModulePath(request: string): string {
+  const resolved = require.resolve(request);
+  return process.platform === "win32" && process.versions.electron
+    ? resolved.replace(`${path.sep}app.asar${path.sep}`, `${path.sep}app.asar.unpacked${path.sep}`)
+    : resolved;
+}
+
 function parseAgentOutput(value: string): AgentOutput {
   const trimmed = value.trim();
   const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/u.exec(trimmed);
@@ -715,7 +788,9 @@ function prototypeTaskPrompt(input: unknown): string {
     "Create local interactive React state and synthetic data. Return only one JSON object with:",
     '{ "files": [{ "path": "src/App.tsx", "content": "..." }], "basePackId": "...", "compositions": [{ "packId": "...", "composition": { "patternId": "...", "profileId": "...", "regions": [...], "gaps": [...], "validation": null } }] }',
     "Import exact Pack files only through pack:<packId>:<consumer-path>. Keep every file under src/ or fixtures/. Include a default-exported React App in src/App.tsx.",
+    "Use the Pack's public form and template components for forms. Do not replace them with a hand-written form.",
     "The host independently builds the offline preview and rejects failed consumer composition checks. Do not claim a check passed.",
+    "Use componentIds for each composition region. Use invalid, recovered, fieldIds, and errorMessage as the validation field names when validation details apply.",
     "",
     "Disclosed immutable request:",
     JSON.stringify(input),

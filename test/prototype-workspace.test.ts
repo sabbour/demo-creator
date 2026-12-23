@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { PrototypeWorkspace } from "../src/main/prototype-workspace.js";
@@ -242,5 +242,388 @@ test("Prototype creation blocks a missing exact Pack pin", async (t) => {
   await assert.rejects(
     workspace.create({ name: "Blocked", scenario: project.description }),
     /missing/u,
+  );
+});
+
+test("Prototype refresh builds a candidate from an idle native child response", async (t) => {
+  const directory = (await makeTestDirectory(t, ".test-prototype-idle-")).path;
+  await mkdir(path.join(directory, ".demo-creator"));
+  const pin = {
+    packId: "sample-pack",
+    version: "1.2.3",
+    contentHash: hash("sample-pack"),
+  };
+  const project = {
+    schemaVersion: 3 as const,
+    id: randomUUID(),
+    name: "Idle project",
+    description: "Build a resource list.",
+    references: [],
+    editions: [],
+    packDependencies: [pin],
+  };
+  const files = [
+    {
+      path: "consumer/manifest.json",
+      bytes: new TextEncoder().encode(JSON.stringify({
+        schemaVersion: 2,
+        packId: pin.packId,
+        packVersion: pin.version,
+        dependencies: [],
+        dependencyComponents: [],
+        dependencyTokens: [],
+        dependencyIcons: [],
+        componentIconUsage: [],
+        templateIconUsage: [],
+        scopeId: "sample-pack",
+        components: [{
+          componentId: "sample",
+          sourcePath: "consumer/sample.tsx",
+          exportName: "Sample",
+          usage: "Render the sample.",
+          supportedProfiles: ["desktop-light"],
+          api: { props: [], fieldRoles: [], slots: [], events: [], variants: [], states: [] },
+          examplePath: "consumer/examples/sample.tsx",
+        }],
+        templates: [],
+        identityMap: [],
+        tokenFiles: { css: "consumer/tokens.css", json: "consumer/tokens.json" },
+        tokens: [],
+        patterns: "design/patterns.json",
+        api: "consumer/api.json",
+        apiDocs: "consumer/API.md",
+        guide: "consumer/guide.md",
+        readme: "consumer/README.md",
+      })),
+    },
+  ];
+  const store = {
+    getOpenProjectContext: () => ({
+      filePath: path.join(directory, "demo.yaml"),
+      project: structuredClone(project),
+      version: hash("project-v1"),
+    }),
+    withProjectWriteLock: async (action: () => Promise<unknown>) => action(),
+    assertCurrentVersion: async () => {},
+  };
+  const output = JSON.stringify({
+    files: [{
+      path: "src/App.tsx",
+      content: "export default function App(){ return <main>Idle result</main>; }",
+    }],
+    basePackId: pin.packId,
+    compositions: [{
+      packId: pin.packId,
+      composition: {
+        patternId: "sample",
+        profileId: "desktop-light",
+        regions: [],
+        gaps: [],
+        validation: null,
+      },
+    }],
+  });
+  const tasks = {
+    startProject: async () => "task-id",
+    parentSessionId: () => "parent-session",
+    refresh: async () => {},
+    task: async () => ({
+      type: "agent",
+      id: "task-id",
+      status: "idle",
+      result: undefined,
+      latestResponse: output,
+      description: "Prototype",
+      prompt: "Build",
+      startedAt: new Date().toISOString(),
+    }),
+    cancelProject: async () => "stopped",
+  };
+  const workspace = new PrototypeWorkspace({
+    projectStore: store as never,
+    agentTasks: tasks as never,
+    ensureParentSession: async () => {},
+    library: {
+      load: async () => ({
+        record: { ...pin, packId: pin.packId } as never,
+        manifest: {
+          consumerManifestPath: "consumer/manifest.json",
+          dependencies: [],
+        } as never,
+        manifestYaml: "",
+        files: [
+          ...files,
+          {
+            path: "design/patterns.json",
+            bytes: new TextEncoder().encode(JSON.stringify({
+              schemaVersion: 1,
+              patterns: [{
+                patternId: "sample",
+                name: "Sample",
+                type: "list-browse",
+                componentIds: [],
+                tokenIds: [],
+                evidence: [],
+                layouts: [{
+                  profileId: "desktop-light",
+                  stateId: "default",
+                  breakpoint: { minWidth: 320, maxWidth: 1280 },
+                  regions: [],
+                  placements: [],
+                  form: null,
+                }],
+              }],
+            })),
+          },
+          {
+            path: "consumer/tokens.json",
+            bytes: new TextEncoder().encode(JSON.stringify({ tokens: [] })),
+          },
+        ],
+      }),
+    },
+  });
+  const created = await workspace.create({ name: "Idle result", scenario: project.description });
+  await workspace.start(created.prototypes[0]!.id, "Build the Prototype.");
+  const refreshed = await workspace.refresh(created.prototypes[0]!.id);
+  assert.equal(refreshed.prototypes[0]!.task?.status, "done");
+  assert.match(refreshed.prototypes[0]!.candidate!.previewHtml, /Idle result/u);
+});
+
+test("Prototype refresh keeps an idle question as needs input", async (t) => {
+  const directory = (await makeTestDirectory(t, ".test-prototype-idle-question-")).path;
+  await mkdir(path.join(directory, ".demo-creator"));
+  const projectId = randomUUID();
+  const projectVersion = hash("project-v1");
+  const taskId = randomUUID();
+  const state = {
+    schemaVersion: 1,
+    projectId,
+    prototypes: [{
+      id: "idle-question-1",
+      name: "Idle question",
+      scenario: "Build a page.",
+      referenceIds: [],
+      revision: 1,
+      packPins: [],
+      files: [],
+      versions: [],
+      task: {
+        id: taskId,
+        parentSessionId: "parent-session",
+        requestId: randomUUID(),
+        inputHash: hash("question-input"),
+        projectVersion,
+        prototypeRevision: 1,
+        startedAt: new Date().toISOString(),
+        status: "running",
+        message: "The Prototype task is running.",
+      },
+    }],
+  };
+  await writeFile(
+    path.join(directory, ".demo-creator", "prototypes.json"),
+    `${JSON.stringify(state, null, 2)}\n`,
+  );
+  const workspace = new PrototypeWorkspace({
+    projectStore: {
+      getOpenProjectContext: () => ({
+        filePath: path.join(directory, "demo.yaml"),
+        project: {
+          schemaVersion: 1,
+          id: projectId,
+          name: "Question project",
+          description: "Build a page.",
+          references: [],
+          editions: [],
+        },
+        version: projectVersion,
+      }),
+      withProjectWriteLock: async (action: () => Promise<unknown>) => action(),
+    } as never,
+    agentTasks: {
+      refresh: async () => {},
+      parentSessionId: () => "parent-session",
+      task: async () => ({
+        type: "agent",
+        id: taskId,
+        status: "idle",
+        latestResponse: "Which screen should this flow open first?",
+        displayName: "Which screen should this flow open first?",
+        description: "Prototype",
+        prompt: "Build",
+        startedAt: new Date().toISOString(),
+      }),
+    } as never,
+    ensureParentSession: async () => {},
+    library: {} as never,
+  });
+
+  const refreshed = await workspace.refresh("idle-question-1");
+  assert.equal(refreshed.prototypes[0]!.task?.status, "needs-input");
+  assert.equal(
+    refreshed.prototypes[0]!.task?.message,
+    "Which screen should this flow open first?",
+  );
+  assert.equal(refreshed.prototypes[0]!.task?.error, undefined);
+  assert.equal(refreshed.prototypes[0]!.candidate, undefined);
+});
+
+test("Prototype normalizes consumer placement records from native child output", async (t) => {
+  const directory = (await makeTestDirectory(t, ".test-prototype-placement-")).path;
+  await mkdir(path.join(directory, ".demo-creator"));
+  const pin = {
+    packId: "sample-pack",
+    version: "1.2.3",
+    contentHash: hash("sample-pack"),
+  };
+  const project = {
+    schemaVersion: 3 as const,
+    id: randomUUID(),
+    name: "Placement project",
+    description: "Build a page.",
+    references: [],
+    editions: [],
+    packDependencies: [pin],
+  };
+  const manifest = {
+    schemaVersion: 2,
+    packId: pin.packId,
+    packVersion: pin.version,
+    dependencies: [],
+    dependencyComponents: [],
+    dependencyTokens: [],
+    dependencyIcons: [],
+    componentIconUsage: [],
+    templateIconUsage: [],
+    scopeId: "sample-pack",
+    components: [{
+      componentId: "sample",
+      sourcePath: "consumer/sample.tsx",
+      exportName: "Sample",
+      usage: "Render the sample.",
+      supportedProfiles: ["desktop-light"],
+      api: { props: [], fieldRoles: [], slots: [], events: [], variants: [], states: [] },
+      examplePath: "consumer/examples/sample.tsx",
+    }],
+    templates: [],
+    identityMap: [],
+    tokenFiles: { css: "consumer/tokens.css", json: "consumer/tokens.json" },
+    tokens: [],
+    patterns: "design/patterns.json",
+    api: "consumer/api.json",
+    apiDocs: "consumer/API.md",
+    guide: "consumer/guide.md",
+    readme: "consumer/README.md",
+  };
+  const patterns = {
+    schemaVersion: 1,
+    patterns: [{
+      patternId: "sample",
+      name: "Sample",
+      type: "list-browse",
+      componentIds: ["sample"],
+      tokenIds: [],
+      evidence: [],
+      layouts: [{
+        profileId: "desktop-light",
+        stateId: "default",
+        breakpoint: { minWidth: 320, maxWidth: 1280 },
+        regions: [{
+          regionId: "main", role: "content", parentRegionId: null, order: 0,
+          bounds: { x: 0, y: 0, width: 800, height: 600 }, columns: 1,
+          alignment: "stretch", density: "comfortable", scroll: "none", sticky: false,
+          spacingTokenIds: [], componentPlacementIds: ["sample"],
+        }],
+        placements: [{
+          placementId: "sample", componentId: "sample", variantId: "default",
+          stateId: "default", regionId: "main", order: 0,
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+        }],
+        form: null,
+      }],
+    }],
+  };
+  const files = [
+    {
+      path: "consumer/manifest.json",
+      bytes: new TextEncoder().encode(JSON.stringify(manifest)),
+    },
+    {
+      path: "design/patterns.json",
+      bytes: new TextEncoder().encode(JSON.stringify(patterns)),
+    },
+    {
+      path: "consumer/tokens.json",
+      bytes: new TextEncoder().encode(JSON.stringify({ tokens: [] })),
+    },
+  ];
+  const store = {
+    getOpenProjectContext: () => ({
+      filePath: path.join(directory, "demo.yaml"),
+      project: structuredClone(project),
+      version: hash("project-v1"),
+    }),
+    withProjectWriteLock: async (action: () => Promise<unknown>) => action(),
+    assertCurrentVersion: async () => {},
+  };
+  const tasks = {
+    startProject: async () => "task-id",
+    parentSessionId: () => "parent-session",
+    refresh: async () => {},
+    task: async () => ({
+      type: "agent",
+      id: "task-id",
+      status: "completed",
+      result: JSON.stringify({
+        files: [{
+          path: "src/App.tsx",
+          content: "export default function App(){ return <main>Placement result</main>; }",
+        }],
+        basePackId: pin.packId,
+        compositions: [{
+          packId: pin.packId,
+          composition: {
+            patternId: "sample",
+            profileId: "desktop-light",
+            regions: [{
+              regionId: "main",
+              componentPlacementIds: ["sample"],
+              placements: [{ placementId: "sample", componentId: "sample" }],
+            }],
+            gaps: [],
+            validation: null,
+          },
+        }],
+      }),
+      description: "Prototype",
+      prompt: "Build",
+      startedAt: new Date().toISOString(),
+    }),
+    cancelProject: async () => "stopped",
+  };
+  const workspace = new PrototypeWorkspace({
+    projectStore: store as never,
+    agentTasks: tasks as never,
+    ensureParentSession: async () => {},
+    library: {
+      load: async () => ({
+        record: { ...pin, packId: pin.packId } as never,
+        manifest: {
+          consumerManifestPath: "consumer/manifest.json",
+          dependencies: [],
+        } as never,
+        manifestYaml: "",
+        files,
+      }),
+    },
+  });
+  const created = await workspace.create({ name: "Placement result", scenario: project.description });
+  await workspace.start(created.prototypes[0]!.id, "Build the Prototype.");
+  const refreshed = await workspace.refresh(created.prototypes[0]!.id);
+  assert.equal(
+    Boolean(refreshed.prototypes[0]!.candidate?.checks.every((check) => check.status === "passing")),
+    true,
+    JSON.stringify(refreshed.prototypes[0]!.candidate?.checks ?? refreshed.prototypes[0]!.task),
   );
 });
