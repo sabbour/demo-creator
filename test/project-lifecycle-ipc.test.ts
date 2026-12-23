@@ -7,7 +7,10 @@ import type { BrowserWindow, IpcMain, IpcMainInvokeEvent, MessageBoxOptions } fr
 import { projectIpcChannels } from "../src/shared/project-ipc.js";
 import type { OpenProjectResponse } from "../src/shared/ipc.js";
 import { ProjectLifecycleStore } from "../src/main/project-lifecycle-store.js";
-import { registerProjectLifecycleIpcHandlers } from "../src/main/project-lifecycle-ipc.js";
+import {
+  createProjectWithLifecycle,
+  registerProjectLifecycleIpcHandlers,
+} from "../src/main/project-lifecycle-ipc.js";
 import { ProjectSettingsStore } from "../src/main/project-settings-store.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import { RecentProjectsStore } from "../src/main/recent-projects-store.js";
@@ -461,6 +464,7 @@ test("project IPC creates one dedicated Default project and loads inactive setti
       suspendAutomaticEnrichment: false,
       error: null
     });
+
     assert.equal(openCalls, 0);
 
     await harness.projectStore.open(projectFilePath);
@@ -470,6 +474,76 @@ test("project IPC creates one dedicated Default project and loads inactive setti
       settings
     );
     assert.equal(openCalls, 1);
+  } finally {
+    await directory.cleanup();
+  }
+});
+
+test("Project creation persists exact Director Pack References in the first write", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const userDataDirectory = path.join(directory.path, "user-data");
+    const projectsDirectory = path.join(directory.path, "projects");
+    await Promise.all([mkdir(userDataDirectory), mkdir(projectsDirectory)]);
+    const projectStore = new ProjectStore();
+    const recentProjects = new RecentProjectsStore(userDataDirectory);
+    const settingsStore = new ProjectSettingsStore(userDataDirectory);
+    const lifecycle = new ProjectLifecycleStore({
+      userDataDirectory,
+      projectStore,
+      recentProjects,
+      settingsStore,
+    });
+    const reference = {
+      packId: "smoke-icons",
+      version: "1.0.0",
+      contentHash: "1".repeat(64),
+      name: "Smoke icons",
+      kind: "icon-collection" as const,
+    };
+    const dependency = {
+      packId: reference.packId,
+      version: reference.version,
+      contentHash: reference.contentHash,
+    };
+    const project = sampleProject();
+    project.editions = [];
+    const linked = {
+      ...project,
+      schemaVersion: 3 as const,
+      packDependencies: [dependency],
+    };
+    const create = async (packReferences = [reference]) => createProjectWithLifecycle({
+      ipcMain: {} as Pick<IpcMain, "handle">,
+      projectStore,
+      recentProjects,
+      settingsStore,
+      lifecycle,
+      requireTrustedWindow: () => ({}) as BrowserWindow,
+      showMessageBox: async () => ({ response: 0 }),
+      pickProjectParent: async () => projectsDirectory,
+      withCurrentProjectSettingsLock: async (action) => action(),
+      openProjectFile: async () => assert.fail("The create path must not reopen through a dialog."),
+      isProjectBusy: () => false,
+      clearProjectTransient: () => undefined,
+    }, {} as IpcMainInvokeEvent, linked, {
+      creationId: randomUUID(),
+      isCurrent: () => true,
+      packReferences,
+    });
+
+    await assert.rejects(
+      () => create([{ ...reference, contentHash: "f".repeat(64) }]),
+      /Pack References changed/,
+    );
+    assert.deepEqual(await readdir(projectsDirectory), []);
+
+    const created = await create();
+    assert.ok(created);
+    assert.equal(created.snapshot.layoutVersion, 2);
+    assert.deepEqual(created.snapshot.project.packDependencies, [dependency]);
+    assert.equal(created.snapshot.project.editions.length, 1);
+    assert.equal(created.snapshot.project.editions[0]?.name, "Default");
   } finally {
     await directory.cleanup();
   }

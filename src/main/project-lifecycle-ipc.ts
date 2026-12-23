@@ -67,6 +67,18 @@ export async function createProjectWithLifecycle(
   if (requestedProject.schemaVersion === 3 && !attempt) {
     throw new Error("Create the Project first, then link an accepted Pack through the Project Pack action.");
   }
+  const initialPackDependencies = (attempt?.packReferences ?? []).map((reference) => ({
+    packId: reference.packId,
+    version: reference.version,
+    contentHash: reference.contentHash,
+  }));
+  if (requestedProject.schemaVersion === 3 &&
+      !samePackDependencies(requestedProject.packDependencies, initialPackDependencies)) {
+    throw new Error("The Project Pack References changed. Review the creation details again.");
+  }
+  if (requestedProject.schemaVersion !== 3 && initialPackDependencies.length) {
+    throw new Error("The Project Pack References changed. Review the creation details again.");
+  }
   if (attempt && !attempt.isCurrent()) {
     throw new Error("The Welcome project request is no longer current.");
   }
@@ -93,6 +105,7 @@ export async function createProjectWithLifecycle(
         ...(attempt.recoveryDirectory ? { recoveryDirectory: attempt.recoveryDirectory } : {}),
         ...(attempt.onTargetChosen ? { onTargetChosen: attempt.onTargetChosen } : {}),
         ...(attempt.beforeFirstWrite ? { beforeFirstWrite: attempt.beforeFirstWrite } : {}),
+        ...(initialPackDependencies.length ? { initialPackDependencies } : {}),
       } : undefined);
     })
   );
@@ -109,6 +122,21 @@ export async function createProjectWithLifecycle(
       ...(catalog.error ? ["The project was created, but the recent projects list was not saved."] : [])
     ]
   };
+}
+
+function samePackDependencies(
+  actual: readonly import("../shared/model.js").ProjectPackDependency[],
+  expected: readonly import("../shared/model.js").ProjectPackDependency[],
+): boolean {
+  return actual.length > 0 &&
+    actual.length === expected.length &&
+    actual.every((dependency, index) => {
+      const match = expected[index];
+      return Boolean(match) &&
+        dependency.packId === match!.packId &&
+        dependency.version === match!.version &&
+        dependency.contentHash === match!.contentHash;
+    });
 }
 
 export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpcOptions): void {

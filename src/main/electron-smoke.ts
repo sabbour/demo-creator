@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { app, BrowserWindow, nativeTheme } from "electron";
 import type { AutosaveState } from "../shared/autosave.js";
@@ -27,6 +27,7 @@ import {
 import { readProjectLayout } from "./project-layout.js";
 import { ProjectStore } from "./project-store.js";
 import { copilotIconPaths } from "../renderer/icons.js";
+import { welcomeProjectSetupTemplate } from "../shared/a2ui.js";
 
 export const electronSmokeChatPrompts: string[] = [];
 export const electronSmokeChatBatchPrompts: string[] = [];
@@ -94,8 +95,10 @@ function holdNextSmokeChatRequest(): {
   };
 }
 
-export function createElectronSmokeDraftClientFactory(): DraftClientFactory {
-  return (_options: CopilotClientOptions) => new ElectronSmokeDraftClient();
+export function createElectronSmokeDraftClientFactory(
+  authenticated = false,
+): DraftClientFactory {
+  return (_options: CopilotClientOptions) => new ElectronSmokeDraftClient(authenticated);
 }
 
 async function verifySingleInstanceLock(): Promise<void> {
@@ -130,6 +133,8 @@ async function verifySingleInstanceLock(): Promise<void> {
 }
 
 class ElectronSmokeDraftClient implements DraftClient {
+  constructor(private readonly authenticated = false) {}
+
   async start(): Promise<void> {}
 
   async stop(): Promise<Error[]> {
@@ -137,6 +142,9 @@ class ElectronSmokeDraftClient implements DraftClient {
   }
 
   async getAuthStatus(): Promise<GetAuthStatusResponse> {
+    if (this.authenticated) {
+      return { isAuthenticated: true, authType: "user" };
+    }
     const isFirstCheck = smokeAuthChecks++ === 0;
     if (isFirstCheck) {
       await delay(300);
@@ -149,14 +157,14 @@ class ElectronSmokeDraftClient implements DraftClient {
       id: "smoke-model",
       name: "Smoke model",
       capabilities: {
-        supports: { vision: false, reasoningEffort: false },
+        supports: { vision: false, reasoningEffort: false, structured_outputs: true },
         limits: { max_context_window_tokens: 12000 }
       }
     }, {
       id: "smoke-model-alt",
       name: "Alternate model",
       capabilities: {
-        supports: { vision: false, reasoningEffort: false },
+        supports: { vision: false, reasoningEffort: false, structured_outputs: true },
         limits: { max_context_window_tokens: 8000 }
       }
     }] as unknown as Model[];
@@ -164,7 +172,39 @@ class ElectronSmokeDraftClient implements DraftClient {
 
   async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     assert.equal(config.systemMessage?.mode, "customize");
-    assert.deepEqual(config.tools?.availableTools, []);
+    const welcomeRuntime = assembleAgentTaskRuntime("demo-welcome-setup", {
+      agentRuntimeDirectory: resolveAgentRuntimeDirectory(
+        app.isPackaged ? process.resourcesPath : undefined,
+        app.isPackaged
+          ? path.join(process.resourcesPath, "agent-runtime")
+          : path.join(app.getAppPath(), "resources", "agent-runtime"),
+      ),
+    });
+    assert.deepEqual(
+      config.tools?.availableTools,
+      config.systemMessage?.content === welcomeRuntime.systemInstructions
+        ? [
+            "custom:browser_list_tabs",
+            "custom:browser_list_viewports",
+            "custom:browser_set_viewport",
+            "custom:browser_open_tab",
+            "custom:browser_switch_tab",
+            "custom:browser_close_tab",
+            "custom:browser_snapshot",
+            "custom:browser_click",
+            "custom:browser_type",
+            "custom:browser_hover",
+            "custom:browser_select",
+            "custom:browser_scroll_to_element",
+            "custom:browser_press",
+            "custom:browser_scroll",
+            "custom:browser_navigate",
+            "custom:canvas_list_capabilities",
+            "custom:canvas_get_state",
+            "custom:canvas_invoke_action",
+          ]
+        : [],
+    );
     assert.deepEqual(config.mcp?.servers, {});
     assert.equal(config.enableConfigDiscovery, false);
     assert.deepEqual(config.filesystem?.additionalDirectories, []);
@@ -185,6 +225,42 @@ class ElectronSmokeDraftClient implements DraftClient {
         };
       },
       sendAndWait: async (prompt, schema) => {
+        const welcomeRuntime = assembleAgentTaskRuntime("demo-welcome-setup", {
+          agentRuntimeDirectory: resolveAgentRuntimeDirectory(
+            app.isPackaged ? process.resourcesPath : undefined,
+            app.isPackaged
+              ? path.join(process.resourcesPath, "agent-runtime")
+              : path.join(app.getAppPath(), "resources", "agent-runtime"),
+          ),
+        });
+        const welcomeRequestMarker = formatAgentTaskSendPrompt(
+          welcomeRuntime.taskInstructions,
+          "",
+        );
+        if (prompt.startsWith(welcomeRequestMarker)) {
+          assert.equal(config.agents?.selected, "demo");
+          assert.equal(config.systemMessage?.content, welcomeRuntime.systemInstructions);
+          assert.equal(config.skills?.enabled, welcomeRuntime.enableSkills);
+          const data = prompt.slice(welcomeRequestMarker.length);
+          const payload = JSON.parse(data) as { message: string };
+          assert.match(payload.message, /create/u);
+          const setup = {
+            ...welcomeProjectSetupTemplate,
+            createSurface: {
+              ...welcomeProjectSetupTemplate.createSurface,
+              dataModel: {
+                project: {
+                  name: "Smoke Project",
+                  description: "Created through the real Project setup approval flow.",
+                },
+              },
+            },
+          };
+          return {
+            message: "Review the Project details, then approve creation.",
+            a2uiMessages: [JSON.stringify(setup)],
+          };
+        }
         if (config.systemMessage?.content === descriptionChatInstructions) {
           assert.equal(config.skills?.enabled, false);
           assert.equal(config.agents?.selected, undefined);
@@ -3501,6 +3577,89 @@ export async function runElectronSmoke(
   console.log("[electron-smoke] used a deterministic fake SDK client; no live model request or external service call occurred");
   window.close();
   await waitForNative(() => window.isDestroyed(), "workspace smoke close");
+}
+
+export async function runElectronProjectCreationSmoke(
+  window: BrowserWindow,
+  projectDirectory: string,
+): Promise<void> {
+  await evaluate(window, `
+    window.addEventListener("error", (event) => {
+      console.error(event.error?.stack ?? event.message);
+    });
+    return true;
+  `);
+  await waitFor(window, 'document.querySelector("#new-project-button")', "Project sidebar command");
+  await clickSelectorByPointer(window, "#settings-button");
+  await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "Project creation Settings");
+  await clickSelector(window, "#check-copilot-button");
+  await waitFor(
+    window,
+    'document.querySelector("#copilot-status")?.textContent === ' +
+      '"Stored Copilot sign-in and model access are ready."',
+    "Project creation Copilot readiness",
+  );
+  await clickSelectorByPointer(window, "#close-settings");
+  await clickSelector(window, "#new-project-button");
+  await waitFor(
+    window,
+    'document.querySelector("#chat-message")?.placeholder === "Describe the project you want to create…"',
+    "Project setup composer",
+  );
+  await setInput(window, "#chat-message", 0, "Create a smoke Project.");
+  await clickSelector(window, "#chat-send");
+  await waitFor(
+    window,
+    'document.querySelector(\'section[aria-label="Project setup form"]\')',
+    "approved Project setup form",
+  );
+  assert.deepEqual(await evaluate(window, `return {
+    name: document.querySelector('input[name="projectName"]')?.value,
+    description: document.querySelector('textarea[name="projectDescription"]')?.value
+  };`), {
+    name: "Smoke Project",
+    description: "Created through the real Project setup approval flow.",
+  });
+  await evaluate(window, `
+    const form = document.querySelector('section[aria-label="Project setup form"]');
+    const create = [...form.querySelectorAll("button")]
+      .find((button) => button.textContent?.trim() === "Create project");
+    if (!create || create.disabled) throw new Error("The Create project approval is unavailable.");
+    create.click();
+    return true;
+  `);
+  await waitFor(
+    window,
+    'document.querySelector("#project-label")?.textContent === "Smoke Project"',
+    "created Project activation",
+  );
+
+  const childDirectories = (await readdir(projectDirectory, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+  assert.equal(childDirectories.length, 1, "Creation must write exactly one dedicated Project folder.");
+  const createdDirectory = path.join(projectDirectory, childDirectories[0]!);
+  const createdPath = path.join(createdDirectory, "demo.yaml");
+  const created = await readProject(createdPath);
+  assert.equal(created.name, "Smoke Project");
+  assert.equal(created.description, "Created through the real Project setup approval flow.");
+  assert.equal(created.editions.length, 1);
+  assert.equal(created.editions[0]?.name, "Default");
+  assert.equal(created.defaultEditionId, created.editions[0]?.id);
+  assert.equal(
+    (await lstat(path.join(createdDirectory, ".demo-creator-owner.json"))).isFile(),
+    true,
+  );
+
+  await clickSelector(window, "#open-project-button");
+  await waitFor(
+    window,
+    'document.querySelector("#notice")?.textContent?.includes("Project opened.")',
+    "created Project reopen",
+  );
+  assert.equal(await readProject(createdPath).then((project) => project.id), created.id);
+  await captureSmokeScreenshot(window, "project-creation-only.png");
+  console.log("[electron-smoke] Project setup approval persisted and reopened through the real UI");
 }
 
 export async function runElectronCloseSmoke(

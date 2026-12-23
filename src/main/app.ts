@@ -225,6 +225,7 @@ import {
   runElectronAutosaveSuccessSmoke,
   runElectronDiscardSmoke,
   runElectronRecentErrorSmoke,
+  runElectronProjectCreationSmoke,
   runElectronSmoke,
   runPackagedPhysicalReopenSmoke,
   runElectronThemeSmoke,
@@ -238,6 +239,8 @@ const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");
 const electronSmokeC4Only = electronSmoke && process.env.DEMO_CREATOR_SMOKE_C4_ONLY === "true";
 const electronAutosaveOnly = electronSmoke && process.env.DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY === "true";
+const electronProjectCreationOnly =
+  electronSmoke && process.env.DEMO_CREATOR_SMOKE_PROJECT_CREATION_ONLY === "true";
 const smokeProjectDirectory = electronSmoke
   ? requiredString(process.env.DEMO_CREATOR_SMOKE_PROJECT_DIR, "Smoke project folder")
   : undefined;
@@ -466,7 +469,9 @@ const projectLifecycle = new ProjectLifecycleStore({
 });
 const copilot = new CopilotService(
   app.getPath("userData"),
-  electronSmoke ? createElectronSmokeDraftClientFactory() : undefined,
+  electronSmoke
+    ? createElectronSmokeDraftClientFactory(electronProjectCreationOnly)
+    : undefined,
   app.isPackaged ? process.resourcesPath : undefined,
   undefined,
   undefined,
@@ -2301,7 +2306,18 @@ function createWindow(): void {
       console.log(`[electron-smoke renderer] ${details.message}`);
     });
     window.webContents.once("did-finish-load", () => {
-      if (electronThemeSmoke) {
+      if (electronProjectCreationOnly) {
+        void runElectronProjectCreationSmoke(window, smokeProjectDirectory!)
+          .then(() => {
+            smokeFinished = true;
+            console.log("[electron-smoke] project-creation-only passed");
+            app.quit();
+          })
+          .catch((error: unknown) => {
+            console.error("[electron-smoke] project-creation-only failed:", error);
+            app.exit(1);
+          });
+      } else if (electronThemeSmoke) {
         void runElectronThemeSmoke(window)
           .then(() => {
             smokeFinished = true;

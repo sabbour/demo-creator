@@ -14,6 +14,7 @@ const projectStoryboardOnly = process.argv.includes("--project-storyboard-only")
 const c2VisualOnly = process.argv.includes("--c2-visual-only") || projectStoryboardOnly;
 const c4LifecycleOnly = process.argv.includes("--c4-lifecycle-only");
 const autosaveOnly = process.argv.includes("--autosave-only");
+const projectCreationOnly = process.argv.includes("--project-creation-only");
 const packagedArgumentIndex = process.argv.indexOf("--packaged");
 const packagedExecutable = packagedArgumentIndex < 0
   ? undefined
@@ -252,11 +253,14 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_DIRECTOR_SHELL: themeOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_C4_ONLY: c4LifecycleOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY: autosaveOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_PROJECT_CREATION_ONLY: projectCreationOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,
   DEMO_CREATOR_SMOKE_RECENT_B: recentProjectBPath,
   DEMO_CREATOR_SMOKE_RECENT_MISSING: recentMissingPath,
   DEMO_CREATOR_SMOKE_RECENT_ERROR_PROJECT_DIR: recentErrorProjectDirectory,
-  DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(autosaveOnly
+  DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(projectCreationOnly
+    ? []
+    : autosaveOnly
     ? [c2VisualProjectPath, c2VisualProjectPath, c2VisualProjectPath]
     : c2VisualOnly
     ? [c2VisualProjectPath]

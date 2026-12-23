@@ -13,7 +13,12 @@ import {
 } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
-import type { DemoProject, DemoReference, ReferenceKind } from "../shared/model.js";
+import type {
+  DemoProject,
+  DemoReference,
+  ProjectPackDependency,
+  ReferenceKind,
+} from "../shared/model.js";
 import {
   extension,
   isProjectReferencePath,
@@ -84,9 +89,15 @@ export class ProjectStore {
     private readonly copyMediaFile: typeof copyFile = copyFile
   ) {}
 
-  async create(directory: string, value: unknown, layoutVersion: 1 | 2 = 1): Promise<{ snapshot: ProjectSnapshot; warnings: string[] }> {
+  async create(
+    directory: string,
+    value: unknown,
+    layoutVersion: 1 | 2 = 1,
+    options: { initialPackDependencies?: readonly ProjectPackDependency[] } = {},
+  ): Promise<{ snapshot: ProjectSnapshot; warnings: string[] }> {
     let project = validateProject(value);
-    if (project.schemaVersion === 3) {
+    if (project.schemaVersion === 3 &&
+        !samePackDependencies(project.packDependencies, options.initialPackDependencies)) {
       throw new Error("Create a Project without Pack links, then add an exact accepted Pack version through the Project Pack API.");
     }
     if (project.editions.length === 0 && project.defaultEditionId === undefined) {
@@ -557,6 +568,22 @@ function stagedBinding(project: DemoProject, value: DemoReference): { key: strin
   const files = projectReferenceFiles({ ...project, references: [reference] })
     .filter((file) => file.uri !== reference.uri && auxiliaryUris.has(file.uri) && file.sha256 !== undefined);
   return { key: JSON.stringify([reference.id, files]), files };
+}
+
+function samePackDependencies(
+  actual: readonly ProjectPackDependency[],
+  expected: readonly ProjectPackDependency[] | undefined,
+): boolean {
+  const exact = expected;
+  if (!exact?.length) return false;
+  return actual.length === exact.length &&
+    actual.every((dependency, index) => {
+      const match = exact[index];
+      return Boolean(match) &&
+        dependency.packId === match!.packId &&
+        dependency.version === match!.version &&
+        dependency.contentHash === match!.contentHash;
+    });
 }
 
 function sameReferenceFile(left: ProjectReferenceFile, right: ProjectReferenceFile): boolean {

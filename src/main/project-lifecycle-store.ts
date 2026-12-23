@@ -129,6 +129,7 @@ export interface ProjectCreationAttempt {
   recoveryDirectory?: string;
   onTargetChosen?(recoveryDirectory: string): Promise<void>;
   beforeFirstWrite?(): void;
+  initialPackDependencies?: import("../shared/model.js").ProjectPackDependency[];
 }
 
 export class ProjectCreationOutcomeError extends Error {
@@ -235,7 +236,14 @@ export class ProjectLifecycleStore {
       }
     } else {
       try {
-        created = await this.projectStore.create(directoryPath, project, 2);
+        created = await this.projectStore.create(
+          directoryPath,
+          project,
+          2,
+          attempt?.initialPackDependencies
+            ? { initialPackDependencies: attempt.initialPackDependencies }
+            : {},
+        );
       } catch (error) {
         if (!attempt) throw error;
         try {
