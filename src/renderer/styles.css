@@ -2301,6 +2301,13 @@ summary:focus-visible {
   margin: 0 0 var(--size120);
 }
 
+.chat-markdown ul ul,
+.chat-markdown ul ol,
+.chat-markdown ol ul,
+.chat-markdown ol ol {
+  margin: var(--size40) 0 0;
+}
+
 .chat-markdown h1,
 .chat-markdown h2,
 .chat-markdown h3,
@@ -2333,6 +2340,43 @@ summary:focus-visible {
 .chat-markdown pre code {
   padding: 0;
   white-space: pre;
+}
+
+.chat-markdown blockquote {
+  margin: var(--size120) 0;
+  padding: var(--size40) var(--size120);
+  border-left: 3px solid var(--colorNeutralStroke1);
+  color: var(--colorNeutralForeground2);
+  background: var(--colorNeutralBackground2);
+}
+
+.chat-markdown blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.chat-markdown hr {
+  margin: var(--size160) 0;
+  border: 0;
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.chat-markdown table {
+  width: 100%;
+  margin: var(--size120) 0;
+  border-collapse: collapse;
+  font-size: var(--fontSizeBase200);
+}
+
+.chat-markdown th,
+.chat-markdown td {
+  padding: var(--size60) var(--size80);
+  border: 1px solid var(--colorNeutralStroke2);
+  vertical-align: top;
+}
+
+.chat-markdown th {
+  background: var(--colorNeutralBackground3);
+  font-weight: var(--fontWeightSemibold);
 }
 
 .chat-markdown a {

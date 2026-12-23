@@ -6752,6 +6752,14 @@ export class PackCreatorWorkspaceService {
                     "selector or current elementId.",
               }
             : {}),
+          ...((request.action === "validate" || request.action === "build") &&
+            capabilities().canvasType === "pack-components"
+            ? {
+                nextStep: "This action waits for the author. To build the isolated preview and run every " +
+                  "comparison that has evidence, call pack_build with previewOnly: true now. Call pack_build " +
+                  "without previewOnly for the final build when Coverage is ready.",
+              }
+            : {}),
         });
       }
       const intake = this.currentPackIntake(window);

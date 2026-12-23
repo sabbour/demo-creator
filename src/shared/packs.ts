@@ -664,7 +664,7 @@ export const packValidationArtifactSchemaV1 = z.strictObject({
     role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "design", "built-js", "built-css",
       "source-map", "font", "icon-original", "icon-transformed", "capture", "test-evidence", "license"]),
     mime: packFileSchemaV1.shape.mime,
-    byteCount: z.number().int().positive().max(packLimitsV1.outputBytes),
+    byteCount: z.number().int().nonnegative().max(packLimitsV1.outputBytes),
     sha256: packHashSchema,
   })).max(packLimitsV1.files),
   details: packJsonValueSchema,

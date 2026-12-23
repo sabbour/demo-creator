@@ -790,6 +790,16 @@ before(async () => {
       }
       if (specifier === "./renderer-error-text.js") return { rendererErrorText };
       if (specifier === "./pack-capture-group-summary.js") return { summarizePackCaptureGroup };
+      if (specifier === "./chat-markdown.js") {
+        return {
+          renderChatMarkdown(text: string) {
+            const host = activeDocument.createElement("div");
+            host.className = "chat-markdown";
+            host.textContent = text;
+            return host;
+          },
+        };
+      }
       if (specifier === "../shared/pack-component-coverage.js") return { componentPackCoverage };
       throw new Error(`Unexpected renderer import: ${specifier}`);
     },

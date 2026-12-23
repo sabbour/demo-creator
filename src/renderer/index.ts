@@ -575,7 +575,9 @@ function renderDirectorWorkerChildControls(
     ));
   }
   if (context.attempt.error) {
-    const error = textElement("p", context.attempt.error, "director-worker-error");
+    const error = renderChatMarkdown(context.attempt.error, (url) =>
+      run(() => window.demoCreator.openExternalLink(url)));
+    error.classList.add("director-worker-error");
     error.setAttribute("role", "alert");
     section.append(error);
   }
@@ -10925,7 +10927,8 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     if (taskList) nodes.push(taskList);
   }
   const taskTranscript = taskConversation && typeof renderPackTaskTranscript === "function"
-    ? renderPackTaskTranscript(taskConversation.state)
+    ? renderPackTaskTranscript(taskConversation.state, (url) =>
+      run(() => window.demoCreator.openExternalLink(url)))
     : null;
   if (taskTranscript) nodes.push(taskTranscript);
   const originApprovals = [...renderInlineBrowserOriginApprovals()].sort((left, right) =>
@@ -11787,8 +11790,10 @@ function renderChatHistory(): void {
       );
       const body = document.createElement("div");
       body.className = "chat-message-body";
-      body.append(renderChatMarkdown(message.text, (url) =>
-        run(() => window.demoCreator.openExternalLink(url))));
+      body.append(message.role === "assistant"
+        ? renderChatMarkdown(message.text, (url) =>
+          run(() => window.demoCreator.openExternalLink(url)))
+        : textElement("p", message.text, "chat-message-text"));
       article.append(meta, body);
       chatHistory.append(article);
     }
@@ -11914,7 +11919,8 @@ function renderChatHistoryEntry(
     const resumeFailed = entry.text.endsWith("Retry or start a new session.");
     body.append(fluentChatError(entry.text, failure?.requestId ?? "",
         () => { if (failure) run(failure.retry); }, !failure || isWorkspaceBusy(),
-        resumeFailed ? { run: () => run(startNewStoryChat), disabled: isWorkspaceBusy() } : undefined));
+        resumeFailed ? { run: () => run(startNewStoryChat), disabled: isWorkspaceBusy() } : undefined,
+        (url) => run(() => window.demoCreator.openExternalLink(url))));
   } else if (entry.role === "assistant") {
     body.append(renderChatMarkdown(entry.text, url => run(() => window.demoCreator.openExternalLink(url))));
   } else {
@@ -19386,8 +19392,10 @@ function renderContent(): void {
     const head = document.createElement("div");
     head.className = "director-message-head";
     head.append(textElement("strong", author), textElement("time", time));
-    content.append(head, renderChatMarkdown(body, (url) =>
-      run(() => window.demoCreator.openExternalLink(url))));
+    content.append(head, user
+      ? textElement("p", body, "chat-message-text")
+      : renderChatMarkdown(body, (url) =>
+        run(() => window.demoCreator.openExternalLink(url))));
     if (user) article.append(content);
     else {
       const avatar = document.createElement("span");
@@ -19443,7 +19451,12 @@ function renderContent(): void {
           ));
         }
 
-        if (attempt.error) article.append(textElement("p", attempt.error, "director-worker-error"));
+        if (attempt.error) {
+          const error = renderChatMarkdown(attempt.error, (url) =>
+            run(() => window.demoCreator.openExternalLink(url)));
+          error.classList.add("director-worker-error");
+          article.append(error);
+        }
         const controls = document.createElement("div");
         controls.className = "director-worker-actions";
         if (proposal) {
@@ -19508,7 +19521,8 @@ function renderContent(): void {
       content.append(ownerActions);
     }
     if (entry.blockerMessage) {
-      content.append(textElement("p", entry.blockerMessage));
+      content.append(renderChatMarkdown(entry.blockerMessage, (url) =>
+        run(() => window.demoCreator.openExternalLink(url))));
     }
     const browserRow = directorTimelineBrowserRow(directorProjection, entry);
     if (browserRow?.browserActivity) {
@@ -19589,7 +19603,8 @@ function renderContent(): void {
       proposal.className = "chat-proposal-summary director-project-proposal";
       proposal.append(
         textElement("strong", "Project change ready for review"),
-        textElement("p", candidate.message),
+        renderChatMarkdown(candidate.message, (url) =>
+          run(() => window.demoCreator.openExternalLink(url))),
       );
       const diffs = "diff" in candidate
         ? candidate.diff

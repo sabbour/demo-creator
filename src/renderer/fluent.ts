@@ -79,6 +79,7 @@ import {
   VideoRegular,
   WarningRegular
 } from "@fluentui/react-icons";
+import { renderChatMarkdown } from "./chat-markdown.js";
 import {
   Organization24Regular,
   MailInbox24Regular,
@@ -579,10 +580,19 @@ export function fluentChatError(
   retry: () => void,
   disabled: boolean,
   startNewSession?: { run: () => void; disabled: boolean },
+  openLink?: (url: string) => void,
 ): HTMLElement {
   return fluentNode(React.createElement(MessageBar, { intent: "error", layout: "multiline" },
     React.createElement(MessageBarBody, null,
-      React.createElement("p", null, text),
+      React.createElement("div", {
+        className: "chat-error-text",
+        ref: (element: HTMLDivElement | null) => {
+          if (!element) return;
+          element.replaceChildren(openLink
+            ? renderChatMarkdown(text, openLink)
+            : document.createTextNode(text));
+        },
+      }),
       React.createElement(Button, { appearance: "subtle", size: "small", onClick: retry, disabled }, "Retry"),
       startNewSession
         ? React.createElement(Button, {

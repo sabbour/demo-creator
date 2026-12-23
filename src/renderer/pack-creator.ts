@@ -51,6 +51,7 @@ import { createPackPreviewSettingsControl, renderPackPreview } from "./pack-prev
 import { renderPackListPreview } from "./pack-list-preview.js";
 import { rendererErrorText as errorText } from "./renderer-error-text.js";
 import { summarizePackCaptureGroup } from "./pack-capture-group-summary.js";
+import { renderChatMarkdown } from "./chat-markdown.js";
 
 export const PACK_ICON_THUMBNAIL_IN_FLIGHT_LIMIT = 4;
 
@@ -348,6 +349,7 @@ export function renderPackTaskList(
 
 export function renderPackTaskTranscript(
   state: Readonly<PackConversationState>,
+  openLink: (url: string) => void = () => {},
 ): HTMLElement | null {
   if (!state.selected) return null;
   const host = node("div", undefined, "pack-task-transcript");
@@ -389,7 +391,9 @@ export function renderPackTaskTranscript(
     );
     article.setAttribute("aria-label", message.role === "user" ? "Your message" : "Task message");
     const body = node("div", undefined, "chat-message-body");
-    body.append(node("p", message.text, "chat-message-text"));
+    body.append(message.role === "assistant"
+      ? renderChatMarkdown(message.text, openLink)
+      : node("p", message.text, "chat-message-text"));
     article.append(body);
     host.append(article);
   }

@@ -1127,6 +1127,41 @@ test("Project sidebar geometry aligns direct children and indents grandchildren"
   }
 });
 
+test("chat errors render Markdown", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const bundle = await build({
+      stdin: {
+        contents: `
+          import { fluentChatError, installFluentProvider } from "./src/renderer/fluent.ts";
+          const app = document.querySelector("#app");
+          app.append(fluentChatError("**Try again** with *details*.", "", () => {}, false,
+            undefined, () => {}));
+          installFluentProvider(app);
+        `,
+        loader: "ts",
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+    await page.setContent("<main id=\"app\"></main>");
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    await page.waitForSelector(".chat-error-text .chat-markdown strong");
+    assert.equal(await page.locator(".chat-error-text .chat-markdown strong").textContent(),
+      "Try again");
+    assert.equal(await page.locator(".chat-error-text .chat-markdown em").textContent(),
+      "details");
+  } finally {
+    await browser.close();
+  }
+});
+
 test("Pack sidebar rows align preview and ordinary label starts", async () => {
   const styles = cssSource!;
   const browser = await chromium.launch({ headless: true });

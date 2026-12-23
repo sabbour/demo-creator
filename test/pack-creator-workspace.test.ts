@@ -3253,8 +3253,9 @@ test("Pack Canvas tools validate actions, revisions, owners, and approvals", asy
         action: "validate",
         expectedRevision: component.revision,
         input: {},
-      }) as string) as { status: string };
+      }) as string) as { status: string; nextStep?: string };
     assert.equal(pending.status, "approval-required");
+    assert.match(pending.nextStep ?? "", /call pack_build with previewOnly: true/u);
     const captureSchema = componentCapabilities.actions.find((item) => item.name === "capture")!
       .inputSchema as { required: string[] };
     assert.deepEqual(captureSchema.required, [
