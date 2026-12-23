@@ -550,6 +550,8 @@ export interface BrowserElementSnapshot {
   revision: number;
   pageReady: boolean;
   elements: BrowserElementObservation[];
+  skippedFrameCount?: number;
+  skippedFrames?: Array<{ id: string; origin: string | null }>;
 }
 
 interface CachedBrowserElementSnapshot {
@@ -885,7 +887,7 @@ export class BrowserAgentControl {
   private readonly browserElementSnapshots = new WeakMap<Page, CachedBrowserElementSnapshot>();
   private readonly browserElementSnapshotRevisions = new WeakMap<Page, number>();
   private readonly exposedSnapshotPages = new WeakSet<Page>();
-  private readonly installedSnapshotPages = new WeakSet<Page>();
+  private readonly installedSnapshotFrames = new WeakSet<Page | Frame>();
 
   constructor(private readonly options: BrowserAgentControlOptions) {
     const approvalsPath = options.packApprovalsFilePath ??
@@ -1469,8 +1471,8 @@ export class BrowserAgentControl {
     return this.state();
   }
 
-    private invalidateBrowserElementSnapshot(page: Page): void {
-      this.browserElementSnapshots.delete(page);
+    private invalidateBrowserElementSnapshot(page: Page, preserveCache = false): void {
+      if (!preserveCache) this.browserElementSnapshots.delete(page);
       this.browserElementSnapshotRevisions.set(
         page,
         (this.browserElementSnapshotRevisions.get(page) ?? 0) + 1,
@@ -1479,17 +1481,32 @@ export class BrowserAgentControl {
 
     private async installBrowserElementSnapshotObserver(page: Page): Promise<void> {
       if (typeof page.exposeFunction !== "function" || typeof page.evaluate !== "function") return;
-      if (this.installedSnapshotPages.has(page)) return;
       try {
         if (!this.exposedSnapshotPages.has(page)) {
           await page.exposeFunction("__demoCreatorSnapshotChanged", () => {
             this.invalidateBrowserElementSnapshot(page);
           });
+          await page.exposeFunction("__demoCreatorSnapshotFrameChanged", () => {
+            this.invalidateBrowserElementSnapshot(page, true);
+          });
           this.exposedSnapshotPages.add(page);
         }
-        await page.evaluate(() => {
+        await this.installBrowserElementSnapshotFrameObserver(page, page);
+      } catch {
+        // Navigation can replace the document between binding and observer setup.
+      }
+    }
+
+    private async installBrowserElementSnapshotFrameObserver(
+      page: Page,
+      target: Page | Frame,
+    ): Promise<void> {
+      if (this.installedSnapshotFrames.has(target)) return;
+      try {
+        await target.evaluate(({ frameChanged }) => {
           const root = (globalThis as unknown as {
             __demoCreatorSnapshotChanged?: () => void;
+            __demoCreatorSnapshotFrameChanged?: () => void;
             __demoCreatorSnapshotObserver?: MutationObserver;
           });
           root.__demoCreatorSnapshotObserver?.disconnect();
@@ -1499,7 +1516,8 @@ export class BrowserAgentControl {
             queued = true;
             setTimeout(() => {
               queued = false;
-              root.__demoCreatorSnapshotChanged?.();
+              if (frameChanged) root.__demoCreatorSnapshotFrameChanged?.();
+              else root.__demoCreatorSnapshotChanged?.();
             }, 0);
           });
           if (document.body) {
@@ -1511,12 +1529,24 @@ export class BrowserAgentControl {
             });
           }
           window.addEventListener("scroll", () => {
-            root.__demoCreatorSnapshotChanged?.();
+            if (frameChanged) root.__demoCreatorSnapshotFrameChanged?.();
+            else root.__demoCreatorSnapshotChanged?.();
           }, { capture: true, passive: true });
-        });
-        this.installedSnapshotPages.add(page);
+        }, { frameChanged: target !== page });
+        this.installedSnapshotFrames.add(target);
       } catch {
         // Navigation can replace the document between binding and observer setup.
+      }
+    }
+
+    private async waitForBrowserElementSnapshotFrameUrls(page: Page): Promise<void> {
+      if (typeof page.frames !== "function") return;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const pending = page.frames().filter((frame) => frame !== page.mainFrame() && !frame.url());
+        if (!pending.length) return;
+        await Promise.all(pending.map((frame) =>
+          frame.evaluate(() => location.href).catch(() => "")));
+        await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
 
@@ -1554,6 +1584,7 @@ export class BrowserAgentControl {
         return structuredClone(cached.snapshot);
       }
       await this.installBrowserElementSnapshotObserver(page);
+      await this.waitForBrowserElementSnapshotFrameUrls(page);
       const captureRows = async (target: Page | Frame, limit: number) => target.evaluate(({ limit }) => {
         const interactive = "button,a[href],input:not([type=hidden]),textarea,select," +
           "[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio]," +
@@ -1702,10 +1733,26 @@ export class BrowserAgentControl {
           rows,
         };
       }, { limit });
-      const inventory = listReadableFrames(
+      let inventory = listReadableFrames(
         page,
-        (frameOrigin, topOrigin) => this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
+        (frameOrigin, topOrigin) =>
+          this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
       );
+      const scopeKey = this.packScopeKeyForOwner(expectedOwner);
+      const pendingFrameOrigins = [...new Set(inventory.skipped
+        .map((entry) => entry.origin)
+        .filter((origin): origin is string => Boolean(origin &&
+          !isPrivateOrLoopbackHost(new URL(origin).hostname))))];
+      if (scopeKey && pendingFrameOrigins.length) {
+        for (const frameOrigin of pendingFrameOrigins) {
+          await this.ensurePackOriginApproved(frameOrigin, scopeKey).catch(() => undefined);
+        }
+        inventory = listReadableFrames(
+          page,
+          (frameOrigin, topOrigin) =>
+            this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
+        );
+      }
       if (!inventory.readable.length) {
         inventory.readable.push({
           frame: page as unknown as Frame,
@@ -1722,30 +1769,7 @@ export class BrowserAgentControl {
       let pageReady = false;
       for (const [index, entry] of inventory.readable.entries()) {
         if (index > 0) {
-          await entry.frame.evaluate(() => {
-            const root = (globalThis as unknown as {
-              __demoCreatorSnapshotChanged?: () => void;
-              __demoCreatorSnapshotObserver?: MutationObserver;
-            });
-            root.__demoCreatorSnapshotObserver?.disconnect();
-            let queued = false;
-            root.__demoCreatorSnapshotObserver = new MutationObserver(() => {
-              if (queued) return;
-              queued = true;
-              setTimeout(() => {
-                queued = false;
-                root.__demoCreatorSnapshotChanged?.();
-              }, 0);
-            });
-            if (document.body) {
-              root.__demoCreatorSnapshotObserver.observe(document.body, {
-                attributes: true,
-                childList: true,
-                subtree: true,
-                characterData: true,
-              });
-            }
-          }).catch(() => undefined);
+          await this.installBrowserElementSnapshotFrameObserver(page, entry.frame);
         }
         const capturedFrame = await captureRows(entry.frame, index === 0 ? 120 : frameBudget)
           .catch(() => ({ title: "", pageReady: false, rows: [] }));
@@ -1817,6 +1841,10 @@ export class BrowserAgentControl {
         revision,
         pageReady: captured.pageReady,
         elements,
+        ...(inventory.skipped.length ? {
+          skippedFrameCount: inventory.skipped.length,
+          skippedFrames: inventory.skipped,
+        } : {}),
       };
       this.browserElementSnapshots.set(page, {
         address,
@@ -1846,9 +1874,12 @@ export class BrowserAgentControl {
         ? this.browserElementSnapshots.get(page)
         : null;
       if (target.elementId && options.requireCached) {
+        const targetInFrame = requiredCache
+          ? (requiredCache.frameById.get(target.elementId) ?? "main") !== "main"
+          : false;
         if (!requiredCache || requiredCache.address !== page.url() ||
-            requiredCache.snapshot.revision !==
-              (this.browserElementSnapshotRevisions.get(page) ?? 0) ||
+            (!targetInFrame && requiredCache.snapshot.revision !==
+              (this.browserElementSnapshotRevisions.get(page) ?? 0)) ||
             requiredCache.snapshot.browserId !== this.browserId ||
             requiredCache.snapshot.tabId !== this.tabId(page) ||
             !requiredCache.selectorById.has(target.elementId)) {
@@ -1867,9 +1898,10 @@ export class BrowserAgentControl {
           scale: window.devicePixelRatio,
         }));
         const currentCache = this.browserElementSnapshots.get(page);
+        const targetInFrame = (requiredCache!.frameById.get(target.elementId) ?? "main") !== "main";
         if (currentCache !== requiredCache || requiredCache!.address !== page.url() ||
-            requiredCache!.snapshot.revision !==
-              (this.browserElementSnapshotRevisions.get(page) ?? 0) ||
+            (!targetInFrame && requiredCache!.snapshot.revision !==
+              (this.browserElementSnapshotRevisions.get(page) ?? 0)) ||
             requiredCache!.snapshot.documentKey !== expectedSnapshot.documentKey) {
           throw new BrowserElementSnapshotStaleError();
         }
@@ -1895,7 +1927,11 @@ export class BrowserAgentControl {
         height: window.innerHeight,
         scale: window.devicePixelRatio,
       }));
-      if ((this.browserElementSnapshotRevisions.get(page) ?? 0) !== beforeRevision ||
+      const targetInFrame = target.elementId
+        ? (cached.frameById.get(target.elementId) ?? "main") !== "main"
+        : false;
+      if ((!targetInFrame &&
+            (this.browserElementSnapshotRevisions.get(page) ?? 0) !== beforeRevision) ||
           this.browserElementSnapshots.get(page)?.snapshot.documentKey !== snapshot.documentKey) {
         throw target.elementId && options.requireCached
           ? new BrowserElementSnapshotStaleError()
@@ -1960,11 +1996,15 @@ export class BrowserAgentControl {
         throw new Error("The page is no longer approved for this Pack.");
       }
       const cached = this.browserElementSnapshots.get(page);
+      const targetInFrame = cached
+        ? (cached.frameById.get(targetId) ?? "main") !== "main"
+        : false;
       if (!cached || cached.address !== address ||
           cached.snapshot.documentKey !== snapshot.documentKey ||
           cached.snapshot.revision !== snapshot.revision ||
           safePageAddress(address) !== snapshot.address ||
-          cached.snapshot.revision !== (this.browserElementSnapshotRevisions.get(page) ?? 0)) {
+          (!targetInFrame && cached.snapshot.revision !==
+            (this.browserElementSnapshotRevisions.get(page) ?? 0))) {
         throw new BrowserElementSnapshotStaleError();
       }
       const selector = cached.selectorById.get(targetId);
@@ -2578,10 +2618,13 @@ export class BrowserAgentControl {
               "The target element is no longer on the page. Read browser_snapshot again.",
             );
           }
-          const sameNode = await page.evaluate(
-            ([pinned, current]) => pinned === current && pinned.isConnected,
-            [pinnedHandle, currentHandle] as const,
-          ).catch(() => false);
+          const targetFrame = await pinnedHandle.ownerFrame();
+          const sameNode = targetFrame
+            ? await targetFrame.evaluate(
+                ([pinned, current]) => pinned === current && pinned.isConnected,
+                [pinnedHandle, currentHandle] as const,
+              ).catch(() => false)
+            : false;
           if (!sameNode) {
             throw new BrowserElementSnapshotStaleError(
               "The target element was replaced before the action ran. Read browser_snapshot again.",
@@ -3002,10 +3045,14 @@ export class BrowserAgentControl {
         throw new Error("The page is no longer approved for this Pack.");
       }
       const cached = this.browserElementSnapshots.get(page);
+      const targetInFrame = cached
+        ? (cached.frameById.get(action.targetId) ?? "main") !== "main"
+        : false;
       if (!cached || cached.snapshot.documentKey !== snapshot.documentKey ||
           cached.snapshot.revision !== snapshot.revision ||
           safePageAddress(address) !== snapshot.address ||
-          cached.snapshot.revision !== (this.browserElementSnapshotRevisions.get(page) ?? 0)) {
+          (!targetInFrame && cached.snapshot.revision !==
+            (this.browserElementSnapshotRevisions.get(page) ?? 0))) {
         throw new BrowserElementSnapshotStaleError();
       }
       const observed = cached.snapshot.elements.find((element) => element.id === action.targetId);
@@ -9651,9 +9698,10 @@ export class BrowserAgentControl {
     });
     const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : null;
     page.on("framenavigated", (frame: unknown) => {
-      if (mainFrame && frame !== mainFrame) return;
       this.invalidateBrowserElementSnapshot(page);
-      this.installedSnapshotPages.delete(page);
+      this.installedSnapshotFrames.delete(frame as Page | Frame);
+      if (mainFrame && frame !== mainFrame) return;
+      this.installedSnapshotFrames.delete(page);
       const nextUrl = typeof page.url === "function" ? page.url() : "";
       const prevUrl = this.lastObservedUrlByPage.get(page);
       if (nextUrl === prevUrl) return;

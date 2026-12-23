@@ -324,6 +324,97 @@ test("direct browser actions accept current element IDs and keep selector compat
   }
 });
 
+test("snapshot requests frame-origin approval, clicks approved OOPIF content, and reports skipped frames", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://app.portal.contoso.com/**", async (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html><main><a href="#home">Home</a>
+        <iframe src="https://blade.embedded.contoso.net/content"></iframe>
+        <iframe src="https://ads.tracker.example/frame"></iframe></main>`,
+    }));
+    await page.route("https://blade.embedded.contoso.net/**", async (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html><button id="blade-action"
+        onclick="this.dataset.clicked='true'">Open item</button>`,
+    }));
+    await page.route("https://ads.tracker.example/**", async (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><button>Third-party action</button>",
+    }));
+    await page.goto("https://app.portal.contoso.com/#view/items");
+    const frameApprovalRequests: string[] = [];
+    const owner = {
+      kind: "pack" as const,
+      id: "cross-origin-frame",
+      generation: 1,
+      packScopeKey: "pack:cross-origin-frame",
+    };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+      requestOriginApproval: async ({ origin }) => {
+        frameApprovalRequests.push(origin);
+        return origin === "https://blade.embedded.contoso.net";
+      },
+    });
+    await control.approvePackOrigin("https://portal.contoso.com", owner.packScopeKey);
+    await control.share(browserId, true);
+    assert.equal(control.isCaptureFrameOriginAllowed(
+      owner, "https://blade.embedded.contoso.net",
+      "https://app.portal.contoso.com"), false);
+
+    const snapshotText = await getPackTool(control, "browser_snapshot")({}) as string;
+    const snapshot = JSON.parse(snapshotText.slice(snapshotText.indexOf("{"))) as {
+      revision: number;
+      elements: Array<{ id: string; text: string; frame?: string }>;
+      skippedFrameCount?: number;
+      skippedFrames?: Array<{ origin: string | null }>;
+    };
+    const bladeButton = snapshot.elements.find((item) => item.text === "Open item");
+    assert.ok(bladeButton?.frame, JSON.stringify(snapshot));
+    assert.deepEqual(frameApprovalRequests, [
+      "https://blade.embedded.contoso.net",
+      "https://ads.tracker.example",
+    ]);
+    assert.equal(snapshot.skippedFrameCount, 1);
+    assert.ok(snapshot.skippedFrames?.some((frame) =>
+      frame.origin === "https://ads.tracker.example"));
+    const blade = page.frames().find((frame) =>
+      frame.url().startsWith("https://blade.embedded.contoso.net/"));
+    assert.ok(blade);
+    await blade.locator("#blade-action").evaluate((element) => {
+      element.textContent = "Open existing item";
+    });
+    await page.waitForTimeout(50);
+    const refreshedText = await getPackTool(control, "browser_snapshot")({}) as string;
+    const refreshed = JSON.parse(refreshedText.slice(refreshedText.indexOf("{"))) as {
+      revision: number;
+      elements: Array<{ id: string; text: string; frame?: string }>;
+    };
+    assert.ok(refreshed.revision > snapshot.revision);
+    const refreshedBladeButton = refreshed.elements.find((item) => item.text === "Open existing item");
+    assert.ok(refreshedBladeButton);
+    const actionSnapshot = await control.captureBrowserElementSnapshot(owner);
+    await blade.locator("#blade-action").evaluate((element) => {
+      element.setAttribute("data-frame-mutation", "unrelated");
+    });
+    await page.waitForTimeout(50);
+    assert.match(await control.executeBrowserElementAction(
+      actionSnapshot,
+      { operation: "CLICK", targetId: refreshedBladeButton.id },
+      owner,
+      { requireActionApproval: true, isAutoApproveEnabled: () => true },
+    ), /click completed on element/u);
+    assert.equal(await blade.locator("#blade-action").getAttribute("data-clicked"), "true");
+  } finally {
+    await realBrowser.close();
+  }
+});
+
 test("executeBrowserElementAction preserves direct execution and enforces one-action approval for Decision-1", async () => {
   const realBrowser = await chromium.launch({ headless: true });
   try {
