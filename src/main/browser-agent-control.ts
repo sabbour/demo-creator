@@ -165,6 +165,13 @@ export interface BrowserAgentControlOptions {
     packScopeKey?: string;
     signal?: AbortSignal | undefined;
   }): Promise<boolean | BrowserOriginApprovalResult>;
+  requestFrameOriginApproval?(request: {
+    embeddingOrigin: string;
+    origins: string[];
+    owner: BrowserOwnerToken;
+    packScopeKey: string;
+    signal?: AbortSignal | undefined;
+  }): Promise<boolean | BrowserOriginApprovalResult>;
   requestComponentActionApproval?(request: {
     origin: string;
     componentAction: BrowserComponentActionApprovalPayload;
@@ -552,6 +559,8 @@ export interface BrowserElementSnapshot {
   elements: BrowserElementObservation[];
   skippedFrameCount?: number;
   skippedFrames?: Array<{ id: string; origin: string | null }>;
+  frameApprovalsRequired?: string[];
+  frameApprovalsDenied?: string[];
 }
 
 interface CachedBrowserElementSnapshot {
@@ -858,6 +867,9 @@ export class BrowserAgentControl {
   private readonly approvedOriginsBySession = new Map<string, Set<string>>();
   private readonly approvedAssetOriginsByScope = new Map<string, Set<string>>();
   private readonly approvedAssetOriginsBySource = new Map<string, Map<string, Set<string>>>();
+  private readonly approvedFrameOriginsBySource = new Map<string, Map<string, Set<string>>>();
+  private readonly deniedFrameOriginsBySource = new Map<string, Map<string, Set<string>>>();
+  private readonly pendingFrameOriginApprovals = new Map<string, Promise<boolean>>();
   private readonly deniedOriginsByScope = new Map<string, Set<string>>();
   private readonly promotedScopeAliases = new Map<string, string>();
   private readonly observedAssetPages = new WeakSet<Page>();
@@ -958,6 +970,23 @@ export class BrowserAgentControl {
         }
       }
       if (bySourceMap.size) this.approvedAssetOriginsBySource.set(scopeKey, bySourceMap);
+
+      const frameBySourceMap = new Map<string, Set<string>>();
+      for (const [src, frames] of Object.entries(entry.frameOriginsBySource ?? {})) {
+        const cleanSrc = safeOrigin(src);
+        if (!cleanSrc || !originSet.has(cleanSrc) ||
+            this.isStoredSiteDeniedForScope(scopeKey, cleanSrc)) continue;
+        const frameSet = new Set<string>();
+        for (const frameOrigin of frames) {
+          const cleanFrame = safeOrigin(frameOrigin);
+          if (cleanFrame && !isPrivateOrLoopbackHost(new URL(cleanFrame).hostname) &&
+              !this.isStoredSiteDeniedForScope(scopeKey, cleanFrame)) {
+            frameSet.add(cleanFrame);
+          }
+        }
+        if (frameSet.size) frameBySourceMap.set(cleanSrc, frameSet);
+      }
+      if (frameBySourceMap.size) this.approvedFrameOriginsBySource.set(scopeKey, frameBySourceMap);
     }
   }
 
@@ -1246,6 +1275,30 @@ export class BrowserAgentControl {
       }
       this.approvedAssetOriginsBySource.set(toKey, targetSourceAssets);
       this.approvedAssetOriginsBySource.delete(fromKey);
+    }
+    const fromSourceFrames = this.approvedFrameOriginsBySource.get(fromKey);
+    if (fromSourceFrames?.size) {
+      const targetSourceFrames = this.approvedFrameOriginsBySource.get(toKey) ??
+        new Map<string, Set<string>>();
+      for (const [sourceOrigin, frameOrigins] of fromSourceFrames.entries()) {
+        const targetSet = targetSourceFrames.get(sourceOrigin) ?? new Set<string>();
+        for (const origin of frameOrigins) targetSet.add(origin);
+        targetSourceFrames.set(sourceOrigin, targetSet);
+      }
+      this.approvedFrameOriginsBySource.set(toKey, targetSourceFrames);
+      this.approvedFrameOriginsBySource.delete(fromKey);
+    }
+    const fromDeniedFrames = this.deniedFrameOriginsBySource.get(fromKey);
+    if (fromDeniedFrames?.size) {
+      const targetDeniedFrames = this.deniedFrameOriginsBySource.get(toKey) ??
+        new Map<string, Set<string>>();
+      for (const [sourceOrigin, frameOrigins] of fromDeniedFrames.entries()) {
+        const targetSet = targetDeniedFrames.get(sourceOrigin) ?? new Set<string>();
+        for (const origin of frameOrigins) targetSet.add(origin);
+        targetDeniedFrames.set(sourceOrigin, targetSet);
+      }
+      this.deniedFrameOriginsBySource.set(toKey, targetDeniedFrames);
+      this.deniedFrameOriginsBySource.delete(fromKey);
     }
 
     const fromDenied = this.deniedOriginsByScope.get(fromKey);
@@ -1738,15 +1791,14 @@ export class BrowserAgentControl {
         (frameOrigin, topOrigin) =>
           this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
       );
-      const scopeKey = this.packScopeKeyForOwner(expectedOwner);
       const pendingFrameOrigins = [...new Set(inventory.skipped
         .map((entry) => entry.origin)
         .filter((origin): origin is string => Boolean(origin &&
           !isPrivateOrLoopbackHost(new URL(origin).hostname))))];
-      if (scopeKey && pendingFrameOrigins.length) {
-        for (const frameOrigin of pendingFrameOrigins) {
-          await this.ensurePackOriginApproved(frameOrigin, scopeKey).catch(() => undefined);
-        }
+      if (pendingFrameOrigins.length) {
+        await this.approveEmbeddedFrameOrigins(
+          expectedOwner, new URL(address).origin, pendingFrameOrigins,
+        ).catch(() => undefined);
         inventory = listReadableFrames(
           page,
           (frameOrigin, topOrigin) =>
@@ -1816,6 +1868,25 @@ export class BrowserAgentControl {
           ...(row.expanded !== undefined ? { expanded: row.expanded } : {}),
         };
       });
+      const frameApprovalScope = this.packScopeKeyForOwner(expectedOwner);
+      const skippedFrameOrigins = inventory.skipped
+        .map((entry) => entry.origin)
+        .filter((origin): origin is string => Boolean(origin));
+      const approvedSource = expectedOwner
+        ? [...this.approvedSetForSession(expectedOwner)].find((origin) =>
+            origin === new URL(address).origin ||
+            isSameApprovedSite(origin, new URL(address).origin))
+        : undefined;
+      const deniedFrameApprovals = frameApprovalScope && approvedSource
+        ? this.deniedFrameOriginsBySource.get(
+            this.resolvePromotedScopeKey(frameApprovalScope),
+          )?.get(approvedSource) ?? new Set<string>()
+        : new Set<string>();
+      const frameApprovalsDenied = skippedFrameOrigins.filter((origin) =>
+        deniedFrameApprovals.has(origin));
+      const frameApprovalsRequired = skippedFrameOrigins.filter((origin) =>
+        !deniedFrameApprovals.has(origin) &&
+        (!frameApprovalScope || !this.isSiteDeniedForScope(frameApprovalScope, origin)));
       const snapshot: BrowserElementSnapshot = {
         browserId,
         tabId,
@@ -1844,6 +1915,12 @@ export class BrowserAgentControl {
         ...(inventory.skipped.length ? {
           skippedFrameCount: inventory.skipped.length,
           skippedFrames: inventory.skipped,
+        } : {}),
+        ...(frameApprovalsRequired.length ? {
+          frameApprovalsRequired: [...new Set(frameApprovalsRequired)],
+        } : {}),
+        ...(frameApprovalsDenied.length ? {
+          frameApprovalsDenied: [...new Set(frameApprovalsDenied)],
         } : {}),
       };
       this.browserElementSnapshots.set(page, {
@@ -9081,7 +9158,7 @@ export class BrowserAgentControl {
   private persistPackOrigin(
     scopeKey: string,
     origin: string,
-    kind: "origin" | "asset",
+    kind: "origin" | "asset" | "frame",
     sourceOrigin?: string,
   ): Promise<void> {
     if (this.options.permissionService) {
@@ -9914,6 +9991,8 @@ export class BrowserAgentControl {
     this.approvedOriginsBySession.delete(resolved);
     this.approvedAssetOriginsByScope.delete(resolved);
     this.approvedAssetOriginsBySource.delete(resolved);
+    this.approvedFrameOriginsBySource.delete(resolved);
+    this.deniedFrameOriginsBySource.delete(resolved);
     this.deniedOriginsByScope.delete(resolved);
     if (this.packApprovalStore) {
       void this.packApprovalStore.remove(resolved).catch(() => undefined);
@@ -9980,12 +10059,93 @@ export class BrowserAgentControl {
       (!scopeKey || !this.isSiteDeniedForScope(scopeKey, top)) &&
       [...approved].some((candidate) => candidate === top || isSameApprovedSite(candidate, top));
     if (!topApproved) return false;
+    if (scopeKey) {
+      const sourceOrigin = [...approved].find((candidate) =>
+        candidate === top || isSameApprovedSite(candidate, top));
+      if (sourceOrigin && this.approvedFrameOriginsBySource.get(
+        this.resolvePromotedScopeKey(scopeKey),
+      )?.get(sourceOrigin)?.has(origin)) {
+        return true;
+      }
+    }
     const trusted = [
       ...(owner?.kind === "pack" && this.isPackAllSitesActive() ? [top] : []),
       ...approved,
       ...(scopeKey ? this.getPackDownloadPermittedOrigins(scopeKey, top) : []),
     ];
     return trusted.some((candidate) => candidate === origin || isSameApprovedSite(candidate, origin));
+  }
+
+  private async approveEmbeddedFrameOrigins(
+    owner: BrowserOwnerToken | null,
+    topOrigin: string,
+    origins: string[],
+  ): Promise<void> {
+    if (!owner || owner.kind !== "pack") return;
+    const scopeKey = this.packScopeKeyForOwner(owner);
+    if (!scopeKey) return;
+    const resolvedScope = this.resolvePromotedScopeKey(scopeKey);
+    const approvedSources = [...this.approvedSetForSession(owner)];
+    const sourceOrigin = approvedSources.find((candidate) =>
+      candidate === topOrigin || isSameApprovedSite(candidate, topOrigin));
+    if (!sourceOrigin) return;
+    const frameOrigins = [...new Set(origins)].filter((origin) => {
+      if (this.isSiteDeniedForScope(resolvedScope, origin) ||
+          isPrivateOrLoopbackHost(new URL(origin).hostname)) return false;
+      if (this.deniedFrameOriginsBySource.get(resolvedScope)?.get(sourceOrigin)?.has(origin)) {
+        return false;
+      }
+      return !this.approvedFrameOriginsBySource.get(resolvedScope)
+        ?.get(sourceOrigin)?.has(origin);
+    }).sort();
+    if (!frameOrigins.length || !this.options.requestFrameOriginApproval) return;
+    const key = JSON.stringify([resolvedScope, sourceOrigin, frameOrigins]);
+    const existing = this.pendingFrameOriginApprovals.get(key);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const signal = this.options.getRequestSignal?.() ?? this.activeToolInvocationSignal;
+    const request = (async () => {
+      const result = await this.options.requestFrameOriginApproval!({
+        embeddingOrigin: topOrigin,
+        origins: frameOrigins,
+        owner,
+        packScopeKey: scopeKey,
+        signal,
+      });
+      if (!(typeof result === "boolean" ? result : result.approved)) {
+        const deniedBySource = this.deniedFrameOriginsBySource.get(resolvedScope) ??
+          new Map<string, Set<string>>();
+        const deniedFrames = deniedBySource.get(sourceOrigin) ?? new Set<string>();
+        for (const origin of frameOrigins) deniedFrames.add(origin);
+        deniedBySource.set(sourceOrigin, deniedFrames);
+        this.deniedFrameOriginsBySource.set(resolvedScope, deniedBySource);
+        return false;
+      }
+      let sourceFrames = this.approvedFrameOriginsBySource.get(resolvedScope);
+      if (!sourceFrames) {
+        sourceFrames = new Map<string, Set<string>>();
+        this.approvedFrameOriginsBySource.set(resolvedScope, sourceFrames);
+      }
+      const approvedFrames = sourceFrames.get(sourceOrigin) ?? new Set<string>();
+      sourceFrames.set(sourceOrigin, approvedFrames);
+      const deniedFrames = this.deniedFrameOriginsBySource.get(resolvedScope)
+        ?.get(sourceOrigin);
+      for (const origin of frameOrigins) {
+        approvedFrames.add(origin);
+        deniedFrames?.delete(origin);
+      }
+      await Promise.all(frameOrigins.map((origin) =>
+        this.persistPackOrigin(resolvedScope, origin, "frame", sourceOrigin)));
+      return true;
+    })();
+    this.pendingFrameOriginApprovals.set(key, request);
+    try {
+      await request;
+    } finally {
+      this.pendingFrameOriginApprovals.delete(key);
+    }
   }
 
   private canAutoApproveSameSite(

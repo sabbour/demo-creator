@@ -28,6 +28,8 @@ export interface BrowserOriginApprovalRequest {
   ownerKind?: "pack" | "resource" | "reference";
   packScopeKey?: string;
   kind?: "origin" | "component-action";
+  embeddingOrigin?: string;
+  frameOrigins?: string[];
   componentAction?: BrowserComponentActionApprovalPayload;
 }
 

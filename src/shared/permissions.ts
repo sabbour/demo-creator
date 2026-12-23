@@ -106,6 +106,8 @@ export interface PackSiteApprovalEntry {
   origins: string[];
   assetOrigins: string[];
   assetOriginsBySource?: Record<string, string[]>;
+  frameOrigins?: string[];
+  frameOriginsBySource?: Record<string, string[]>;
   deniedOrigins?: string[];
   updatedAt: string;
 }

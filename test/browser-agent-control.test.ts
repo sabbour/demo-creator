@@ -245,6 +245,52 @@ test("browser snapshot reuses its compact cache and invalidates it after DOM cha
   await control.stop();
 });
 
+test("BrowserOriginApprovalManager explains embedded frame access as one Pack decision", async () => {
+  const manager = new BrowserOriginApprovalManager();
+  const fakeWindow = Object.assign(new EventEmitter(), {
+    id: 1,
+    isDestroyed: () => false,
+    webContents: { isDestroyed: () => false, send: () => {} },
+  }) as unknown as Parameters<BrowserOriginApprovalManager["requestApproval"]>[0];
+  const owner = {
+    kind: "pack" as const,
+    id: "frame-approval-text",
+    generation: 1,
+    packScopeKey: "pack:frame-approval-text",
+  };
+  const pending = manager.requestApproval(
+    fakeWindow,
+    "https://app.example.test",
+    undefined,
+    "pack",
+    owner.packScopeKey,
+    owner,
+    {
+      embeddingOrigin: "https://app.example.test",
+      frameOrigins: ["https://one.frames.example", "https://two.frames.example"],
+    },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const [decision] = manager.listDecisions(fakeWindow);
+  assert.equal(
+    decision?.question,
+    "Allow the Pack agent to read and click inside embedded frames?",
+  );
+  assert.equal(
+    decision?.reason,
+    "https://app.example.test embeds content from " +
+      "https://one.frames.example, https://two.frames.example. " +
+      "Allow the Pack agent to read and click inside these frames?",
+  );
+  const [request] = manager.listPendingRequests(fakeWindow);
+  assert.deepEqual(request?.frameOrigins, [
+    "https://one.frames.example",
+    "https://two.frames.example",
+  ]);
+  manager.cancelPendingForWindow(fakeWindow);
+  await pending;
+});
+
 test("direct browser actions accept current element IDs and keep selector compatibility", async () => {
   const realBrowser = await chromium.launch({ headless: true });
   try {
@@ -324,27 +370,29 @@ test("direct browser actions accept current element IDs and keep selector compat
   }
 });
 
-test("snapshot requests frame-origin approval, clicks approved OOPIF content, and reports skipped frames", async () => {
+test("snapshot batches and persists frame-origin approval without requesting it again", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
+  const directory = await makeTestDirectory(undefined, ".frame-approval-");
+  t.after(() => fs.rm(directory.path, { recursive: true, force: true }));
   try {
     const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
     await page.route("https://app.portal.contoso.com/**", async (route) => route.fulfill({
       contentType: "text/html",
       body: `<!doctype html><main><a href="#home">Home</a>
         <iframe src="https://blade.embedded.contoso.net/content"></iframe>
-        <iframe src="https://ads.tracker.example/frame"></iframe></main>`,
+        <iframe src="https://forms.embedded.contoso.net/content"></iframe></main>`,
     }));
     await page.route("https://blade.embedded.contoso.net/**", async (route) => route.fulfill({
       contentType: "text/html",
       body: `<!doctype html><button id="blade-action"
         onclick="this.dataset.clicked='true'">Open item</button>`,
     }));
-    await page.route("https://ads.tracker.example/**", async (route) => route.fulfill({
+    await page.route("https://forms.embedded.contoso.net/**", async (route) => route.fulfill({
       contentType: "text/html",
-      body: "<!doctype html><button>Third-party action</button>",
+      body: "<!doctype html><button>Open form</button>",
     }));
     await page.goto("https://app.portal.contoso.com/#view/items");
-    const frameApprovalRequests: string[] = [];
+    const frameApprovalRequests: string[][] = [];
     const owner = {
       kind: "pack" as const,
       id: "cross-origin-frame",
@@ -356,9 +404,10 @@ test("snapshot requests frame-origin approval, clicks approved OOPIF content, an
       getOwnerToken: () => owner,
       onStateChanged: () => {},
       connect: async () => realBrowser,
-      requestOriginApproval: async ({ origin }) => {
-        frameApprovalRequests.push(origin);
-        return origin === "https://blade.embedded.contoso.net";
+      userDataDirectory: directory.path,
+      requestFrameOriginApproval: async ({ origins }) => {
+        frameApprovalRequests.push(origins);
+        return true;
       },
     });
     await control.approvePackOrigin("https://portal.contoso.com", owner.packScopeKey);
@@ -376,13 +425,27 @@ test("snapshot requests frame-origin approval, clicks approved OOPIF content, an
     };
     const bladeButton = snapshot.elements.find((item) => item.text === "Open item");
     assert.ok(bladeButton?.frame, JSON.stringify(snapshot));
-    assert.deepEqual(frameApprovalRequests, [
+    assert.deepEqual(frameApprovalRequests, [[
       "https://blade.embedded.contoso.net",
-      "https://ads.tracker.example",
+      "https://forms.embedded.contoso.net",
+    ]]);
+    assert.equal(snapshot.skippedFrameCount, undefined);
+    const persisted = JSON.parse(await fs.readFile(
+      path.join(directory.path, "permissions", "pack-source-approvals.json"),
+      "utf8",
+    )) as { approvals: Record<string, {
+      frameOrigins?: string[]; frameOriginsBySource?: Record<string, string[]>;
+    }> };
+    const savedFrames = persisted.approvals[owner.packScopeKey];
+    assert.ok(savedFrames);
+    assert.deepEqual(savedFrames.frameOrigins, [
+      "https://blade.embedded.contoso.net",
+      "https://forms.embedded.contoso.net",
     ]);
-    assert.equal(snapshot.skippedFrameCount, 1);
-    assert.ok(snapshot.skippedFrames?.some((frame) =>
-      frame.origin === "https://ads.tracker.example"));
+    assert.deepEqual(
+      savedFrames.frameOriginsBySource?.["https://portal.contoso.com"],
+      savedFrames.frameOrigins,
+    );
     const blade = page.frames().find((frame) =>
       frame.url().startsWith("https://blade.embedded.contoso.net/"));
     assert.ok(blade);
@@ -396,6 +459,7 @@ test("snapshot requests frame-origin approval, clicks approved OOPIF content, an
       elements: Array<{ id: string; text: string; frame?: string }>;
     };
     assert.ok(refreshed.revision > snapshot.revision);
+    assert.equal(frameApprovalRequests.length, 1);
     const refreshedBladeButton = refreshed.elements.find((item) => item.text === "Open existing item");
     assert.ok(refreshedBladeButton);
     const actionSnapshot = await control.captureBrowserElementSnapshot(owner);
@@ -410,6 +474,63 @@ test("snapshot requests frame-origin approval, clicks approved OOPIF content, an
       { requireActionApproval: true, isAutoApproveEnabled: () => true },
     ), /click completed on element/u);
     assert.equal(await blade.locator("#blade-action").getAttribute("data-clicked"), "true");
+  } finally {
+    await realBrowser.close();
+  }
+});
+
+test("snapshot reports embedded frame origins when their batch approval is declined", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage();
+    await page.route("https://portal.contoso.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: '<!doctype html><iframe src="https://ads.tracker.example/frame"></iframe>',
+    }));
+    await page.route("https://ads.tracker.example/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><button>Third-party action</button>",
+    }));
+    await page.goto("https://portal.contoso.test/");
+    const requested: string[][] = [];
+    const owner = {
+      kind: "pack" as const,
+      id: "declined-frame",
+      generation: 1,
+      packScopeKey: "pack:declined-frame",
+    };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+      requestFrameOriginApproval: async ({ origins }) => {
+        requested.push(origins);
+        return false;
+      },
+    });
+    await control.approvePackOrigin("https://portal.contoso.test", owner.packScopeKey);
+    await control.share(browserId, true);
+    const snapshotText = await getPackTool(control, "browser_snapshot")({}) as string;
+    const snapshot = JSON.parse(snapshotText.slice(snapshotText.indexOf("{"))) as {
+      skippedFrameCount?: number;
+      skippedFrames?: Array<{ origin: string | null }>;
+      frameApprovalsRequired?: string[];
+      frameApprovalsDenied?: string[];
+    };
+    assert.deepEqual(requested, [["https://ads.tracker.example"]]);
+    assert.equal(snapshot.skippedFrameCount, 1);
+    assert.equal(snapshot.skippedFrames?.[0]?.origin, "https://ads.tracker.example");
+    assert.equal(snapshot.frameApprovalsRequired, undefined);
+    assert.deepEqual(snapshot.frameApprovalsDenied, ["https://ads.tracker.example"]);
+    const secondText = await getPackTool(control, "browser_snapshot")({}) as string;
+    const second = JSON.parse(secondText.slice(secondText.indexOf("{"))) as {
+      frameApprovalsDenied?: string[];
+      frameApprovalsRequired?: string[];
+    };
+    assert.equal(requested.length, 1);
+    assert.deepEqual(second.frameApprovalsDenied, ["https://ads.tracker.example"]);
+    assert.equal(second.frameApprovalsRequired, undefined);
   } finally {
     await realBrowser.close();
   }

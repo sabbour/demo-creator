@@ -2119,6 +2119,16 @@ function createWindow(): void {
         packScopeKey,
         owner ?? undefined,
       ),
+    requestFrameOriginApproval: ({ embeddingOrigin, origins, owner, packScopeKey, signal }) =>
+      browserOriginApprovals.requestApproval(
+        window,
+        embeddingOrigin,
+        signal,
+        "pack",
+        packScopeKey,
+        owner,
+        { embeddingOrigin, frameOrigins: origins },
+      ),
     requestComponentActionApproval: ({
       origin,
       owner,

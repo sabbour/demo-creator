@@ -501,20 +501,20 @@ export class PermissionService {
     return this.packApprovals.readDocumentSync();
   }
 
-  listPackSiteApprovals(): Promise<Record<string, { origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }>> {
+  listPackSiteApprovals(): ReturnType<PackSiteApprovalStore["listAll"]> {
     return this.packApprovals.listAll();
   }
 
   getPackSiteApprovals(
     packScopeKey: string
-  ): Promise<{ origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }> {
+  ): ReturnType<PackSiteApprovalStore["get"]> {
     return this.packApprovals.get(packScopeKey);
   }
 
   approvePackSiteOrigin(
     packScopeKey: string,
     origin: string,
-    kind: "origin" | "asset" = "origin",
+    kind: "origin" | "asset" | "frame" = "origin",
     sourceOrigin?: string
   ): Promise<void> {
     return this.packApprovals.approve(packScopeKey, origin, kind, sourceOrigin);
@@ -992,14 +992,24 @@ export class PackSiteApprovalStore {
     }
   }
 
-  listAll(): Promise<Record<string, { origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }>> {
+  listAll(): Promise<Record<string, {
+    origins: string[]; assetOrigins: string[]; deniedOrigins: string[];
+    frameOrigins?: string[]; frameOriginsBySource?: Record<string, string[]>;
+  }>> {
     return this.serialize(async () => {
       const document = await this.readDocument();
-      const out: Record<string, { origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }> = {};
+      const out: Record<string, {
+        origins: string[]; assetOrigins: string[]; deniedOrigins: string[];
+        frameOrigins?: string[]; frameOriginsBySource?: Record<string, string[]>;
+      }> = {};
       for (const [scopeKey, entry] of Object.entries(document.approvals)) {
         out[scopeKey] = {
           origins: [...entry.origins],
           assetOrigins: [...entry.assetOrigins],
+          ...(entry.frameOrigins?.length ? { frameOrigins: [...entry.frameOrigins] } : {}),
+          ...(entry.frameOriginsBySource
+            ? { frameOriginsBySource: structuredClone(entry.frameOriginsBySource) }
+            : {}),
           deniedOrigins: [...(entry.deniedOrigins ?? [])]
         };
       }
@@ -1007,7 +1017,10 @@ export class PackSiteApprovalStore {
     });
   }
 
-  get(packScopeKey: string): Promise<{ origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }> {
+  get(packScopeKey: string): Promise<{
+    origins: string[]; assetOrigins: string[]; deniedOrigins: string[];
+    frameOrigins?: string[]; frameOriginsBySource?: Record<string, string[]>;
+  }> {
     const scopeKey = normalizePackScope(packScopeKey);
     return this.serialize(async () => {
       const document = await this.readDocument();
@@ -1015,6 +1028,10 @@ export class PackSiteApprovalStore {
       return {
         origins: entry ? [...entry.origins] : [],
         assetOrigins: entry ? [...entry.assetOrigins] : [],
+        ...(entry?.frameOrigins?.length ? { frameOrigins: [...entry.frameOrigins] } : {}),
+        ...(entry?.frameOriginsBySource
+          ? { frameOriginsBySource: structuredClone(entry.frameOriginsBySource) }
+          : {}),
         deniedOrigins: entry?.deniedOrigins ? [...entry.deniedOrigins] : []
       };
     });
@@ -1023,12 +1040,12 @@ export class PackSiteApprovalStore {
   approve(
     packScopeKey: string,
     targetUrlOrOrigin: string,
-    kind: "origin" | "asset" = "origin",
+    kind: "origin" | "asset" | "frame" = "origin",
     sourceUrlOrOrigin?: string
   ): Promise<void> {
     const scopeKey = normalizePackScope(packScopeKey);
     const origin = normalizeHttpOrigin(targetUrlOrOrigin);
-    const sourceOrigin = kind === "asset" && sourceUrlOrOrigin !== undefined
+    const sourceOrigin = kind !== "origin" && sourceUrlOrOrigin !== undefined
       ? normalizeHttpOrigin(sourceUrlOrOrigin)
       : undefined;
     return this.serialize(async () => {
@@ -1036,13 +1053,20 @@ export class PackSiteApprovalStore {
       const existing = document.approvals[scopeKey] ?? {
         origins: [],
         assetOrigins: [],
+        frameOrigins: [],
         updatedAt: this.timestamp()
       };
-      const targetList = kind === "asset" ? existing.assetOrigins : existing.origins;
+      const targetList = kind === "asset"
+        ? existing.assetOrigins
+        : kind === "frame"
+          ? (existing.frameOrigins ?? [])
+          : existing.origins;
       const existingDenied = existing.deniedOrigins ?? [];
-      if (kind === "asset" && existingDenied.includes(origin)) return;
+      if (kind !== "origin" && existingDenied.includes(origin)) return;
       const hadDenied = kind === "origin" && existingDenied.includes(origin);
-      const existingBySource = existing.assetOriginsBySource ?? {};
+      const existingBySource = kind === "frame"
+        ? (existing.frameOriginsBySource ?? {})
+        : (existing.assetOriginsBySource ?? {});
       const sourceAssets = sourceOrigin ? (existingBySource[sourceOrigin] ?? []) : undefined;
       const alreadyRecordedForSource = sourceOrigin ? sourceAssets!.includes(origin) : true;
       if (targetList.includes(origin) && !hadDenied && alreadyRecordedForSource) return;
@@ -1058,6 +1082,9 @@ export class PackSiteApprovalStore {
       const nextAssets = kind === "asset" && !existing.assetOrigins.includes(origin)
         ? [...existing.assetOrigins, origin]
         : [...existing.assetOrigins];
+      const nextFrames = kind === "frame" && !(existing.frameOrigins ?? []).includes(origin)
+        ? [...(existing.frameOrigins ?? []), origin]
+        : [...(existing.frameOrigins ?? [])];
       const nextBySource: Record<string, string[]> = {};
       for (const [src, list] of Object.entries(existingBySource)) {
         nextBySource[src] = [...list];
@@ -1073,7 +1100,17 @@ export class PackSiteApprovalStore {
       const nextEntry: PackSiteApprovalEntry = {
         origins: nextOrigins,
         assetOrigins: nextAssets,
-        ...(Object.keys(nextBySource).length ? { assetOriginsBySource: nextBySource } : {}),
+        ...(kind === "frame"
+          ? (Object.keys(existing.assetOriginsBySource ?? {}).length
+              ? { assetOriginsBySource: structuredClone(existing.assetOriginsBySource) }
+              : {})
+          : (Object.keys(nextBySource).length ? { assetOriginsBySource: nextBySource } : {})),
+        ...(nextFrames.length ? { frameOrigins: nextFrames } : {}),
+        ...(kind === "frame"
+          ? (Object.keys(nextBySource).length ? { frameOriginsBySource: nextBySource } : {})
+          : (Object.keys(existing.frameOriginsBySource ?? {}).length
+              ? { frameOriginsBySource: structuredClone(existing.frameOriginsBySource) }
+              : {})),
         ...(nextDenied.length ? { deniedOrigins: nextDenied } : {}),
         updatedAt: this.timestamp()
       };
@@ -1097,19 +1134,29 @@ export class PackSiteApprovalStore {
       };
       const existingDenied = existing.deniedOrigins ?? [];
       const existingBySource = existing.assetOriginsBySource ?? {};
+      const existingFramesBySource = existing.frameOriginsBySource ?? {};
       const hadSourceAsset = Object.values(existingBySource).some((list) => list.includes(origin));
-      const hadApproved = existing.origins.includes(origin) || existing.assetOrigins.includes(origin) || hadSourceAsset;
+      const hadSourceFrame = Object.values(existingFramesBySource).some((list) => list.includes(origin));
+      const hadApproved = existing.origins.includes(origin) || existing.assetOrigins.includes(origin) ||
+        (existing.frameOrigins ?? []).includes(origin) || hadSourceAsset || hadSourceFrame;
       if (existingDenied.includes(origin) && !hadApproved) return;
       if (!existingDenied.includes(origin) && existingDenied.length >= maxOriginsPerPackScope) {
         throw new Error("The Pack site denial limit was reached.");
       }
       const nextOrigins = existing.origins.filter((item) => item !== origin);
       const nextAssets = existing.assetOrigins.filter((item) => item !== origin);
+      const nextFrames = (existing.frameOrigins ?? []).filter((item) => item !== origin);
       const nextBySource: Record<string, string[]> = {};
       for (const [src, list] of Object.entries(existingBySource)) {
         if (src === origin) continue;
         const filtered = list.filter((item) => item !== origin);
         if (filtered.length) nextBySource[src] = filtered;
+      }
+      const nextFramesBySource: Record<string, string[]> = {};
+      for (const [src, list] of Object.entries(existingFramesBySource)) {
+        if (src === origin) continue;
+        const filtered = list.filter((item) => item !== origin);
+        if (filtered.length) nextFramesBySource[src] = filtered;
       }
       const nextDenied = existingDenied.includes(origin)
         ? existingDenied
@@ -1118,6 +1165,8 @@ export class PackSiteApprovalStore {
         origins: nextOrigins,
         assetOrigins: nextAssets,
         ...(Object.keys(nextBySource).length ? { assetOriginsBySource: nextBySource } : {}),
+        ...(nextFrames.length ? { frameOrigins: nextFrames } : {}),
+        ...(Object.keys(nextFramesBySource).length ? { frameOriginsBySource: nextFramesBySource } : {}),
         deniedOrigins: nextDenied,
         updatedAt: this.timestamp()
       };
@@ -1146,6 +1195,10 @@ export class PackSiteApprovalStore {
         ...(target?.assetOrigins ?? []),
         ...source.assetOrigins
       ])).slice(0, maxOriginsPerPackScope);
+      const mergedFrames = Array.from(new Set([
+        ...(target?.frameOrigins ?? []),
+        ...(source.frameOrigins ?? [])
+      ])).slice(0, maxOriginsPerPackScope);
       const mergedOriginSet = new Set(mergedOrigins);
       const mergedDenied = Array.from(new Set([
         ...(target?.deniedOrigins ?? []),
@@ -1163,12 +1216,27 @@ export class PackSiteApprovalStore {
           if (combined.length) mergedBySource[src] = combined;
         }
       }
+      const mergedFramesBySource: Record<string, string[]> = {};
+      for (const mapSource of [target?.frameOriginsBySource, source.frameOriginsBySource]) {
+        if (!mapSource) continue;
+        for (const [src, list] of Object.entries(mapSource)) {
+          const combined = Array.from(new Set([
+            ...(mergedFramesBySource[src] ?? []),
+            ...list
+          ])).filter((item) => !deniedSet.has(item)).slice(0, maxOriginsPerPackScope);
+          if (combined.length) mergedFramesBySource[src] = combined;
+        }
+      }
       const approvals = { ...document.approvals };
       delete approvals[fromKey];
       approvals[toKey] = {
         origins: mergedOrigins,
         assetOrigins: mergedAssets,
         ...(Object.keys(mergedBySource).length ? { assetOriginsBySource: mergedBySource } : {}),
+        ...(mergedFrames.length ? { frameOrigins: mergedFrames } : {}),
+        ...(Object.keys(mergedFramesBySource).length
+          ? { frameOriginsBySource: mergedFramesBySource }
+          : {}),
         ...(mergedDenied.length ? { deniedOrigins: mergedDenied } : {}),
         updatedAt: this.timestamp()
       };
@@ -1321,13 +1389,18 @@ function parsePackApprovalsDocument(contents: string): PackSiteApprovalsDocument
     if (!isRecord(rawEntry) ||
         !hasOnlyKeys(
           rawEntry,
-          ["origins", "assetOrigins", "assetOriginsBySource", "deniedOrigins", "updatedAt"],
-          ["deniedOrigins", "assetOriginsBySource"],
+          ["origins", "assetOrigins", "assetOriginsBySource", "frameOrigins",
+            "frameOriginsBySource", "deniedOrigins", "updatedAt"],
+          ["deniedOrigins", "assetOriginsBySource", "frameOrigins", "frameOriginsBySource"],
         ) ||
         !Array.isArray(rawEntry.origins) || !Array.isArray(rawEntry.assetOrigins) ||
         rawEntry.origins.length > maxOriginsPerPackScope ||
         rawEntry.assetOrigins.length > maxOriginsPerPackScope ||
+        (rawEntry.frameOrigins !== undefined &&
+          (!Array.isArray(rawEntry.frameOrigins) ||
+            rawEntry.frameOrigins.length > maxOriginsPerPackScope)) ||
         (rawEntry.assetOriginsBySource !== undefined && !isRecord(rawEntry.assetOriginsBySource)) ||
+        (rawEntry.frameOriginsBySource !== undefined && !isRecord(rawEntry.frameOriginsBySource)) ||
         (rawEntry.deniedOrigins !== undefined &&
           (!Array.isArray(rawEntry.deniedOrigins) ||
             rawEntry.deniedOrigins.length > maxOriginsPerPackScope)) ||
@@ -1346,6 +1419,14 @@ function parsePackApprovalsDocument(contents: string): PackSiteApprovalsDocument
       if (normalized !== item) throw new Error("Non-canonical asset origin.");
       return normalized;
     })));
+    const frameOrigins = rawEntry.frameOrigins
+      ? Array.from(new Set(rawEntry.frameOrigins.map((item) => {
+          if (typeof item !== "string") throw new Error("Invalid frame origin.");
+          const normalized = normalizeHttpOrigin(item);
+          if (normalized !== item) throw new Error("Non-canonical frame origin.");
+          return normalized;
+        })))
+      : undefined;
     let assetOriginsBySource: Record<string, string[]> | undefined;
     if (rawEntry.assetOriginsBySource !== undefined) {
       const entriesBySource = Object.entries(rawEntry.assetOriginsBySource);
@@ -1367,6 +1448,27 @@ function parsePackApprovalsDocument(contents: string): PackSiteApprovalsDocument
         })));
       }
     }
+    let frameOriginsBySource: Record<string, string[]> | undefined;
+    if (rawEntry.frameOriginsBySource !== undefined) {
+      const entriesBySource = Object.entries(rawEntry.frameOriginsBySource);
+      if (entriesBySource.length > maxOriginsPerPackScope) {
+        throw new Error("Too many source entries in Pack site approvals.");
+      }
+      frameOriginsBySource = {};
+      for (const [rawSrc, rawFrames] of entriesBySource) {
+        const normalizedSrc = normalizeHttpOrigin(rawSrc);
+        if (normalizedSrc !== rawSrc || !Array.isArray(rawFrames) ||
+            rawFrames.length > maxOriginsPerPackScope) {
+          throw new Error("Invalid source-scoped frame origins.");
+        }
+        frameOriginsBySource[normalizedSrc] = Array.from(new Set(rawFrames.map((item) => {
+          if (typeof item !== "string") throw new Error("Invalid frame origin.");
+          const normalized = normalizeHttpOrigin(item);
+          if (normalized !== item) throw new Error("Non-canonical frame origin.");
+          return normalized;
+        })));
+      }
+    }
     const deniedOrigins = rawEntry.deniedOrigins
       ? Array.from(new Set(rawEntry.deniedOrigins.map((item) => {
           if (typeof item !== "string") throw new Error("Invalid denied origin.");
@@ -1380,6 +1482,10 @@ function parsePackApprovalsDocument(contents: string): PackSiteApprovalsDocument
       assetOrigins,
       ...(assetOriginsBySource && Object.keys(assetOriginsBySource).length
         ? { assetOriginsBySource }
+        : {}),
+      ...(frameOrigins?.length ? { frameOrigins } : {}),
+      ...(frameOriginsBySource && Object.keys(frameOriginsBySource).length
+        ? { frameOriginsBySource }
         : {}),
       ...(deniedOrigins?.length ? { deniedOrigins } : {}),
       updatedAt: rawEntry.updatedAt

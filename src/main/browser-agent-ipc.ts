@@ -66,6 +66,8 @@ interface TrackedBrowserApproval {
   isPackScoped: boolean;
   packScopeKey?: string;
   requestOwnerKind?: "pack" | "resource" | "reference";
+  embeddingOrigin?: string;
+  frameOrigins?: string[];
   componentAction?: BrowserComponentActionApprovalPayload;
   state: DirectorDecisionState;
   revision: number;
@@ -119,16 +121,21 @@ function toBrowserDecisionRecord(tracked: TrackedBrowserApproval): DirectorDecis
   })();
   const question = tracked.kind === "component-action" && tracked.componentAction
     ? `Allow ${tracked.componentAction.inputKind} on ${tracked.componentAction.controlLabel}?`
-    : `Allow access to ${originHost}?`;
+    : tracked.embeddingOrigin && tracked.frameOrigins?.length
+      ? "Allow the Pack agent to read and click inside embedded frames?"
+      : `Allow access to ${originHost}?`;
   const reason = tracked.kind === "component-action" && tracked.componentAction
     ? `Site: ${tracked.componentAction.site} · Control: ${tracked.componentAction.controlLabel} · Action: ${
         tracked.componentAction.inputKind === tracked.componentAction.action
           ? tracked.componentAction.inputKind
           : `${tracked.componentAction.inputKind} (${tracked.componentAction.action})`
       }. ${tracked.componentAction.reason}`
-    : tracked.isPackScoped
-      ? `Allow Demo Creator to open ${tracked.origin}, load its assets, and download files for this Pack.`
-      : `The agent wants to open ${tracked.origin} in the browser for this session.`;
+    : tracked.embeddingOrigin && tracked.frameOrigins?.length
+      ? `${tracked.embeddingOrigin} embeds content from ${tracked.frameOrigins.join(", ")}. ` +
+        "Allow the Pack agent to read and click inside these frames?"
+      : tracked.isPackScoped
+        ? `Allow Demo Creator to open ${tracked.origin}, load its assets, and download files for this Pack.`
+        : `The agent wants to open ${tracked.origin} in the browser for this session.`;
   return {
     id: `browser-approval:${tracked.requestId}`,
     sourceKind: "browser-approval",
@@ -176,6 +183,7 @@ export class BrowserOriginApprovalManager {
     packScopeKey?: string,
     owner?: BrowserOwnerToken,
     componentAction?: BrowserComponentActionApprovalPayload,
+    frameApproval?: { embeddingOrigin: string; frameOrigins: string[] },
   ): TrackedBrowserApproval {
     const isPackScoped = ownerKind === "pack" && Boolean(packScopeKey);
     const normalizedPackOwner = packScopeKey
@@ -201,6 +209,10 @@ export class BrowserOriginApprovalManager {
       ...(ownerKind ? { requestOwnerKind: ownerKind } : {}),
       ...(packScopeKey ? { packScopeKey } : {}),
       ...(componentAction ? { componentAction: { ...componentAction } } : {}),
+      ...(frameApproval ? {
+        embeddingOrigin: sanitizeBrowserOrigin(frameApproval.embeddingOrigin),
+        frameOrigins: frameApproval.frameOrigins.map(sanitizeBrowserOrigin),
+      } : {}),
       state: "pending",
       revision: 1,
       createdAt: timestamp,
@@ -265,6 +277,8 @@ export class BrowserOriginApprovalManager {
         ...(tracked.kind === "component-action" && tracked.componentAction
           ? { kind: "component-action", componentAction: tracked.componentAction }
           : {}),
+        ...(tracked.embeddingOrigin ? { embeddingOrigin: tracked.embeddingOrigin } : {}),
+        ...(tracked.frameOrigins ? { frameOrigins: [...tracked.frameOrigins] } : {}),
       });
     }
     return out;
@@ -345,6 +359,7 @@ export class BrowserOriginApprovalManager {
     ownerKind?: "pack" | "resource" | "reference",
     packScopeKey?: string,
     owner?: BrowserOwnerToken,
+    frameApproval?: { embeddingOrigin: string; frameOrigins: string[] },
   ): Promise<BrowserOriginApprovalResult> {
     if (signal?.aborted) {
       return Promise.resolve({ approved: false, reason: "request-ended" });
@@ -353,7 +368,9 @@ export class BrowserOriginApprovalManager {
       return Promise.resolve({ approved: false, reason: "ui-unavailable" });
     }
     const requestId = randomUUID();
-    this.trackRequest(requestId, window, "origin", origin, ownerKind, packScopeKey, owner);
+    this.trackRequest(
+      requestId, window, "origin", origin, ownerKind, packScopeKey, owner, undefined, frameApproval,
+    );
     return new Promise<BrowserOriginApprovalResult>((resolve) => {
       let settled = false;
       const finish = (result: BrowserOriginApprovalResult, notifyRenderer = true) => {
