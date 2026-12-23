@@ -151,8 +151,32 @@ function sourcePlugin(
   ]);
   let runtimePromise: Promise<Map<string, Uint8Array>> | undefined;
   const consumerExamples = componentExamplePaths;
-  const consumerMountBody = (renderExpression: string, componentIdExpression: string) => `
+  const consumerMountBody = (elementExpression: string, componentIdExpression: string) => `
   const root = createRoot(element);
+  // A render error closes the preview with its message instead of leaving a blank page.
+  class Boundary extends React.Component {
+    constructor(props) {
+      super(props);
+      this.state = { failed: false };
+    }
+    static getDerivedStateFromError() {
+      return { failed: true };
+    }
+    componentDidCatch(error) {
+      const detail = String((error && error.message) || error || "Unknown error").replace(/\\s+/g, " ").slice(0, 300);
+      bridge.emitEvent({
+        schemaVersion: 1, binding, kind: "closed",
+        reason: {
+          code: "preview-crash", severity: "error",
+          message: "The component failed to render: " + detail,
+          componentId: ${componentIdExpression}, path: null,
+        },
+      });
+    }
+    render() {
+      return this.state.failed ? null : this.props.children;
+    }
+  }
   let stopped = false;
   let sequence = 0;
   const unsubscribe = bridge.onCommand((command) => {
@@ -172,7 +196,7 @@ function sourcePlugin(
     unsubscribe();
     root.unmount();
   }
-  ${renderExpression}
+  root.render(React.createElement(Boundary, null, ${elementExpression}));
   bridge.emitEvent({
     schemaVersion: 1, binding, kind: "ready", componentId: ${componentIdExpression},
   });
@@ -187,9 +211,9 @@ function sourcePlugin(
     `export function mountPackConsumerExample(bridge, binding, _index, componentFixtures, profileId, stateId, componentId) {
   const element = document.getElementById("pack-preview-root");
   if (!element) throw new Error("The Pack preview root is missing.");${consumerMountBody(
-    `root.render(React.createElement(PackPreviewConsumerExample, {
+    `React.createElement(PackPreviewConsumerExample, {
     componentFixtures, profileId, stateId,
-  }));`,
+  })`,
     `typeof componentId === "string" && componentId.length > 0 ? componentId : ${JSON.stringify(template.patternId)}`,
   )}
 }`,
@@ -218,7 +242,7 @@ function sourcePlugin(
   if (!element) throw new Error("The Pack preview root is missing.");
   const Example = [${consumerExamples.map((_, index) => `ConsumerPreview${index}`).join(", ")}][index];
   if (!Example) throw new Error("The Pack consumer preview is missing.");${consumerMountBody(
-    "root.render(React.createElement(Example, { componentFixtures }));",
+    "React.createElement(Example, { componentFixtures })",
     JSON.stringify(component.componentId),
   )}
 }`,

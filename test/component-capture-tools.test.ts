@@ -1180,6 +1180,17 @@ test("preview structure avoids collisions between wrapper and explicit placement
   }, actual).status, "matched");
 });
 
+test("preview structure measures a placement wrapper whose component has no data-component-id", async () => {
+  const actual = await previewStructure(`<section id="grid" data-region-role="table" style="position:relative;height:200px">
+    <div data-pack-placement="grid-placement" data-pack-component="resource-grid"
+      style="position:absolute;left:20px;top:30px;width:300px;height:100px"><table><tr><td>Row</td></tr></table></div>
+  </section>`) as { placements: Array<Record<string, any>> };
+  const placement = actual.placements.find((item) => item.placementId === "grid-placement");
+  assert.equal(placement?.componentId, "resource-grid");
+  assert.equal(placement?.regionId, "grid");
+  assert.deepEqual(placement?.bounds, { x: 28, y: 38, width: 300, height: 100 });
+});
+
 test("preview structure marks the submit text action as primary regardless of DOM order", async () => {
   const actual = await previewStructure(`<main data-region-role="main">
     <button type="button">Cancel</button><button type="submit">Save</button>

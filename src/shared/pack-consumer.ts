@@ -328,13 +328,25 @@ function usesFixtureProp(component: PackComponentV1, files: PackCandidateOutputV
     /\bprops\.fixture\b/u.test(source);
 }
 
+function usesStateProp(component: PackComponentV1, files: PackCandidateOutputV1["files"]): boolean {
+  const source = files.find((file) => file.path === component.sourceEntry)?.content ?? "";
+  return /\bstate\s*[?:]/u.test(source) ||
+    /(?:\{[^}]*\bstate\b[^}]*\})\s*(?::[^=,)]+)?(?:[,)])/u.test(source) ||
+    /\bprops\.state\b/u.test(source);
+}
+
+/** The surface host renders a fixture component with { fixture, state }, so examples pass both. */
+function stateProp(component: PackComponentV1, files: PackCandidateOutputV1["files"]): string {
+  return usesStateProp(component, files) ? ` state={${JSON.stringify(component.initialState)}}` : "";
+}
+
 function consumerComponentProps(
   component: PackComponentV1,
   fixture: unknown,
   files: PackCandidateOutputV1["files"],
 ): string {
   return usesFixtureProp(component, files)
-    ? `fixture={${JSON.stringify(fixture)}}`
+    ? `fixture={${JSON.stringify(fixture)}}${stateProp(component, files)}`
     : `{...${JSON.stringify(fixture)}}`;
 }
 
@@ -630,20 +642,24 @@ export function buildPackConsumerKit(
               regionId: placement.regionId,
               exportName: exportId(component.componentId, "pack"),
             });
-            return `<div data-pack-placement=${JSON.stringify(placement.placementId)} ` +
+            return `<div className=${JSON.stringify(`pack-placement-${safeId(placement.placementId)}`)} ` +
+              `data-pack-placement=${JSON.stringify(placement.placementId)} ` +
               `data-pack-identity=${JSON.stringify(identity.identityId)} ` +
               `data-pack-component=${JSON.stringify(identity.componentId)} ` +
               `data-pack-export=${JSON.stringify(identity.exportName)} ` +
               `data-pack-region=${JSON.stringify(identity.regionId)}>` +
               `<${importNames[componentIndex]} ${usesFixtureProp(component, candidate.files)
-                ? `fixture={componentFixtures[${JSON.stringify(component.componentId)}] ?? (variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])})}`
+                ? `fixture={componentFixtures[${JSON.stringify(component.componentId)}] ?? (variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])})}${stateProp(component, candidate.files)}`
                 : `{...(componentFixtures[${JSON.stringify(component.componentId)}] ?? (variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])}))}`} />` +
               `</div>`;
           });
         const children = regionsByParent.get(region.regionId)?.map((child) =>
           renderRegion(child, `${indent}  `)) ?? [];
-        const content = [...children, ...placements].join("");
-        return `${indent}<section className=${JSON.stringify(`pack-region-${safeId(region.regionId)}`)} data-region=${JSON.stringify(region.regionId)}>{slots?.[${JSON.stringify(region.regionId)}] ?? ${content
+        // Placements come first, so child regions paint over a placement that fills the region.
+        const content = [...placements, ...children].join("");
+        return `${indent}<section className=${JSON.stringify(`pack-region-${safeId(region.regionId)}`)} ` +
+          `id=${JSON.stringify(region.regionId)} data-region=${JSON.stringify(region.regionId)} ` +
+          `data-region-role=${JSON.stringify(region.role)}>{slots?.[${JSON.stringify(region.regionId)}] ?? ${content
           ? `(<>${content}</>)`
           : "null"}}</section>`;
       };
@@ -698,16 +714,36 @@ export function buildPackConsumerKit(
       role: "style",
       content: [
         `[data-demo-pack="${scopeId}"][data-pattern="${pattern.patternId}"] { display: flex; flex-direction: column; }`,
-        ...pattern.layouts.flatMap((layout) => layout.regions.map((region) => {
-          const gaps = region.spacingTokenIds
-            .map((tokenId) => tokenRecords.find((token) => token.tokenId === tokenId))
-            .filter((token): token is NonNullable<typeof token> => token !== undefined);
-          return `[data-demo-pack="${scopeId}"][data-pattern="${pattern.patternId}"] ` +
-            `[data-layout=${JSON.stringify(`${layout.profileId}::${layout.stateId}`)}] ` +
-            `.pack-region-${safeId(region.regionId)} { ${gaps.length
-            ? `display: flex; gap: var(${gaps[0]!.cssProperty});`
-            : ""} }`;
-        })),
+        // Each region and placement keeps the captured box, relative to its parent region.
+        ...pattern.layouts.flatMap((layout) => {
+          const scope = `[data-demo-pack="${scopeId}"][data-pattern="${pattern.patternId}"] ` +
+            `[data-layout=${JSON.stringify(`${layout.profileId}::${layout.stateId}`)}]`;
+          const px = (value: number) => `${Math.round(value * 100) / 100}px`;
+          const regionById = new Map(layout.regions.map((region) => [region.regionId, region]));
+          const box = (bounds: { x: number; y: number; width: number; height: number },
+            parent: { x: number; y: number } | undefined) =>
+            `position: absolute; box-sizing: border-box; left: ${px(bounds.x - (parent?.x ?? 0))}; ` +
+            `top: ${px(bounds.y - (parent?.y ?? 0))}; width: ${px(bounds.width)}; height: ${px(bounds.height)};`;
+          const extent = [...layout.regions, ...layout.placements].reduce((size, item) => ({
+            width: Math.max(size.width, item.bounds.x + item.bounds.width),
+            height: Math.max(size.height, item.bounds.y + item.bounds.height),
+          }), { width: 0, height: 0 });
+          return [
+            `${scope} { position: relative; width: ${px(extent.width)}; height: ${px(extent.height)}; }`,
+            ...layout.regions.map((region) => {
+              const gaps = region.spacingTokenIds
+                .map((tokenId) => tokenRecords.find((token) => token.tokenId === tokenId))
+                .filter((token): token is NonNullable<typeof token> => token !== undefined);
+              const parent = region.parentRegionId ? regionById.get(region.parentRegionId)?.bounds : undefined;
+              return `${scope} .pack-region-${safeId(region.regionId)} { ${box(region.bounds, parent)}${gaps.length
+                ? ` display: flex; gap: var(${gaps[0]!.cssProperty});`
+                : ""} }`;
+            }),
+            ...layout.placements.map((placement) =>
+              `${scope} .pack-placement-${safeId(placement.placementId)} { ${
+                box(placement.bounds, regionById.get(placement.regionId)?.bounds)} }`),
+          ];
+        }),
       ].join("\n"),
     });
     files.push({

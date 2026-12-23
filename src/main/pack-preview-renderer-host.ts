@@ -409,10 +409,16 @@ export const previewStructureScript = `(() => {
         element.closest("[data-pack-placement][data-pack-component]") === wrapper &&
         element.getAttribute("data-component-id") === componentId);
     if (target) wrapperTargets.set(target, wrapper);
+    // A component without its own data-component-id is measured by its placement wrapper.
+    else wrapperTargets.set(wrapper, wrapper);
   }
-  const placementElements = Array.from(document.querySelectorAll(
+  const placementElements = [...Array.from(wrapperTargets.keys()).filter((element) =>
+    !element.matches("[data-component-id], [data-demo-target], button, [role='button'], input, select, textarea, [contenteditable]")),
+  ...Array.from(document.querySelectorAll(
     "[data-component-id], [data-demo-target], button, [role='button'], input, select, textarea, [contenteditable]",
-  )).filter(visible).slice(0, 96);
+  ))].filter(visible)
+    .sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
+    .slice(0, 96);
   const usedPlacementIds = new Set();
   const placementIds = new Map();
   const placements = placementElements.map((element, index) => {
@@ -429,6 +435,7 @@ export const previewStructureScript = `(() => {
     return {
       placementId,
       componentId: element.getAttribute("data-component-id") ||
+        (wrapper === element ? element.getAttribute("data-pack-component") : null) ||
         element.getAttribute("data-demo-target") || element.localName,
       regionId: owner(element),
       order: index,
@@ -697,6 +704,14 @@ export class PackPreviewRendererHost {
         if (!await framed) {
           throw new PackPreviewRendererHostError("The Pack preview has no rendered component to compare.");
         }
+      } else {
+        // Source pages are measured from the viewport origin, so the preview page has no body margin.
+        framed = execute(`(() => {
+          window.__packCompareFrame = [document.body.getAttribute("style")];
+          document.body.style.setProperty("margin", "0", "important");
+          return true;
+        })()`).then((value) => value === true);
+        await framed;
       }
       // Hidden views can suspend animation frames. Flush layout and let capturePage request the paint.
       if (active.layout.visible) {

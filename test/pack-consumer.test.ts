@@ -304,6 +304,26 @@ test("empty template regions emit no literal null text", () => {
   assert.match(source, /\?\? null/u);
 });
 
+test("examples and templates pass initialState to a component that reads a state prop", () => {
+  const { candidate } = consumerCandidate();
+  const component = candidate.components[0]!;
+  component.initialState = { selection: "recent" };
+  candidate.files.find((file) => file.path === component.sourceEntry)!.content =
+    "export default function Tabs({ fixture, state }: { fixture: { label: string }; state: { selection: string } }) {" +
+    " return <main>{fixture.label}{state.selection}</main>; }";
+  const { files, manifest } = buildPackConsumerKit(candidate);
+  const example = files.find((file) => file.path === manifest.components![0]!.examplePath)!.content;
+  const template = files.find((file) => file.path === manifest.templates![0]!.sourcePath)!.content;
+  assert.match(example, /state=\{\{"selection":"recent"\}\}/u);
+  assert.match(template, /state=\{\{"selection":"recent"\}\}/u);
+
+  candidate.files.find((file) => file.path === component.sourceEntry)!.content =
+    "export default function Tabs({ fixture }: { fixture: { label: string } }) { return <main>{fixture.label}</main>; }";
+  const plain = buildPackConsumerKit(candidate);
+  assert.doesNotMatch(plain.files.find((file) =>
+    file.path === plain.manifest.templates![0]!.sourcePath)!.content, /state=\{/u);
+});
+
 test("checks new offline composition separately from capture fidelity", () => {
   const { candidate } = consumerCandidate();
   const { manifest } = buildPackConsumerKit(candidate);
@@ -561,7 +581,13 @@ test("builds and mounts a multi-component saved page layout with supplied captur
   assert.doesNotMatch(new TextDecoder().decode(overviewCss), /header\s*\{[^}]*display/u);
   assert.match(new TextDecoder().decode(patternCss), /header\s*\{[^}]*display/u);
   assert.match(new TextDecoder().decode(patternCss),
-    /data-layout="desktop-light::page-expanded"\]\s+\.pack-region-content\{display:flex;gap:/u);
+    /data-layout="desktop-light::page-expanded"\]\s+\.pack-region-content\{position:absolute;[^}]*top:64px;width:1280px;height:736px;display:flex;gap:/u);
+  assert.match(new TextDecoder().decode(patternCss),
+    /data-layout="desktop-light::page-expanded"\]\s+\.pack-placement-content-placement\{position:absolute;[^}]*left:48px;top:16px;/u);
+  const templateSource = outcome.draftPackage.files.find((file) =>
+    file.path === "consumer/templates/resource-list-template.tsx")?.bytes ?? new Uint8Array();
+  assert.match(new TextDecoder().decode(templateSource),
+    /<section className="pack-region-content" id="content" data-region="content" data-region-role="[^"]+">/u);
   const virtualRoot = path.resolve(".pack-consumer-typecheck");
   const normalized = (fileName: string) => fileName.replaceAll("\\", "/");
   const typeFiles = new Map<string, string>();
