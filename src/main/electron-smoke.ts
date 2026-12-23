@@ -984,6 +984,10 @@ export async function runElectronSmoke(
     "return window.demoCreator.getWindowState();"
   );
   assert.equal(initialWindowState.maximized, false);
+  window.focus();
+  window.webContents.focus();
+  await waitForNative(() => window.isFocused(), "focused window before frame hit testing");
+  await delay(50);
   assert.deepEqual(await evaluate(window, `return [...document.querySelectorAll(".window-controls button")].map((button) => {
     const rect = button.getBoundingClientRect();
     const icon = button.querySelector("svg");
