@@ -338,6 +338,12 @@ interface PackPreviewWebContentsPort {
     rect?: { x: number; y: number; width: number; height: number },
     opts?: { stayHidden?: boolean },
   ): Promise<{ toPNG(): Buffer }>;
+  debugger?: {
+    isAttached(): boolean;
+    attach(version?: string): void;
+    detach(): void;
+    sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<{ data?: string }>;
+  };
 }
 
 interface PackPreviewWebContentsViewPort {
@@ -705,6 +711,27 @@ export class PackPreviewRendererHost {
         contents.capturePage.call(contents, undefined, { stayHidden: true }),
       );
       let png: Uint8Array = new Uint8Array(image.toPNG());
+      if (png.byteLength < 24 && contents.debugger) {
+        const protocol = contents.debugger;
+        const attached = protocol.isAttached();
+        try {
+          if (!attached) protocol.attach("1.3");
+          const captured = await this.rendererCall(active, protocol.sendCommand(
+            "Page.captureScreenshot",
+            {
+              format: "png",
+              fromSurface: true,
+              captureBeyondViewport: true,
+              clip: { x: 0, y: 0, width, height, scale: 1 },
+            },
+          ));
+          if (captured.data) png = Uint8Array.from(Buffer.from(captured.data, "base64"));
+        } catch {
+          // Keep the native capture error below when the fallback cannot read the hidden frame.
+        } finally {
+          if (!attached && protocol.isAttached()) protocol.detach();
+        }
+      }
       if (png.byteLength < 24) throw new PackPreviewRendererHostError("The Pack preview screenshot is empty.");
       const pixelRatio = new DataView(png.buffer, png.byteOffset, png.byteLength).getUint32(16, false) / cssWidth;
       if (target.crop === "frame") {

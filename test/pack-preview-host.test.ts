@@ -678,6 +678,44 @@ test("viewport screenshot capture keeps the embedded preview hidden", async () =
   await handle.close();
 });
 
+test("viewport screenshot falls back to CDP when hidden native capture is empty", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  const view = harness.windows[0]!;
+  view.webContents.emit("did-finish-load");
+  emitReady(view, handle.binding);
+  Object.assign(view.webContents.mainFrame, {
+    executeJavaScript: async () => null,
+  });
+  const png = Buffer.alloc(24);
+  png.writeUInt32BE(320, 16);
+  png.writeUInt32BE(200, 20);
+  let attached = false;
+  Object.assign(view.webContents, {
+    capturePage: async () => ({ toPNG: () => Buffer.alloc(0) }),
+    debugger: {
+      isAttached: () => attached,
+      attach: () => { attached = true; },
+      detach: () => { attached = false; },
+      sendCommand: async (method: string, params: Record<string, unknown>) => {
+        assert.equal(method, "Page.captureScreenshot");
+        assert.deepEqual(params.clip, { x: 0, y: 0, width: 320, height: 200, scale: 1 });
+        return { data: png.toString("base64") };
+      },
+    },
+  });
+
+  const result = await harness.host.captureAtViewport(handle.binding, {
+    cssWidth: 320,
+    cssHeight: 200,
+    crop: "viewport",
+  });
+  assert.equal(result.pixelRatio, 1);
+  assert.equal(attached, false);
+  assert.equal(view.visible, false);
+  await handle.close();
+});
+
 function readyHiddenPreviewWithStuckRenderer(harness: ReturnType<typeof makeHarness>, handle: { binding: PackPreviewBindingV1 }) {
   const view = harness.windows[0]!;
   view.webContents.emit("did-finish-load");

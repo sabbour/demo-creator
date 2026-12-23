@@ -1205,6 +1205,39 @@ test("an empty Component Pack draft saves, reports the save, and the build gate 
     /Save a Component Pack coverage plan first/u);
 });
 
+test("restored selected evidence remains linkable before a new candidate is saved", async () => {
+  const receipt = makeReceipt();
+  const workspace = makeWorkspace([receipt]);
+  const candidate = makeCandidate(workspace);
+  candidate.selectedEvidenceIds = [receipt.evidenceId];
+  candidate.components[0]!.evidenceIds = [receipt.evidenceId];
+  const bytes = new Uint8Array(evidenceBytes());
+  const service = new PackCreatorService(workspace, {
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async () => { throw new Error("Not used."); },
+    },
+    evidenceReader: {
+      async read() { throw new Error("Not used."); },
+    },
+    store: { async saveDraft() {} } as unknown as PackStore,
+  }, null, true, [{
+    receipt,
+    bytes,
+    mimeType: "image/png",
+  }]);
+
+  const replaced = service.replaceCandidate(candidate, makeBinding(workspace));
+  assert.deepEqual(
+    replaced.candidate?.output.components[0]?.evidenceIds,
+    [receipt.evidenceId],
+  );
+  assert.deepEqual(
+    replaced.candidate?.output.selectedEvidenceIds,
+    [receipt.evidenceId],
+  );
+});
+
 test("fidelity reuse keeps only cases whose comparison inputs are unchanged", async () => {
   const { componentFidelityInputKey } = await import("../src/shared/pack-component-coverage.js");
   const { openFidelityCases } = await import("../src/main/pack-creator-workspace.js");

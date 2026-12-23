@@ -803,6 +803,7 @@ export class PackCreatorService {
     private readonly dependencies: PackCreatorServiceDependencies,
     initialDraftPackage: PackDraftPackageV1 | null = null,
     initiallySaved = true,
+    initialEvidence: readonly PreparedPackEvidenceV1[] = [],
   ) {
     this.sha256 = dependencies.sha256 ?? hash;
     this.snapshot = validatePackWorkspaceSnapshot(initialSnapshot, this.sha256);
@@ -822,6 +823,14 @@ export class PackCreatorService {
     }
     if (initialDraftPackage) this.evidenceMaterials =
       this.packageEvidence(initialDraftPackage, initialSnapshot.selectedEvidence);
+    for (const prepared of initialEvidence) {
+      this.evidenceMaterials.set(prepared.receipt.evidenceId, {
+        receipt: structuredClone(prepared.receipt),
+        bytes: new Uint8Array(prepared.bytes),
+        mimeType: prepared.mimeType,
+        ...(prepared.licenseBytes ? { licenseBytes: new Uint8Array(prepared.licenseBytes) } : {}),
+      });
+    }
   }
 
   currentSnapshot(): PackWorkspaceSnapshotV1 {

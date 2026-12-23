@@ -3936,7 +3936,15 @@ export class PackCreatorWorkspaceService {
           }
         }
         if (loaded.evidence?.length) evidenceStore.restoreEvidence(loaded.evidence);
-        return this.attach(window, loaded.snapshot, loaded.draftPackage, evidenceStore);
+        return this.attach(
+          window,
+          loaded.snapshot,
+          loaded.draftPackage,
+          evidenceStore,
+          true,
+          true,
+          loaded.evidence ?? [],
+        );
       } catch (error) {
         evidenceStore.clear();
         throw error;
@@ -11787,6 +11795,7 @@ export class PackCreatorWorkspaceService {
     evidenceStore: PackCreatorEvidenceStore,
     publishInitial = true,
     saved = true,
+    initialEvidence: readonly PreparedPackEvidenceV1[] = [],
   ): PackWorkspaceSnapshotV1 {
     this.clearPackChatToolStatus(window);
     if (this.workspacesById.has(snapshot.workspaceId)) {
@@ -11803,7 +11812,7 @@ export class PackCreatorWorkspaceService {
       ...(this.options.consumerCheckAdapter ? {
         consumerCheckAdapter: this.options.consumerCheckAdapter,
       } : {}),
-    }, draftPackage, saved);
+    }, draftPackage, saved, initialEvidence);
     const unsubscribeSnapshot = service.onSnapshot((next) => {
       const activeChat = this.activePackChatRequests.get(window);
       if (activeChat?.workspace.kind === "component" &&
