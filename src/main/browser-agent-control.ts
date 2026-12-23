@@ -863,6 +863,7 @@ export class BrowserAgentControl {
     browserId: string;
   }>();
   private readonly viewports = new Map<string, BrowserViewport>();
+  private savedEvidenceQueue: Promise<void> = Promise.resolve();
   private readonly cdpViewportOverridePages = new WeakSet<Page>();
   private readonly approvedOriginsBySession = new Map<string, Set<string>>();
   private readonly approvedAssetOriginsByScope = new Map<string, Set<string>>();
@@ -8380,12 +8381,17 @@ export class BrowserAgentControl {
           definition.description,
           definition.properties,
           async (args, invocation) => {
-            const result = await runToolWithDeadline(
+            // Comparisons share one preview and run in order. Start each deadline only
+            // when the earlier comparisons finish, so parallel calls do not time out in the queue.
+            const previous = this.savedEvidenceQueue;
+            const run = previous.then(() => runToolWithDeadline(
               definition.name,
               mergeAbortSignals(this.options.getRequestSignal?.(), invocation?.signal),
               browserToolExecutionTimeoutMs(definition.name),
               () => definition.runSaved(args),
-            );
+            ));
+            this.savedEvidenceQueue = run.then(() => undefined, () => undefined);
+            const result = await run;
             if (!("overlayPng" in result)) return JSON.stringify(result);
             const { overlayPng: _overlayPng, ...summary } = result;
             return JSON.stringify(summary);

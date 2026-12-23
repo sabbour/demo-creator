@@ -992,7 +992,9 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
   for (const component of output.components) {
     for (const profile of output.compatibility.renderProfiles) {
       for (const state of component.supportedStates) {
-        const receipt = accepted.find((item) => {
+        // The component's own evidence order is the agent's choice, so its first match is the default.
+        const matches = component.evidenceIds.flatMap((evidenceId) =>
+          accepted.filter((item) => item.evidenceId === evidenceId)).filter((item) => {
           const capture = item.provenance && item.provenance.kind !== "accepted-pack"
             ? item.provenance.captureContext
             : undefined;
@@ -1001,14 +1003,16 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
             item.renderProfile?.profileId === profile.profileId && capture !== undefined &&
             (capture.stateId ?? "default") === state.stateId;
         });
-        if (!receipt) {
-          cases.withoutEvidence++;
-          continue;
-        }
         const existing = (start.fidelity ?? []).find((item) =>
           item.componentId === component.componentId &&
           item.profileId === profile.profileId &&
           item.stateId === state.stateId);
+        // Re-run a recorded case with the evidence that the agent compared, not another linked capture.
+        const receipt = matches.find((item) => item.evidenceId === existing?.evidenceId) ?? matches[0];
+        if (!receipt) {
+          cases.withoutEvidence++;
+          continue;
+        }
         if (recorded.has(`${component.componentId}\0${profile.profileId}\0${state.stateId}`) &&
             existing && existing.inputKey === componentFidelityInputKey(start, {
               componentId: component.componentId,

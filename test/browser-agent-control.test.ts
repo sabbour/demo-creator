@@ -10809,6 +10809,7 @@ test("saved screenshot comparisons run without a shared page while live reads st
   const invocationController = new AbortController();
   holdComparison = true;
   const pending = runWith(component, invocationController.signal);
+  await new Promise((resolve) => setTimeout(resolve, 0));
   invocationController.abort();
   assert.deepEqual(await pending, cancelled);
   holdComparison = false;
@@ -10818,4 +10819,31 @@ test("saved screenshot comparisons run without a shared page while live reads st
   assert.match(stale.textResultForLlm, /owner changed/u);
   assert.equal(compared.length, 3);
   assert.equal(connects, 0);
+});
+
+test("parallel saved screenshot comparisons start one at a time", async () => {
+  const owner = { kind: "pack" as const, id: "queued-compare", generation: 1 };
+  const started: string[] = [];
+  let releaseFirst = () => {};
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([makePage().page]).browser,
+    compareComponentScreenshots: async (args) => {
+      started.push(args.evidenceId);
+      if (args.evidenceId === "first") await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      return { status: "matched", differingPixelRatio: 0 } as never;
+    },
+  });
+  const tool = control.packTools(owner).find((item) => item.name === "browser_compare_component_screenshots")!;
+  const run = (evidenceId: string) => (tool.handler as (args: unknown) => Promise<unknown>)(
+    { evidenceId, componentId: "c", profileId: "desktop", stateId: "default" });
+  const first = run("first");
+  const second = run("second");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(started, ["first"]);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(started, ["first", "second"]);
 });

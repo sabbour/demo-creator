@@ -1415,6 +1415,18 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     componentId: "overview", ...patterns[0]!.evidence[0]!, previewPng: sources.get("evidence-primary")!, comparison,
   });
   assert.deepEqual(openFidelityCases(first).componentCases, [], "a recorded case is not compared again");
+  const withCrop = structuredClone(first);
+  const fullPage = withCrop.selectedEvidence.find((item) => item.evidenceId === overview.evidenceIds[0])!;
+  withCrop.selectedEvidence.push({ ...fullPage, evidenceId: "evidence-crop" });
+  withCrop.candidate!.output.components[0]!.evidenceIds.push("evidence-crop");
+  withCrop.fidelity![0]!.evidenceId = "evidence-crop";
+  assert.deepEqual(openFidelityCases(withCrop).componentCases.map((item) => item.evidenceId), ["evidence-crop"],
+    "a recorded case is compared again with the evidence of its recorded result");
+  withCrop.fidelity = [];
+  const linked = withCrop.candidate!.output.components[0]!.evidenceIds;
+  linked.unshift(linked.pop()!);
+  assert.equal(openFidelityCases(withCrop).componentCases[0]?.evidenceId, "evidence-crop",
+    "without a recorded result, the component's first linked evidence is compared");
   let snapshot = first;
   for (const pattern of patterns) {
     for (const example of pattern.evidence) {
