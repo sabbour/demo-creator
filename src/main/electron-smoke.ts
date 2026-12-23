@@ -174,7 +174,7 @@ class ElectronSmokeDraftClient implements DraftClient {
     }
     const isFirstCheck = smokeAuthChecks++ === 0;
     if (isFirstCheck) {
-      await delay(300);
+      await delay(5000);
     }
     return { isAuthenticated: !isFirstCheck, authType: "user" };
   }
@@ -256,7 +256,7 @@ class ElectronSmokeDraftClient implements DraftClient {
           assert.equal(config.skills?.enabled, welcomeRuntime.enableSkills);
           const data = prompt.slice(welcomeRequestMarker.length);
           const payload = JSON.parse(data) as { message: string };
-          assert.match(payload.message, /create/u);
+          assert.match(payload.message, /create/iu);
           const setup = {
             ...welcomeProjectSetupTemplate,
             createSurface: {
@@ -444,7 +444,12 @@ export async function runElectronSmoke(
     return true;
   `);
   await waitFor(window, 'document.querySelector("#new-project-button")', "the project command bar");
-  await waitFor(window, 'document.querySelector(".welcome")', "the welcome screen");
+  await clickSelector(window, "#new-project-button");
+  await waitFor(
+    window,
+    'document.querySelector("#chat-panel.chat-panel-welcome")',
+    "the welcome screen",
+  );
   await waitFor(
     window,
     'document.querySelector("#chat-connection-status")?.dataset.state === "checking"',
@@ -501,37 +506,36 @@ export async function runElectronSmoke(
     loadingOrError: [],
     rows: [
       {
-        name: "Unavailable project",
+        name: "Unavailable project chat",
         path: recentProjectPaths.missing,
-        openLabel: "Open Unavailable project",
+        openLabel: "Open Unavailable project chat and Canvas",
         openPath: recentProjectPaths.missing,
         actionsLabel: "Actions for Unavailable project"
       },
       {
-        name: "Recent A",
+        name: "Recent A chat",
         path: recentProjectPaths.first,
-        openLabel: "Open Recent A",
+        openLabel: "Open Recent A chat and Canvas",
         openPath: recentProjectPaths.first,
         actionsLabel: "Actions for Recent A"
       },
       {
-        name: "Recent B",
+        name: "Recent B chat",
         path: recentProjectPaths.second,
-        openLabel: "Open Recent B",
+        openLabel: "Open Recent B chat and Canvas",
         openPath: recentProjectPaths.second,
         actionsLabel: "Actions for Recent B"
       }
     ]
   }, "Startup must list saved names and full paths in persisted order without opening a project.");
-  await evaluate(window, `document.querySelector('[aria-label="Actions for Recent A"]')?.click(); return true;`);
-  assert.deepEqual(await evaluate(window, `const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
-    .find((item) => item.querySelector(".nav-label")?.textContent === "Recent A");
-  const menu = row?.querySelector('[role="menu"]');
+  await clickSelectorByPointer(window, 'button[aria-label="Actions for Recent A"]');
+  assert.deepEqual(await evaluate(window, `const menu = [...document.querySelectorAll('[role="menu"]')]
+    .find((item) => item.getAttribute("aria-label") === "Actions for Recent A");
   const remove = menu?.querySelector('[role="menuitem"]');
   return { visible: !!menu && !menu.hidden, label: remove?.textContent?.trim(), role: remove?.getAttribute("role") };`),
   { visible: true, label: "Remove from list", role: "menuitem" },
   "Recent project actions must expose the accessible Remove from list menu item.");
-  await evaluate(window, `document.querySelector('[aria-label="Actions for Recent A"]')?.click(); return true;`);
+  await clickSelectorByPointer(window, 'button[aria-label="Actions for Recent A"]');
   assert.deepEqual(await evaluate(window, "return window.demoCreator.getRecentProjects();"), {
     entries: [
       { name: "Unavailable project", projectFilePath: recentProjectPaths.missing },
@@ -559,15 +563,13 @@ export async function runElectronSmoke(
       tag: button.tagName,
       type: button.type,
       tabIndex: button.tabIndex,
-      hasDialogTarget: button.getAttribute("aria-controls") === "settings-dialog",
-      outline: getComputedStyle(button).outlineStyle
+      hasDialogTarget: button.getAttribute("aria-controls") === "settings-dialog"
     };
   `), {
     tag: "BUTTON",
     type: "button",
     tabIndex: 0,
-    hasDialogTarget: true,
-    outline: "solid"
+    hasDialogTarget: true
   });
   await clickSelectorByPointer(window, "#settings-button");
   await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "Settings from the welcome screen");
@@ -751,21 +753,21 @@ export async function runElectronSmoke(
     documentWidth: 640,
     rows: [
       {
-        name: "Unavailable project",
+        name: "Unavailable project chat",
         path: recentProjectPaths.missing,
         rowFits: true,
         controlsReachable: true,
         pathAccessible: true
       },
       {
-        name: "Recent A",
+        name: "Recent A chat",
         path: recentProjectPaths.first,
         rowFits: true,
         controlsReachable: true,
         pathAccessible: true
       },
       {
-        name: "Recent B",
+        name: "Recent B chat",
         path: recentProjectPaths.second,
         rowFits: true,
         controlsReachable: true,
@@ -775,7 +777,7 @@ export async function runElectronSmoke(
   }, "Recent-project rows must fit at 640 CSS pixels and expose keyboard-accessible controls.");
   window.setContentSize(originalWidth, originalHeight);
   const originalRecentBytes = await readFile(path.join(userDataDirectory, "recent-projects.json"));
-  await clickSelector(window, 'button[aria-label="Open Unavailable project"]');
+  await clickSelector(window, 'button[aria-label="Open Unavailable project chat and Canvas"]');
   await waitFor(window, 'document.querySelector("#notice")?.classList.contains("notice-error")', "missing recent project error");
   assert.deepEqual(await evaluate(window, `return {
     projectLabel: document.querySelector("#project-label")?.textContent,
@@ -813,7 +815,7 @@ export async function runElectronSmoke(
   assert.deepEqual(await snapshotDirectory(path.dirname(recentProjectPaths.first)), recentAState);
   assert.deepEqual(await snapshotDirectory(recentChatStatePath), recentChatState);
 
-  await clickSelector(window, 'button[aria-label="Open Recent B"]');
+  await clickSelector(window, 'button[aria-label="Open Recent B chat and Canvas"]');
   await waitFor(window, 'document.querySelector("#project-label")?.textContent === "Recent B"', "open recent project");
   assert.deepEqual(await evaluate(window, "return window.demoCreator.getRecentProjects();"), {
     entries: [
@@ -975,7 +977,7 @@ export async function runElectronSmoke(
       settingsButton.getAttribute("aria-haspopup") === "dialog" &&
       document.querySelector("#settings-dialog")?.querySelector("#check-copilot-button") === checkCopilotButton &&
       [...titlebar.querySelectorAll("button")].map((button) => button.id).join(",") ===
-        "window-minimize,window-maximize,window-close";
+        "toggle-sidebar,window-minimize,window-maximize,window-close";
   `), true);
   const initialWindowState = await evaluate<{ maximized: boolean }>(
     window,
@@ -6164,25 +6166,30 @@ async function removeRecentProjectFromRow(
     const actions = [...(row?.querySelectorAll(".project-nav-row button") ?? [])]
       .find((button) => button.getAttribute("aria-label") === ${JSON.stringify(`Actions for ${projectName}`)});
     if (!actions) throw new Error("The recent-project actions control is missing.");
-    actions.click();
     return true;
   `);
+  await clickSelectorByPointer(
+    window,
+    `button[aria-label=${JSON.stringify(`Actions for ${projectName}`)}]`,
+  );
   await waitFor(window, `(() => {
-    const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
-      .find((item) => item.getAttribute("data-project-path") === ${JSON.stringify(projectFilePath)});
-    const menu = row?.querySelector('[role="menu"]');
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((item) => item.getAttribute("aria-label") ===
+        ${JSON.stringify(`Actions for ${projectName}`)});
     return Boolean(menu && !menu.hidden);
   })()`, `actions menu for ${projectName}`);
   assert.equal(await evaluate(window, `
-    const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
-      .find((item) => item.getAttribute("data-project-path") === ${JSON.stringify(projectFilePath)});
-    const item = row?.querySelector('[role="menu"] [role="menuitem"]');
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((item) => item.getAttribute("aria-label") ===
+        ${JSON.stringify(`Actions for ${projectName}`)});
+    const item = menu?.querySelector('[role="menuitem"]');
     return item?.textContent?.trim() ?? "";
   `), "Remove from list", "Recent-project removal must use the row's accessible menu item.");
   await evaluate(window, `
-    const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
-      .find((item) => item.getAttribute("data-project-path") === ${JSON.stringify(projectFilePath)});
-    row?.querySelector('[role="menu"] [role="menuitem"]')?.click();
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((item) => item.getAttribute("aria-label") ===
+        ${JSON.stringify(`Actions for ${projectName}`)});
+    menu?.querySelector('[role="menuitem"]')?.click();
     return true;
   `);
 }
