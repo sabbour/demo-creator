@@ -5088,7 +5088,6 @@ async function copyActiveScriptForReview(edition: Edition): Promise<void> {
 }
 
 function setNotice(text: string, isError = false): void {
-  console.info("[DIAGNOTICE]", text);
   notice.replaceChildren();
   notice.textContent = rendererErrorText(text, "");
   notice.classList.toggle("notice-error", isError);
@@ -25455,7 +25454,6 @@ async function handleWindowCloseRequest(): Promise<void> {
     return;
   }
   closeRequestActive = true;
-  console.info("[DIAGCLOSE] start", { pack: Boolean(packScreen), action: Boolean(actionFormDraft), chatBusy, welcomeRequestActive, welcomeStopping, generating, imageMarkupOpen, activeSave: Boolean(activeSave) });
   try {
     if (packScreen && !await closePackWorkspace(true)) {
       await window.demoCreator.resolveWindowClose(false);

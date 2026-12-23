@@ -3677,8 +3677,22 @@ export async function runElectronProjectCreationSmoke(
     "created Project reopen",
   );
   assert.equal(await readProject(createdPath).then((project) => project.id), created.id);
+  await clickSelector(window, `#nav-edition-${created.defaultEditionId}`);
+  await waitFor(window, 'document.querySelector("#add-cue-button")', "Default edition story editor");
+  await clickSelector(window, "#add-cue-button");
+  await waitFor(window, 'document.querySelectorAll(\'textarea[placeholder="What should the audience hear?"]\').length === 1', "created Project cue");
+  await setInput(window, 'textarea[placeholder="What should the audience hear?"]', 0, "Created Project narration.");
+  await clickButton(window, "Add action");
+  await waitFor(window, 'document.querySelectorAll(\'textarea[id^="action-summary-"]\').length === 1', "created Project action");
+  await setInput(window, 'textarea[id^="action-summary-"]', 0, "Created Project action.");
+  await clickButton(window, "Save action");
+  await save(window);
+  const savedStory = findEdition(await readProject(createdPath), "Default").story;
+  assert.deepEqual(savedStory.cues.map((cue) => cue.narration), ["Created Project narration."]);
+  assert.deepEqual(savedStory.cues[0]?.actions.map((action) => action.summary), ["Created Project action."]);
   await captureSmokeScreenshot(window, "project-creation-only.png");
   console.log("[electron-smoke] Project setup approval persisted and reopened through the real UI");
+  console.log("[electron-smoke] Story cue and action saved to the created Project");
 }
 
 export async function runElectronCloseSmoke(
@@ -4252,6 +4266,12 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
   console.log(`[electron-smoke] Edition action widths: ${JSON.stringify(actionLayouts)}`);
   window.setContentSize(1280, 900);
   if (process.env.DEMO_CREATOR_SMOKE_PROJECT_STORYBOARD_ONLY === "true") {
+    await evaluate(window, `
+      [...document.querySelectorAll(".edition-document .action-form-controls button")]
+        .find((button) => button.textContent?.trim() === "Cancel")?.click();
+      return true;
+    `);
+    await waitFor(window, '!document.querySelector(".edition-document .action-form-controls")', "action form cancellation");
     console.log("[electron-smoke] Project storyboard layout and cue navigation passed");
     return;
   }
