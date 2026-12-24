@@ -1044,8 +1044,10 @@ export class PackStore {
           (result.differingPixelRatio === null || result.differingPixelRatio > result.threshold)) {
         throw new Error("A Pack fidelity result exceeds its Matched threshold.");
       }
+      // A failed text check fails the case even when the pixel difference is within the limit.
       if (result.status === "differences-found" &&
-          (result.differingPixelRatio === null || result.differingPixelRatio <= result.threshold)) {
+          (result.differingPixelRatio === null || result.differingPixelRatio <= result.threshold) &&
+          !result.reason?.includes("The text check found")) {
         throw new Error("A Pack fidelity result does not contain a measured difference.");
       }
     }

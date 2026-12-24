@@ -1006,6 +1006,31 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     "passing",
   );
   assert.ok(loaded?.draftPackage?.files.some((file) => file.path === "checks/fidelity.json"));
+  const textFailed = await service.recordFidelityComparison(makeBinding(confirmed), {
+    evidenceId: receipt.evidenceId,
+    componentId: "overview",
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array(png),
+    comparison: {
+      status: "differences-found",
+      threshold: 0.05,
+      colorThreshold: 0.1,
+      width: 1,
+      height: 1,
+      comparedPixels: 1,
+      differingPixels: 0,
+      differingPixelRatio: 0,
+      maskedPixels: 0,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      gap: "The text check found 1 difference: \"Name\" is missing.",
+      overlayPng: null,
+    },
+  });
+  await service.saveDraft(makeBinding(textFailed));
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.fidelity?.[0]?.status,
+    "differences-found", "a text-check failure within the pixel limit is saved");
 });
 
 test("reopening a saved screenshot capture restores its source receipt and packaged bytes", async () => {
