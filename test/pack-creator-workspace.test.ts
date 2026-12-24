@@ -2266,6 +2266,31 @@ test("production page-pattern comparison opens and compares a multi-component fu
     ["details", "overview"]);
 });
 
+test("element comparison crops the preview frame to the part of the element that the source viewport shows", async () => {
+  const harness = createHarness(async () => null);
+  const outer = harness.service as unknown as {
+    options: { capturePreviewAt: (...args: unknown[]) => Promise<unknown> };
+    alignedComparisonImages: (...args: unknown[]) => Promise<{ source: Uint8Array; preview: Uint8Array }>;
+  };
+  // The element is 4 x 10 CSS px at (2, 3); the viewport shows only its top 4 rows.
+  const frame = new Uint8Array(4 * 10 * 4);
+  for (let row = 0; row < 10; row++) {
+    for (let x = 0; x < 4; x++) frame.set([row * 20, 0, 0, 255], (row * 4 + x) * 4);
+  }
+  outer.options.capturePreviewAt = async () => ({ png: encodeRgbaPng(4, 10, frame), pixelRatio: 1 });
+  const source = encodeRgbaPng(4, 4, frame.subarray(0, 4 * 4 * 4));
+  const aligned = await outer.alignedComparisonImages({}, {
+    captureGeometry: {
+      cssWidth: 20, cssHeight: 7, pixelRatio: 1,
+      crop: { x: 2, y: 3, width: 4, height: 4 },
+      element: { x: 2, y: 3, width: 4, height: 10 },
+    },
+  }, source, {});
+  const preview = decodeRgbaPng(aligned.preview);
+  assert.deepEqual([preview.width, preview.height], [4, 4]);
+  assert.deepEqual(aligned.preview, aligned.source);
+});
+
 test("page comparison never resolves generic component capture tokens from page evidence", () => {
   const snapshot = makeWorkspace([]);
   const component = makeCandidate(snapshot).components[0]!;

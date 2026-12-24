@@ -6120,8 +6120,29 @@ export class PackCreatorWorkspaceService {
           structure,
           textRuns: true,
         });
+    let previewPng = shot.png;
+    // The source crop holds only the part of the element inside the viewport. Crop the preview frame
+    // to the same part, so a tall or wide element compares only what the source shows.
+    if (element && geometry.crop) {
+      const pr = geometry.pixelRatio;
+      const visible = {
+        x: Math.max(0, geometry.crop.x / pr - element.x),
+        y: Math.max(0, geometry.crop.y / pr - element.y),
+        width: geometry.crop.width / pr,
+        height: geometry.crop.height / pr,
+      };
+      if (visible.width < element.width - 1 || visible.height < element.height - 1) {
+        const scale = shot.pixelRatio;
+        previewPng = cropPng(shot.png, {
+          x: visible.x * scale,
+          y: visible.y * scale,
+          width: visible.width * scale,
+          height: visible.height * scale,
+        });
+      }
+    }
     return {
-      ...alignPngPair(sourceBytes, shot.png, geometry.pixelRatio / shot.pixelRatio),
+      ...alignPngPair(sourceBytes, previewPng, geometry.pixelRatio / shot.pixelRatio),
       ...(shot.structure ? { structure: shot.structure } : {}),
       ...(shot.textRuns ? { textRuns: shot.textRuns } : {}),
     };
