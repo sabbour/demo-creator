@@ -1,0 +1,317 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { link, lstat, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { BrowserWindow, dialog } from "electron";
+import type { IpcMain } from "electron";
+import type { ProjectStore } from "./project-store.js";
+import type { PrototypeWorkspace } from "./prototype-workspace.js";
+import type { VideoToolsStore } from "./video-tools-store.js";
+import { prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
+import type { DemoApplied } from "../shared/demo-actions.js";
+import { demoVideoChannels, demoVideoFrameSchema, demoVideoSelectionSchema, demoVideoStageSchema, demoVideoStartSchema,
+  type DemoVideoClip, type DemoVideoJob, type DemoVideoSelection, type DemoVideoStart } from "../shared/demo-video-export.js";
+
+export type SpeechStatus = { ready: false; reason: string } | { ready: true; revision: string; resourceId: string; voice: string; region: string };
+export type SpeechClip = { wav: Buffer; durationMs: number; words: readonly { text: string; startMs: number; endMs: number }[] };
+export interface SpeechService { getStatus(): Promise<SpeechStatus>; synthesize(text: string, revision: string, signal: AbortSignal): Promise<SpeechClip> }
+
+type Job = { data: DemoVideoJob; edition: import("../shared/model.js").Edition; applied: DemoApplied; destination: string;
+  controller: AbortController; tools?: Awaited<ReturnType<VideoToolsStore["requireReady"]>>; stage?: CaptureStage | undefined;
+  encoder?: ChildProcessByStdio<Writable, null, Readable> | undefined; temp?: string | undefined; clips: Map<string, SpeechClip>; frame: number; encoding?: Promise<void>;
+  diagnostics: string; owner: number; projectPath: string; };
+const frameMs = 1000 / 30;
+
+export function pcmWav(wav: Buffer): { data: Buffer; offset: number } {
+  if (wav.length < 44 || wav.toString("ascii", 0, 4) !== "RIFF" || wav.toString("ascii", 8, 12) !== "WAVE") throw new Error("Speech returned an invalid WAV.");
+  let format: { channels: number; rate: number; bits: number; encoding: number } | undefined;
+  let data: { offset: number; size: number } | undefined;
+  for (let offset = 12; offset + 8 <= wav.length;) {
+    const name = wav.toString("ascii", offset, offset + 4); const size = wav.readUInt32LE(offset + 4);
+    if (offset + 8 + size > wav.length) throw new Error("Speech returned a truncated WAV.");
+    if (name === "fmt ") {
+      if (size < 16) throw new Error("Speech returned an invalid WAV format.");
+      format = { encoding: wav.readUInt16LE(offset + 8), channels: wav.readUInt16LE(offset + 10), rate: wav.readUInt32LE(offset + 12), bits: wav.readUInt16LE(offset + 22) };
+    } else if (name === "data") data = { offset: offset + 8, size };
+    offset += 8 + size + (size % 2);
+  }
+  if (!format || format.encoding !== 1 || format.channels !== 1 || format.rate !== 24000 || format.bits !== 16 || !data || data.size === 0 || data.size % 2) {
+    throw new Error("Speech must return 24 kHz, 16-bit mono PCM WAV.");
+  }
+  return { data: wav.subarray(data.offset, data.offset + data.size), offset: data.offset };
+}
+
+export function paddedSpeech(clip: SpeechClip): Buffer {
+  if (!clip.words.length || clip.words.some((word, index) => !word.text.trim() || !Number.isFinite(word.startMs) || !Number.isFinite(word.endMs) ||
+    word.startMs < 0 || word.endMs <= word.startMs || index > 0 && word.startMs < clip.words[index - 1]!.startMs)) {
+    throw new Error("Speech returned invalid word timing.");
+  }
+  const { data } = pcmWav(clip.wav);
+  if (Math.abs(data.length / 48 - clip.durationMs) > 0.001) throw new Error("Speech WAV duration does not match its samples.");
+  const end = Math.max(clip.durationMs, clip.words.at(-1)!.endMs);
+  const samples = Math.ceil(end / frameMs) * 800;
+  if (samples > 24000 * 300 || samples * 2 - data.length > 24_000 * 2) throw new Error("Speech returned excessive audio padding.");
+  return Buffer.concat([data, Buffer.alloc(Math.max(0, samples * 2 - data.length))]);
+}
+
+function hostSource(stage: string): string {
+  const html = `<!doctype html><html><head><style>html,body{margin:0;width:1280px;height:720px;overflow:hidden;background:#fff}iframe{display:block;border:0;width:1280px;height:720px}</style></head><body><iframe sandbox="allow-scripts" src="${prototypeStageUrl(stage)}"></iframe></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+class CaptureStage {
+  private readonly window: BrowserWindow;
+  private readonly signal: AbortController;
+  private readiness: Promise<PrototypeStageSnapshotV1> | undefined;
+  constructor(private readonly stageId: string) {
+    this.signal = new AbortController();
+    this.window = new BrowserWindow({ show: false, width: 1280, height: 720, useContentSize: true, frame: false,
+      webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+    this.window.webContents.setFrameRate(30);
+  }
+  ready(): Promise<PrototypeStageSnapshotV1> {
+    return this.readiness ??= this.open();
+  }
+  private async open(): Promise<PrototypeStageSnapshotV1> {
+    await this.window.loadURL(hostSource(this.stageId));
+    await this.window.webContents.executeJavaScript(`(()=>{const frame=document.querySelector('iframe');const channel=new MessageChannel();
+      const requests=new Map();let readyResolve,readyReject;const ready=new Promise((a,b)=>{readyResolve=a;readyReject=b});
+      const state={ready,port:channel.port1,requests,send:(type,action,frame)=>{const requestId=crypto.randomUUID();return new Promise((a,b)=>{requests.set(requestId,{a,b});channel.port1.postMessage({type,instanceId:'video-capture',requestId,...(action?{action}:{}),...(frame===undefined?{}:{frame})});});}};
+      channel.port1.onmessage=(event)=>{const data=event.data;if(data.type==='ready'){readyResolve(data.snapshot);return;}if(data.type==='error'&&!data.requestId){readyReject(new Error(data.error));return;}const request=requests.get(data.requestId);if(request){requests.delete(data.requestId);if(data.type==='error')request.b(new Error(data.error));else request.a(data.snapshot);}};
+      frame.contentWindow.postMessage({type:'hello',channel:'demo-creator:prototype-stage',instanceId:'video-capture'},'*',[channel.port2]);globalThis.__demoCapture=state;})();`, true);
+    return await this.window.webContents.executeJavaScript(`globalThis.__demoCapture.ready`);
+  }
+  async dispatch(action: import("../shared/prototype-stage.js").PrototypeStageDispatchV1): Promise<PrototypeStageSnapshotV1> {
+    return await this.window.webContents.executeJavaScript(`globalThis.__demoCapture.send('dispatch',${JSON.stringify(action)})`);
+  }
+  async clock(frame: number): Promise<void> {
+    await this.window.webContents.executeJavaScript(`new Promise((resolve,reject)=>{const state=globalThis.__demoCapture;const listener=(event)=>{if(event.data.type==='snapshot'&&!event.data.requestId){state.port.removeEventListener('message',listener);requestAnimationFrame(()=>requestAnimationFrame(resolve));}};state.port.addEventListener('message',listener);state.port.postMessage({type:'clock',instanceId:'video-capture',frame:${frame}});})`);
+  }
+  async capture(): Promise<Buffer> {
+    return (await this.window.webContents.capturePage({ x: 0, y: 0, width: 1280, height: 720 })).toPNG();
+  }
+  close(): void { if (!this.window.isDestroyed()) this.window.destroy(); }
+}
+
+export class DemoVideoExport {
+  private readonly jobs = new Map<string, Job>();
+  constructor(private readonly project: ProjectStore, private readonly prototypes: PrototypeWorkspace,
+    private readonly tools: VideoToolsStore, private readonly speech: SpeechService) {}
+
+  private context(job?: Job) {
+    const context = this.project.getOpenProjectContext();
+    if (job && (context.filePath !== job.projectPath || context.version !== job.data.version ||
+      context.project.id !== job.edition.prototypeVersionRef?.projectId)) throw new Error("The project changed. Start a new export.");
+    return context;
+  }
+  private job(id: string, owner: number): Job {
+    const job = this.jobs.get(id);
+    if (!job || job.owner !== owner) throw new Error("This video export is not active in this window.");
+    if (job.controller.signal.aborted) throw new Error("Video export was cancelled.");
+    this.context(job);
+    return job;
+  }
+  async start(request: DemoVideoStart, owner: number): Promise<DemoVideoJob | null> {
+    if (this.jobs.size) throw new Error("Another video export is active. Finish or cancel it first.");
+    const context = this.context();
+    if (context.version !== request.version) throw new Error("The project changed. Save or reload it before export.");
+    const edition = context.project.editions.find((item) => item.id === request.editionId);
+    if (!edition || edition.reviewState !== "reviewed" || !edition.prototypeVersionRef) throw new Error("Save and review the Story and apply a Prototype before export.");
+    const pin = edition.prototypeVersionRef;
+    if (pin.projectId !== context.project.id) throw new Error("The applied Prototype belongs to another project.");
+    const applied = await this.prototypes.loadAppliedPrototype(pin.prototypeId, pin.revision, pin.contentHash);
+    let speech: DemoVideoJob["speech"];
+    if (request.mode === "narration") {
+      const status = await this.speech.getStatus();
+      if (!status.ready) throw new Error(status.reason);
+      speech = { revision: status.revision, resourceId: status.resourceId, voice: status.voice, region: status.region };
+      for (const [index, cue] of edition.story.cues.entries()) if (!cue.narration.trim()) throw new Error(`Cue ${index + 1} has no narration.`);
+    }
+    const tools = await this.tools.requireReady();
+    let preflight: CaptureStage | undefined;
+    try {
+      await this.checkTools(tools);
+      preflight = new CaptureStage(applied.stageId);
+      await this.preflight(preflight, edition, applied);
+      preflight.close(); preflight = undefined;
+      const result = await dialog.showSaveDialog({ title: "Export video", defaultPath: `${edition.name.replace(/[<>:"/\\|?*]/gu, "-")}.mp4`,
+        filters: [{ name: "MP4 video", extensions: ["mp4"] }] });
+      if (result.canceled || !result.filePath) { await tools.guard.close(); return null; }
+      const destination = path.resolve(result.filePath);
+      if (path.extname(destination).toLowerCase() !== ".mp4") throw new Error("Choose a new .mp4 destination.");
+      const relative = path.relative(path.dirname(context.filePath), destination);
+      if (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative)) throw new Error("Choose a destination outside the project.");
+      try { await lstat(destination); throw new Error("That file exists. Choose a new MP4 path."); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      const jobId = randomUUID();
+      const data: DemoVideoJob = { jobId, editionId: edition.id, version: context.version, mode: request.mode,
+        stageId: applied.stageId, cues: edition.story.cues.map((cue) => ({ cueId: cue.id, narration: cue.narration,
+          actions: cue.actions.filter((action) => action.kind !== "hold").map((action) => ({ id: action.id, summary: action.summary })) })),
+        ...(speech ? { speech } : {}) };
+      this.jobs.set(jobId, { data, edition: structuredClone(edition), applied, destination, controller: new AbortController(),
+        tools, clips: new Map(), frame: 0, diagnostics: "", owner, projectPath: context.filePath });
+      return data;
+    } catch (error) { preflight?.close(); await tools.guard.close(); throw error; }
+  }
+  private async preflight(stage: CaptureStage, edition: Job["edition"], applied: DemoApplied): Promise<void> {
+    const { videoPreflight } = await import("../renderer/demo-video-export.js");
+    await videoPreflight(edition, applied.manifest, () => ({ ready: stage.ready(), dispatch: (action) => stage.dispatch(action),
+      clock: (frame) => stage.clock(frame), close: () => {} }));
+  }
+  private async checkTools(tools: NonNullable<Job["tools"]>): Promise<void> {
+    await tools.guard.check();
+    const ffmpeg = await this.run(path.join(tools.directory, "ffmpeg.exe"), ["-hide_banner", "-encoders"], tools);
+    if (!/\blibx264\b/u.test(ffmpeg)) throw new Error("FFmpeg needs the libx264 encoder. Check Settings > Video tools.");
+    if (!/\baac\b/iu.test(ffmpeg)) throw new Error("FFmpeg needs the AAC encoder. Check Settings > Video tools.");
+  }
+  private async run(executable: string, args: string[], tools: NonNullable<Job["tools"]>): Promise<string> {
+    await tools.guard.check();
+    const child = spawn(executable, args, { windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", (data) => { output = (output + data.toString()).slice(-2_000_000); });
+    child.stderr.on("data", (data) => { output = (output + data.toString()).slice(-2_000_000); });
+    const [code] = await once(child, "close");
+    if (code !== 0) throw new Error(`${path.basename(executable)} failed: ${output.slice(-500)}`);
+    return output;
+  }
+  async generate(jobId: string, owner: number): Promise<DemoVideoClip[]> {
+    const job = this.job(jobId, owner);
+    if (job.data.mode !== "narration" || !job.data.speech) throw new Error("Choose Story narration first.");
+    if (job.data.clips) return job.data.clips;
+    const status = await this.speech.getStatus();
+    if (!status.ready || status.revision !== job.data.speech.revision) throw new Error("Speech settings changed. Start a new export.");
+    for (const [index, cue] of job.edition.story.cues.entries()) {
+      this.context(job);
+      const current = await this.speech.getStatus();
+      if (!current.ready || current.revision !== job.data.speech.revision) throw new Error("Speech settings changed. Start a new export.");
+      let clip: SpeechClip;
+      try { clip = await this.speech.synthesize(cue.narration, current.revision, job.controller.signal); }
+      catch (error) { throw new Error(`Cue ${index + 1}: ${error instanceof Error ? error.message : String(error)}`); }
+      this.context(job);
+      const latest = await this.speech.getStatus();
+      if (!latest.ready || latest.revision !== job.data.speech.revision) throw new Error("Speech settings changed. Start a new export.");
+      paddedSpeech(clip);
+      job.clips.set(cue.id, clip);
+    }
+    job.data.clips = job.edition.story.cues.map((cue) => { const clip = job.clips.get(cue.id)!;
+      return { cueId: cue.id, durationMs: paddedSpeech(clip).length / 48, words: clip.words }; });
+    return job.data.clips;
+  }
+  async select(selection: DemoVideoSelection, owner: number): Promise<void> {
+    const job = this.job(selection.jobId, owner);
+    if (job.stage) { job.stage.close(); job.stage = undefined; }
+    if (job.encoder) { job.encoder.kill(); job.encoder = undefined; }
+    if (job.temp) { await rm(job.temp, { force: true }); job.temp = undefined; }
+    if (job.data.mode === "narration") {
+      if (!job.data.clips) throw new Error("Generate narration before capture.");
+      const { validateVideoChoices } = await import("../renderer/demo-video-export.js");
+      validateVideoChoices(job.data, job.data.clips, selection.choices);
+    }
+    job.frame = 0;
+    job.diagnostics = "";
+    job.stage = new CaptureStage(job.applied.stageId);
+    await job.stage.ready();
+    await this.checkTools(job.tools!);
+    job.temp = path.join(path.dirname(job.destination), `.${path.basename(job.destination)}.${randomUUID()}.tmp.mp4`);
+    const args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", "30", "-c:v", "png", "-i", "pipe:0"];
+    if (job.data.mode === "narration") {
+      const audio = Buffer.concat(job.edition.story.cues.map((cue) => paddedSpeech(job.clips.get(cue.id)!)));
+      const initial = Buffer.alloc(30 * 800 * 2);
+      const audioPath = `${job.temp}.pcm`;
+      await writeFile(audioPath, Buffer.concat([initial, audio, Buffer.alloc(300 * 24000 * 2)]), { flag: "wx" });
+      args.push("-f", "s16le", "-ar", "24000", "-ac", "1", "-i", audioPath);
+    }
+    args.push("-map", "0:v:0", ...(job.data.mode === "narration" ? ["-map", "1:a:0", "-c:a", "aac", "-b:a", "128k", "-shortest"] : ["-an"]),
+      "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "30", "-fps_mode", "cfr",
+      "-movflags", "+faststart", job.temp);
+    await job.tools!.guard.check();
+    const encoder = spawn(path.join(job.tools!.directory, "ffmpeg.exe"), args, { shell: false, windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+    job.encoder = encoder;
+    encoder.stderr.on("data", (data) => { job.diagnostics = (job.diagnostics + data.toString()).slice(-4000); });
+    encoder.on("error", (error) => { job.diagnostics = error.message; });
+    job.encoding = new Promise<void>((resolve, reject) => { encoder.once("close", (code) => code === 0 ? resolve() : reject(new Error(`FFmpeg failed: ${job.diagnostics}`))); });
+    void job.encoding.catch(() => undefined);
+  }
+  async stage(id: string, owner: number, operation: "ready" | "dispatch" | "clock", action?: import("../shared/prototype-stage.js").PrototypeStageDispatchV1, frame?: number): Promise<PrototypeStageSnapshotV1 | undefined> {
+    const job = this.job(id, owner);
+    if (!job.stage) throw new Error("Choose timing before capture.");
+    if (operation === "ready") return job.stage.ready();
+    if (operation === "dispatch" && action) return job.stage.dispatch(action);
+    if (operation === "clock" && frame !== undefined) { await job.stage.clock(frame); return undefined; }
+    throw new Error("Invalid capture stage operation.");
+  }
+  async frame(id: string, owner: number, frame: number): Promise<void> {
+    const job = this.job(id, owner);
+    if (!job.stage || !job.encoder || job.frame !== frame) throw new Error("Capture frames must arrive in order.");
+    if (frame > 300 * 30) throw new Error("Video export exceeds its five-minute limit.");
+    const image = await job.stage.capture();
+    await new Promise<void>((resolve, reject) => {
+      job.encoder!.stdin.write(image, (error) => error ? reject(error) : resolve());
+    });
+    job.frame++;
+  }
+  async finish(id: string, owner: number): Promise<string> {
+    const job = this.job(id, owner);
+    if (!job.encoder || !job.temp || !job.frame) throw new Error("Capture did not produce frames.");
+    job.encoder.stdin.end();
+    await job.encoding;
+    await this.verify(job);
+    this.context(job);
+    try { await link(job.temp, job.destination); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("That file exists. Choose a new MP4 path.");
+      throw error;
+    }
+    await this.cleanup(job);
+    return job.destination;
+  }
+  private async verify(job: Job): Promise<void> {
+    const probe = JSON.parse(await this.run(path.join(job.tools!.directory, "ffprobe.exe"),
+      ["-v", "error", "-show_streams", "-show_format", "-of", "json", job.temp!], job.tools!));
+    const streams = probe.streams as Array<{ codec_type: string; codec_name: string; width: number; height: number; r_frame_rate: string; nb_frames?: string; duration?: string; sample_rate?: string }>;
+    const video = streams.find((item) => item.codec_type === "video");
+    const audio = streams.filter((item) => item.codec_type === "audio");
+    if (!video || video.codec_name !== "h264" || video.width !== 1280 || video.height !== 720 || video.r_frame_rate !== "30/1" ||
+      Number(video.nb_frames) !== job.frame || Math.abs(Number(video.duration) - job.frame / 30) > 1 / 30 ||
+      (job.data.mode === "silent" ? audio.length !== 0 : audio.length !== 1 || audio[0]!.codec_name !== "aac" || audio[0]!.sample_rate !== "24000")) {
+      throw new Error("The encoded MP4 failed dimensions, frame count, cadence, duration or track verification.");
+    }
+    if (job.data.mode === "narration" && Math.abs(Number(audio[0]!.duration) - job.frame / 30) > 1 / 30) throw new Error("Narration duration does not match the video.");
+    await this.run(path.join(job.tools!.directory, "ffmpeg.exe"), ["-v", "error", "-i", job.temp!, "-f", "null", "-"], job.tools!);
+  }
+  private async cleanup(job: Job): Promise<void> {
+    job.stage?.close();
+    job.encoder?.kill();
+    if (job.temp) await Promise.all([rm(job.temp, { force: true }), rm(`${job.temp}.pcm`, { force: true })]);
+    await job.tools?.guard.close();
+    this.jobs.delete(job.data.jobId);
+  }
+  async cancel(id: string, owner: number): Promise<void> {
+    const job = this.jobs.get(id);
+    if (!job || job.owner !== owner) return;
+    job.controller.abort();
+    await this.cleanup(job);
+  }
+  async failure(id: string, owner: number): Promise<void> { await this.cancel(id, owner); }
+  async closeOwner(owner: number): Promise<void> { for (const job of this.jobs.values()) if (job.owner === owner) await this.cancel(job.data.jobId, owner); }
+}
+
+export function registerDemoVideoIpc(ipc: Pick<IpcMain, "handle">, trusted: (event: Electron.IpcMainInvokeEvent) => void,
+  service: DemoVideoExport): void {
+  const owner = (event: Electron.IpcMainInvokeEvent) => { trusted(event); return event.sender.id; };
+  ipc.handle(demoVideoChannels.start, (event, request) => service.start(demoVideoStartSchema.parse(request), owner(event)));
+  ipc.handle(demoVideoChannels.speech, (event, id) => service.generate(id, owner(event)));
+  ipc.handle(demoVideoChannels.select, (event, request) => service.select(demoVideoSelectionSchema.parse(request), owner(event)));
+  ipc.handle(demoVideoChannels.frame, async (event, request) => {
+    const parsed = demoVideoFrameSchema.parse(request);
+    await service.frame(parsed.jobId, owner(event), parsed.frame);
+  });
+  ipc.handle(demoVideoChannels.finish, (event, id) => service.finish(id, owner(event)));
+  ipc.handle(demoVideoChannels.stage, (event, request) => {
+    const parsed = demoVideoStageSchema.parse(request);
+    return service.stage(parsed.jobId, owner(event), parsed.operation, parsed.action, parsed.frame);
+  });
+  ipc.handle(demoVideoChannels.cancel, (event, id) => service.cancel(id, owner(event)));
+}

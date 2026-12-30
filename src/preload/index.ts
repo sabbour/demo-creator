@@ -21,6 +21,7 @@ import { workspaceFilesIpcChannels } from "../shared/workspace-files.js";
 import { prototypeIpcChannels } from "../shared/prototype-ipc.js";
 import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
 import { videoToolsChannels } from "../shared/video-tools.js";
+import { demoVideoChannels } from "../shared/demo-video-export.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
 import { sandboxStatusChannels, type SandboxStatus } from "../shared/sandbox-status.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
@@ -488,6 +489,13 @@ const api: DesktopApi = {
   useAutomaticVideoTools: (choice) => ipcRenderer.invoke(videoToolsChannels.automatic, choice),
   browseVideoTools: () => ipcRenderer.invoke(videoToolsChannels.browse),
   openVideoToolsDownloadGuide: () => ipcRenderer.invoke(videoToolsChannels.guide),
+  startDemoVideo: (request) => ipcRenderer.invoke(demoVideoChannels.start, request),
+  generateDemoVideoSpeech: (id) => ipcRenderer.invoke(demoVideoChannels.speech, id),
+  selectDemoVideo: (selection) => ipcRenderer.invoke(demoVideoChannels.select, selection),
+  captureDemoVideoFrame: (request) => ipcRenderer.invoke(demoVideoChannels.frame, request),
+  stageDemoVideo: (request) => ipcRenderer.invoke(demoVideoChannels.stage, request),
+  finishDemoVideo: (id) => ipcRenderer.invoke(demoVideoChannels.finish, id),
+  cancelDemoVideo: (id) => ipcRenderer.invoke(demoVideoChannels.cancel, id),
   prepareLayoutMigration: (expectedVersion) =>
     ipcRenderer.invoke(projectIpcChannels.layoutMigrationPrepare, expectedVersion),
   confirmLayoutMigration: (confirmationId, confirmed) =>

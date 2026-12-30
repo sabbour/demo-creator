@@ -1,5 +1,6 @@
 import type { ActionKind, DemoProject, DemoReference, Story } from "./model.js";
 import type { DraftComparison } from "./drafts.js";
+import type { DemoVideoApi } from "./demo-video-export.js";
 import type {
   ChatApplyResult,
   ChatA2UIActionAuthorization,
@@ -194,7 +195,7 @@ export interface WindowState {
   audienceFullScreen: boolean;
 }
 
-export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, PrototypeApi, VoiceDictationApi {
+export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, PrototypeApi, VoiceDictationApi, DemoVideoApi {
   getAgentAlerts(): Promise<AppAlertSettingsStatus>;
   setAgentAlerts(settings: AppAlertSettings): Promise<AppAlertSettingsStatus>;
   onAgentAlertsChanged(listener: (status: AppAlertSettingsStatus) => void): () => void;

@@ -143,6 +143,7 @@ export const prototypeStageMessageSchemaV1 = z.discriminatedUnion("type", [
     progress: z.number().int().nonnegative().optional(),
   }) }),
   z.strictObject({ type: z.literal("cancel"), instanceId: identifier, requestId: identifier }),
+  z.strictObject({ type: z.literal("clock"), instanceId: identifier, frame: z.number().int().nonnegative() }),
   z.strictObject({ type: z.literal("key"), instanceId: identifier, key: z.string().max(32), repeat: z.boolean(),
     ctrlKey: z.boolean(), metaKey: z.boolean(), altKey: z.boolean(), shiftKey: z.boolean() }),
   z.strictObject({ type: z.literal("error"), instanceId: identifier, requestId: identifier.optional(), error: z.string().max(4000) }),
@@ -199,6 +200,43 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   let requestId: string | undefined;
   let cancelled = false;
   let motionFocused = false;
+  let clock: { now: number; timers: Map<number, { at: number; fn: () => void; repeat?: number }>; next: number; raf: Map<number, () => void> } | undefined;
+  const installClock = (frame: number) => {
+    if (!clock) {
+      clock = { now: 0, timers: new Map(), next: 1, raf: new Map() };
+      const state = clock;
+      window.setTimeout = ((callback: TimerHandler, delay = 0, ...args: unknown[]) => {
+        const id = state.next++;
+        state.timers.set(id, { at: state.now + Math.max(0, Number(delay) || 0),
+          fn: () => typeof callback === "function" ? callback(...args) : undefined });
+        return id;
+      }) as typeof window.setTimeout;
+      window.clearTimeout = ((id: number) => { state.timers.delete(id); }) as typeof window.clearTimeout;
+      window.setInterval = ((callback: TimerHandler, delay = 0, ...args: unknown[]) => {
+        const id = state.next++; const repeat = Math.max(1, Number(delay) || 1);
+        state.timers.set(id, { at: state.now + repeat, repeat,
+          fn: () => typeof callback === "function" ? callback(...args) : undefined });
+        return id;
+      }) as typeof window.setInterval;
+      window.clearInterval = window.clearTimeout;
+      window.requestAnimationFrame = (callback) => { const id = state.next++; state.raf.set(id, () => callback(state.now)); return id; };
+      window.cancelAnimationFrame = (id) => { state.raf.delete(id); };
+      Object.defineProperty(performance, "now", { configurable: true, value: () => state.now });
+      Date.now = () => state.now;
+    }
+    const state = clock;
+    state.now = frame * 1000 / 30;
+    for (let index = 0; index < 10000; index++) {
+      const due = Array.from(state.timers.entries()).filter(([, timer]) => timer.at <= state.now).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      const [id, timer] = due;
+      if (timer.repeat) timer.at += timer.repeat; else state.timers.delete(id);
+      timer.fn();
+    }
+    const callbacks = Array.from(state.raf.values()); state.raf.clear();
+    for (const callback of callbacks) callback();
+    send({ type: "snapshot", snapshot: snapshot() });
+  };
   const motion = (globalThis as typeof globalThis & { __demoMotion?: ReturnType<typeof import("./prototype-motion.js").prototypeMotion> }).__demoMotion;
   const scrollMarks = new Map<string, number>();
   const channel = "demo-creator:prototype-stage";
@@ -571,6 +609,10 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
       if (closed || !message.data || message.data.instanceId !== instanceId) return;
       const data = message.data;
       if (data.type === "close") { closed = true; motion?.cancel(); port?.close(); return; }
+      if (data.type === "clock" && Number.isSafeInteger(data.frame) && data.frame >= 0) {
+        try { installClock(data.frame); } catch (error) { fail(undefined, error); }
+        return;
+      }
       if (data.type === "cancel" && data.requestId === requestId) { cancelled = true; motion?.cancel(); return; }
       if (data.type === "getSnapshot" && validId(data.requestId) &&
           Object.keys(data).every((key) => ["type", "instanceId", "requestId"].includes(key))) {

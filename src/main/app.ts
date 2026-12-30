@@ -115,6 +115,7 @@ import { registerPackPreviewSettingsIpc } from "./pack-preview-settings-ipc.js";
 import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
 import { registerVideoToolsIpc } from "./video-tools-ipc.js";
+import { DemoVideoExport, registerDemoVideoIpc } from "./demo-video-export.js";
 import { LocalVoiceService } from "./voice-service.js";
 import { FoundryVoiceAdapter } from "./voice-foundry-adapter.js";
 import { VoiceModelInstaller } from "./voice-model-installer.js";
@@ -932,6 +933,10 @@ registerPrototypeIpc(
   (event) => requireTrustedAppWindow(event),
   prototypeWorkspace,
 );
+const demoVideoSpeech = { getStatus: async () => ({ ready: false as const, reason: "Narration is not configured. Use silent export or configure Settings > Narration." }),
+  synthesize: async () => { throw new Error("Narration is not configured."); } };
+const demoVideoExport = new DemoVideoExport(projectStore, prototypeWorkspace, videoTools, demoVideoSpeech);
+registerDemoVideoIpc(ipcMain, requireTrustedAppWindow, demoVideoExport);
 if (app.isPackaged) {
   // The MXC SDK looks for its native library under app.asar. Windows can load it only from app.asar.unpacked.
   process.env.MXC_FFI_DIR = path.join(`${app.getAppPath()}.unpacked`, "node_modules", "@microsoft", "mxc-sdk",
@@ -2323,6 +2328,7 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
+    void demoVideoExport.closeOwner(window.webContents.id).catch(() => undefined);
     packWorkspaces.closeForWindow(window as ReferenceBrowserWindow);
     agentCursorOverlays.get(window.id)?.dispose();
     agentCursorOverlays.delete(window.id);
