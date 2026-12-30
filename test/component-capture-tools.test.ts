@@ -1200,6 +1200,28 @@ test("preview structure marks the submit text action as primary regardless of DO
   assert.deepEqual(actual.form.actions.map(({ role }) => role), ["secondary", "primary"]);
 });
 
+test("capture and preview honor explicit form action roles before text heuristics", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<main id="actions" data-region-role="page">
+      <button data-component-id="cancel" data-pack-form-action="secondary">Next</button>
+      <button data-component-id="review" data-pack-form-action="primary">Review</button>
+      <button data-component-id="fallback">Next</button>
+    </main>`);
+    const captured = JSON.parse(await captureComponentSnapshot(page, "#actions", "layout"));
+    const preview = await page.evaluate(previewStructureScript) as {
+      form: { actions: Array<{ role: string }> };
+    };
+    assert.deepEqual(captured.form.actions.map((action: { role: string }) => action.role),
+      ["secondary", "primary", "primary"]);
+    assert.deepEqual(preview.form.actions.map((action) => action.role),
+      ["secondary", "primary", "primary"]);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("preview structure limits group fields to input owners", async () => {
   const actual = await previewStructure(`<main data-region-role="main">
     <div data-pack-placement="placement-3" data-pack-component="equipment-fields">

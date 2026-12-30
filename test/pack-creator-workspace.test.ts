@@ -2141,7 +2141,7 @@ test("production page-pattern comparison opens and compares a multi-component fu
                 bounds: { x: 0, y: 0, width: 1280, height: 800 },
                 columns: 1, alignment: "stretch", density: "comfortable",
                 scroll: "vertical", sticky: false, spacingTokenIds: [],
-                componentPlacementIds: ["overview-placement", "details-placement"],
+                componentPlacementIds: ["overview-placement", "details-placement", "overview-again"],
               }],
               placements: [{
                 placementId: "overview-placement", componentId: "overview",
@@ -2150,6 +2150,10 @@ test("production page-pattern comparison opens and compares a multi-component fu
               }, {
                 placementId: "details-placement", componentId: "details",
                 regionId: "page", variantId: null, stateId: "default", order: 1,
+                bounds: { x: 0, y: 400, width: 1280, height: 400 },
+              }, {
+                placementId: "overview-again", componentId: "overview",
+                regionId: "page", variantId: "alternate", stateId: "default", order: 2,
                 bounds: { x: 0, y: 400, width: 1280, height: 400 },
               }],
               form: null,
@@ -2221,7 +2225,8 @@ test("production page-pattern comparison opens and compares a multi-component fu
   };
   outer.options.capturePreviewAt = async () => { throw new Error("Alignment is exercised below."); };
   outer.options.capturePreviewStructure = async () => ({});
-  outer.patternComparisonFixture = (_snapshot, componentId) => ({ title: componentId });
+  outer.patternComparisonFixture = (_snapshot, componentId, _evidence, _profile, _state, variantId) =>
+    ({ title: variantId ?? componentId });
   outer.comparisonPatternPreview = async (
     _workspace, patternId, profileId, stateId, fixtures, hostComponentId,
   ) => {
@@ -2263,7 +2268,40 @@ test("production page-pattern comparison opens and compares a multi-component fu
   assert.equal(previewCalls[0]!.hostComponentId, "overview");
   assert.deepEqual(Object.keys(
     previewCalls[0]!.fixtures as Record<string, unknown>).sort(),
-    ["details", "overview"]);
+    ["details-placement", "overview-again", "overview-placement"]);
+  assert.deepEqual(previewCalls[0]!.fixtures, {
+    "overview-placement": { title: "overview" },
+    "details-placement": { title: "details" },
+    "overview-again": { title: "alternate" },
+  });
+});
+
+test("page comparison resolves repeated component placements independently and keeps capture fallback", () => {
+  const snapshot = makeWorkspace([]);
+  const component = makeCandidate(snapshot).components[0]!;
+  component.fixtureSchema = {
+    type: "object",
+    properties: { title: { type: "string", minLength: 1, maxLength: 100 } },
+    required: ["title"], additionalProperties: false,
+  };
+  component.testFixtures = [{
+    fixtureId: "capture-first-variant", purpose: "test-data", values: { title: "First" },
+  }, {
+    fixtureId: "capture-second-variant", purpose: "test-data", values: { title: "Second" },
+  }, {
+    fixtureId: "capture", purpose: "test-data", values: { title: "Fallback" },
+  }];
+  snapshot.candidate = {
+    candidateId: "candidate-variants", revision: 0, contentHash: "c".repeat(64),
+    output: { ...makeCandidate(snapshot), components: [component] },
+  };
+  const service = createHarness(async () => null).service as unknown as {
+    patternComparisonFixture(snapshot: PackWorkspaceSnapshotV1, componentId: string, pageEvidenceId: string,
+      profileId: string, componentStateId: string | null, variantId?: string | null): unknown;
+  };
+  assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", "first-variant"), { title: "First" });
+  assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", "second-variant"), { title: "Second" });
+  assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", null), { title: "Fallback" });
 });
 
 test("element comparison crops the preview frame to the part of the element that the source viewport shows", async () => {
