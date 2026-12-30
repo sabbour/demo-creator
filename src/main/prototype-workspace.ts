@@ -154,10 +154,9 @@ export class PrototypeWorkspace {
   }
 
   async closePrototypeStage(prototypeId: string, candidateId: string, instanceId: string): Promise<void> {
-    const context = this.options.projectStore.getOpenProjectContext();
-    const prefix = `${context.project.id}:${prototypeId}:${candidateId}:`;
+    const prefix = `:${prototypeId}:${candidateId}:`;
     for (const [key, active] of this.liveStages) {
-      if (key.startsWith(prefix) && active === instanceId) this.liveStages.delete(key);
+      if (key.includes(prefix) && active === instanceId) this.liveStages.delete(key);
     }
   }
 
