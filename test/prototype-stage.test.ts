@@ -173,8 +173,12 @@ for (const packaged of [false, true]) test(packaged
         throw new Error(`${String(error)}\nstatus=${await status.textContent()}\nframe=${page.frames().map((item) => item.url()).join(",")}\n${stderr}`);
       }
       await frame.getByRole("button", { name: "Open details" }).waitFor();
-      await frame.getByRole("button", { name: "Open details" }).click();
-      await frame.getByRole("heading", { name: "Details" }).waitFor();
+      await page.getByRole("combobox", { name: "Prototype interaction" }).locator('option[value="open"]').waitFor({ state: "attached" });
+      await page.getByRole("button", { name: "Run interaction" }).click();
+      try { await frame.getByRole("heading", { name: "Details" }).waitFor({ timeout: 10_000 }); }
+      catch (error) {
+        throw new Error(`${String(error)}\nstatus=${await status.textContent()}\nframe=${await frame.locator("body").textContent()}\n${stderr}`);
+      }
       await page.getByRole("textbox", { name: "Interaction input" }).waitFor();
       await page.getByRole("textbox", { name: "Interaction input" }).fill("Contoso");
       await page.getByRole("button", { name: "Run interaction" }).click();
