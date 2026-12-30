@@ -1432,6 +1432,9 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
     const currentPackage = (service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
     assert.equal(sha256(new TextEncoder().encode(currentPackage.manifestYaml)), retryHash);
     assert.deepEqual(currentPackage.files.map((file) => [file.path, sha256(file.bytes)]), retryBytes);
+    const reportFile = currentPackage.files.find((file) => file.path === "checks/fidelity.json")!;
+    reportFile.bytes = new TextEncoder().encode("changed report bytes");
+    await assert.rejects(service.validateCandidate(makeBinding(retried)), /missing|changed|inventory|mismatch/u);
   });
 
   test("candidate validation keeps current comparison evidence when fidelity is rebuilt", async () => {
@@ -1500,6 +1503,8 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
     assert.equal(fidelityRecord?.status, "blocked");
     assert.ok(fidelityRecord?.evidencePaths.includes(comparisonPath));
     assert.ok(fidelityRecord?.evidencePaths.includes("checks/fidelity.json"));
+    assert.deepEqual(fidelityRecord?.evidencePaths, [comparisonPath, "checks/fidelity.json"]);
+    assert.match(fidelityRecord?.reason ?? "", /No product-capture fidelity runner is available/u);
 
     await service.saveDraft(makeBinding(validated));
     assert.equal(saved.length, 1);

@@ -1001,6 +1001,10 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
   await service.saveDraft(makeBinding(confirmed));
   const loaded = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(loaded?.snapshot.fidelity?.[0]?.status, "matched");
+  const firstPaths = loaded!.snapshot.fidelity![0]!.evidencePaths;
+  assert.ok(firstPaths.some((file) => file.endsWith("-comparison.json")));
+  assert.ok(firstPaths.includes("checks/fidelity.json"));
+  assert.ok(firstPaths.every((file) => loaded!.draftPackage!.manifest.files.some((item) => item.path === file)));
   assert.equal(
     loaded?.draftPackage?.manifest.validation.find((item) => item.check === "fidelity")?.status,
     "passing",
@@ -1030,8 +1034,13 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     },
   });
   await service.saveDraft(makeBinding(textFailed));
-  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.fidelity?.[0]?.status,
+  const failedPackage = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(failedPackage?.snapshot.fidelity?.[0]?.status,
     "differences-found", "a text-check failure within the pixel limit is saved");
+  const failedPaths = failedPackage!.snapshot.fidelity![0]!.evidencePaths;
+  assert.ok(failedPaths.some((file) => file.endsWith("-comparison.json") && !firstPaths.includes(file)));
+  assert.ok(firstPaths.filter((file) => file !== "checks/fidelity.json")
+    .every((file) => !failedPackage!.draftPackage!.files.some((item) => item.path === file)));
   const position = await service.recordFidelityComparison(makeBinding(textFailed), {
     evidenceId: receipt.evidenceId,
     componentId: "overview",
@@ -1048,6 +1057,202 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
   await service.saveDraft(makeBinding(position));
   assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.fidelity?.[0]?.status,
     "differences-found", "a strict position failure within the pixel limit is saved");
+});
+
+test("repeated fidelity cases retain all 15 paths through validation, save, and reopen", async () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const profile = makeWorkspace().brief.requestedCompatibility.renderProfiles[0]!;
+  const receipt = {
+    ...makeReceipt(),
+    representation: "screenshot" as const,
+    filePath: "references/evidence-primary.png",
+    byteCount: png.byteLength,
+    sha256: sha256(png),
+    renderProfile: profile,
+    provenance: {
+      kind: "public-web" as const, workspaceId: "workspace-main", workspaceRevision: 0,
+      workspaceGeneration: 1, browserId: "e6312725-7228-4a2d-bcb9-8485808d8432",
+      browserOwnerGeneration: 1, navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main", surfaceId: "overview", profileId: profile.profileId,
+        stateDescription: "Overview",
+      },
+      url: "https://example.test/resource",
+    },
+  };
+  const workspace = makeWorkspace([receipt]);
+  const candidate = makeCandidate(workspace);
+  const states = ["default", ...Array.from({ length: 14 }, (_, index) => `state-${index + 1}`)];
+  candidate.components[0]!.supportedStates = states.map((stateId) => ({ stateId, values: {} }));
+  const store = new PackStore("C:\\pack-repeated-fidelity-test-root", new MemoryFileSystem());
+  const dependencies = {
+    model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
+    evidenceReader: { async read() { return { bytes: new Uint8Array(png), mimeType: "image/png" }; } },
+    store,
+    builder: new PackBuildService({
+      resolveDirectory: process.cwd(),
+      loadEsbuild: async () => import("esbuild"),
+    }),
+  };
+  const service = new PackCreatorService(workspace, dependencies);
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  let snapshot = await waitFor(service);
+  const comparison = {
+    status: "matched" as const, threshold: 0.05, colorThreshold: 0.1, width: 1, height: 1,
+    comparedPixels: 1, differingPixels: 0, differingPixelRatio: 0, maskedPixels: 0,
+    maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
+  };
+  const record = (stateId: string) => service.recordFidelityComparison(makeBinding(snapshot), {
+    evidenceId: receipt.evidenceId, componentId: "overview", profileId: profile.profileId, stateId,
+    previewPng: new Uint8Array(png), comparison,
+  });
+  for (const state of states) snapshot = await record(state);
+  const first = new Map(snapshot.fidelity!.map((item) => [item.stateId, item.evidencePaths]));
+  for (const state of states) snapshot = await record(state);
+  assert.deepEqual(new Map(snapshot.fidelity!.map((item) => [item.stateId, item.evidencePaths])), first);
+  assert.equal(new Set(snapshot.fidelity!.flatMap((item) => item.evidencePaths)).size, 16);
+  assert.ok(snapshot.fidelity!.every((item) => item.evidencePaths.some((file) => file.endsWith("-comparison.json"))));
+  snapshot = await service.validateCandidate(makeBinding(snapshot));
+  await service.saveDraft(makeBinding(snapshot));
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(loaded?.draftPackage);
+  assert.equal(loaded.draftPackage.manifest.validation.find((item) => item.check === "fidelity")?.status, "passing");
+  assert.equal(loaded.draftPackage.manifest.validation.find((item) => item.check === "fidelity")?.evidencePaths.length, 16);
+  assert.deepEqual(new Map(loaded.snapshot.fidelity!.map((item) => [item.stateId, item.evidencePaths])), first);
+  const reopened = new PackCreatorService(loaded.snapshot, dependencies, loaded.draftPackage);
+  const checked = await reopened.validateCandidate(makeBinding(reopened.currentSnapshot()));
+  assert.equal(checked.fidelity?.length, 15);
+  assert.deepEqual(new Map(checked.fidelity!.map((item) => [item.stateId, item.evidencePaths])), first);
+  await reopened.saveDraft(makeBinding(checked));
+  const legacy = new PackCreatorService({
+    ...loaded.snapshot,
+    fidelity: loaded.snapshot.fidelity!.map((item) => ({ ...item, evidencePaths: ["checks/fidelity.json"] })),
+  }, dependencies, loaded.draftPackage);
+  const recovered = await legacy.validateCandidate(makeBinding(legacy.currentSnapshot()));
+  assert.deepEqual(new Map(recovered.fidelity!.map((item) => [item.stateId, item.evidencePaths])), first);
+
+  const artifact = first.get("default")!.find((file) => file.endsWith("-comparison.json"))!;
+  let changed = await reopened.recordFidelityComparison(makeBinding(checked), {
+    evidenceId: receipt.evidenceId, componentId: "overview", profileId: profile.profileId, stateId: "default",
+    previewPng: new Uint8Array(png),
+    comparison: { ...comparison, differingPixelRatio: 0.01 },
+  });
+  const changedPath = changed.fidelity!.find((item) => item.stateId === "default")!.evidencePaths
+    .find((file) => file.endsWith("-comparison.json"))!;
+  assert.notEqual(changedPath, artifact);
+  await reopened.saveDraft(makeBinding(changed));
+  const savedChange = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(savedChange?.draftPackage);
+  assert.ok(!savedChange.draftPackage.files.some((file) => file.path === artifact));
+  assert.ok(savedChange.draftPackage.files.some((file) => file.path === changedPath));
+  assert.ok([...first.values()].flat().filter((file) => file !== artifact && file !== "checks/fidelity.json")
+    .every((file) => savedChange.draftPackage!.files.some((item) => item.path === file)));
+  const missing = structuredClone(savedChange.draftPackage);
+  missing.files = missing.files.filter((file) => file.path !== changedPath);
+  const broken = new PackCreatorService(savedChange.snapshot, dependencies, missing);
+  await assert.rejects(broken.validateCandidate(makeBinding(broken.currentSnapshot())), /missing|changed|inventory/u);
+  const blocked = structuredClone(missing);
+  const blockedRecord = blocked.manifest.validation.find((item) => item.check === "fidelity")!;
+  blockedRecord.status = "blocked";
+  blockedRecord.reason = "A current comparison is required.";
+  const blockedService = new PackCreatorService(savedChange.snapshot, dependencies, blocked);
+  await assert.rejects(blockedService.validateCandidate(makeBinding(blockedService.currentSnapshot())),
+    /missing or changed/u);
+  changed = await reopened.build(makeBinding(changed));
+  assert.equal(changed.build?.status, "succeeded");
+  assert.ok(changed.fidelity?.find((item) => item.stateId === "default")?.evidencePaths.includes(changedPath));
+  await reopened.saveDraft(makeBinding(changed));
+  const builtSaved = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(builtSaved?.draftPackage);
+  assert.ok(builtSaved.draftPackage.files.some((file) => file.path === changedPath));
+  assert.equal(builtSaved.draftPackage.files.filter((file) => file.path === changedPath).length, 1);
+
+  const unrelated = reopened.replaceCandidate({
+    ...changed.candidate!.output,
+    files: [...changed.candidate!.output.files, { path: "notes/reuse.md", role: "design", content: "Unrelated note." }],
+  }, makeBinding(changed));
+  assert.equal(unrelated.fidelity?.length, 15);
+  await reopened.saveDraft(makeBinding(unrelated));
+  const unrelatedSaved = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(unrelatedSaved?.draftPackage?.files.some((file) => file.path === changedPath));
+  const edited = reopened.replaceCandidate({
+    ...unrelated.candidate!.output,
+    files: unrelated.candidate!.output.files.map((file) =>
+      file.path === "src/Overview.tsx" ? { ...file, content: "export default () => <main>Changed</main>;" } : file),
+  }, makeBinding(unrelated));
+  assert.deepEqual(edited.fidelity, []);
+  await reopened.saveDraft(makeBinding(edited));
+  const editedSaved = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(editedSaved?.draftPackage);
+  assert.ok(!editedSaved.draftPackage.files.some((file) => file.path === changedPath));
+  const withoutCases = await reopened.validateCandidate(makeBinding(edited));
+  assert.equal(withoutCases.fidelity?.length, 0);
+});
+
+test("switching a component screenshot prunes the previous comparison and keeps the replacement", async () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const profile = makeWorkspace().brief.requestedCompatibility.renderProfiles[0]!;
+  const receipts = ["evidence-primary", "evidence-second"].map((id, index) => ({
+    ...makeReceipt(id),
+    representation: "screenshot" as const,
+    filePath: `references/${id}.png`,
+    byteCount: png.byteLength + index,
+    sha256: sha256(Buffer.concat([png, Buffer.alloc(index)])),
+    renderProfile: profile,
+    provenance: {
+      kind: "public-web" as const, workspaceId: "workspace-main", workspaceRevision: 0,
+      workspaceGeneration: 1, browserId: "e6312725-7228-4a2d-bcb9-8485808d8432",
+      browserOwnerGeneration: 1, navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main", surfaceId: "overview", profileId: profile.profileId,
+        stateDescription: "Overview",
+      },
+      url: "https://example.test/resource",
+    },
+  }));
+  const workspace = makeWorkspace(receipts);
+  const candidate = makeCandidate(workspace);
+  candidate.selectedEvidenceIds = receipts.map((item) => item.evidenceId);
+  candidate.components[0]!.evidenceIds = [...candidate.selectedEvidenceIds];
+  const store = new PackStore("C:\\pack-switched-fidelity-test-root", new MemoryFileSystem());
+  const service = new PackCreatorService(workspace, {
+    model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
+    evidenceReader: { async read(receipt) {
+      return { bytes: Buffer.concat([png, Buffer.alloc(receipt.evidenceId === "evidence-second" ? 1 : 0)]), mimeType: "image/png" };
+    } },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace, receipts) });
+  let snapshot = await waitFor(service);
+  const comparison = {
+    status: "matched" as const, threshold: 0.05, colorThreshold: 0.1, width: 1, height: 1,
+    comparedPixels: 1, differingPixels: 0, differingPixelRatio: 0, maskedPixels: 0,
+    maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
+  };
+  const record = (evidenceId: string) => service.recordFidelityComparison(makeBinding(snapshot), {
+    evidenceId, componentId: "overview", profileId: profile.profileId, stateId: "default",
+    previewPng: new Uint8Array(png), comparison,
+  });
+  snapshot = await record("evidence-primary");
+  const first = snapshot.fidelity![0]!.evidencePaths.find((item) => item.endsWith("-comparison.json"))!;
+  snapshot = await record("evidence-second");
+  const second = snapshot.fidelity![0]!.evidencePaths.find((item) => item.endsWith("-comparison.json"))!;
+  assert.notEqual(second, first);
+  snapshot = await record("evidence-second");
+  assert.deepEqual(snapshot.fidelity![0]!.evidencePaths, [second, "checks/fidelity.json"]);
+  await service.saveDraft(makeBinding(snapshot));
+  const saved = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(!saved?.draftPackage?.files.some((file) => file.path === first));
+  assert.ok(saved?.draftPackage?.files.some((file) => file.path === second));
+  assert.equal(saved?.draftPackage?.manifest.validation.find((item) => item.check === "fidelity")?.evidencePaths.length, 2);
+  const validated = await service.validateCandidate(makeBinding(snapshot));
+  assert.equal(validated.fidelity?.[0]?.evidenceId, "evidence-second");
 });
 
 test("reopening a saved screenshot capture restores its source receipt and packaged bytes", async () => {
@@ -1214,7 +1419,11 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
   };
   const compared = await service.recordPatternFidelityComparison(makeBinding(generated), matched);
   await service.saveDraft(makeBinding(compared));
-  const failed = await service.recordPatternFidelityComparison(makeBinding(compared), {
+  const repeated = await service.recordPatternFidelityComparison(makeBinding(compared), matched);
+  assert.deepEqual(repeated.patternFidelity?.[0]?.evidencePaths, compared.patternFidelity?.[0]?.evidencePaths);
+  assert.ok(repeated.patternFidelity?.[0]?.evidencePaths.some((file) => file.endsWith("-pattern-comparison.json")));
+  await service.saveDraft(makeBinding(repeated));
+  const failed = await service.recordPatternFidelityComparison(makeBinding(repeated), {
     ...matched,
     status: "differences-found",
     comparison: { ...matched.comparison, status: "differences-found", differingPixels: 1, differingPixelRatio: 0.011 },
@@ -1226,6 +1435,10 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
   const loaded = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(loaded?.snapshot.patternFidelity?.[0]?.status, "differences-found");
   assert.equal(loaded?.snapshot.patternFidelity?.[0]?.structureDifferences.length, 1);
+  assert.ok(!loaded?.draftPackage?.files.some((file) =>
+    file.path === compared.patternFidelity?.[0]?.evidencePaths.find((item) => item.endsWith("-pattern-comparison.json"))));
+  assert.ok(loaded?.snapshot.patternFidelity?.[0]?.evidencePaths.some((file) =>
+    file.endsWith("-pattern-comparison.json") && loaded.draftPackage?.files.some((item) => item.path === file)));
   await assert.rejects(
     store.saveDraft(
       { ...failed, patternFidelity: [{
