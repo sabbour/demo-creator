@@ -21603,6 +21603,7 @@ function renderProjectPrototypes(): HTMLElement {
   }
   const actions = document.createElement("div");
   actions.className = "project-prototype-actions";
+  const hasAppliedPrototype = prototypes.some((prototype) => prototype.versions.length);
   actions.append(button("New Prototype", () => {
     if (!project || prototypeBusy) return;
     const name = project.name.trim() ? `${project.name} prototype` : "New prototype";
@@ -21617,7 +21618,12 @@ function renderProjectPrototypes(): HTMLElement {
       scenario,
       referenceIds: [...selectedPrototypeReferenceIds],
     }));
-  }, { className: "button button-primary", disabled: prototypeBusy || isDirty() }));
+  }, { className: hasAppliedPrototype ? "button button-quiet" : "button button-primary", disabled: prototypeBusy || isDirty() }));
+  if (hasAppliedPrototype) {
+    actions.append(button("Create demo", () => openDemoCreation(), {
+      className: "button button-primary", disabled: isDirty() || Boolean(demoCreation),
+    }));
+  }
   section.append(actions);
   if (prototypeLoading) {
     section.append(textElement("p", "Loading Prototypes…", "director-plain-empty"));
@@ -21625,11 +21631,6 @@ function renderProjectPrototypes(): HTMLElement {
     const error = textElement("p", prototypeError, "director-load-error");
     error.setAttribute("role", "alert");
     section.append(error);
-  }
-  if (prototypes.some((prototype) => prototype.versions.length)) {
-    section.append(button("Create demo", () => openDemoCreation(), {
-      className: "button button-primary", disabled: isDirty() || Boolean(demoCreation),
-    }));
   }
   if (!prototypes.length && !prototypeLoading) {
     section.append(textElement("p", "Create a Prototype to build a scenario from this Project's Packs.", "director-plain-empty"));
@@ -21678,7 +21679,7 @@ function renderProjectPrototypes(): HTMLElement {
         selectedPrototypeGoals.set(prototype.id, goal.value);
       });
       controls.append(labelFor("Goal Story", goal));
-      controls.append(      button(prototype.task?.status === "needs-input" ? "Send a new request" : "Build or revise", () => {
+      controls.append(button(prototype.task?.status === "needs-input" ? "Send a new request" : "Build or revise", () => {
         const source = project?.editions.find((edition) => edition.id === goal.value);
         void runPrototypeAction(() => window.demoCreator.startPrototype(
           prototype.id,
@@ -21688,6 +21689,7 @@ function renderProjectPrototypes(): HTMLElement {
         ));
       }, { className: "button", disabled: prototypeBusy || Boolean(prototype.candidate) }));
     }
+    card.append(controls);
     if (prototype.task?.status === "running") {
       controls.append(
         button("Refresh status", () =>
@@ -21895,7 +21897,6 @@ function renderProjectPrototypes(): HTMLElement {
       }
       card.append(source);
     }
-    card.append(controls);
     list.append(card);
   }
   section.append(list);

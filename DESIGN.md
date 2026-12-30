@@ -270,6 +270,14 @@ The app shell is a 40px title bar above a three-column workspace: Projects (180p
 
 Spacing uses the Fluent size ramp (2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48px). Most gaps inside a component are 8px. Gaps between regions are 12px to 24px. The canvas sheet has 24px side padding, and 12px when its container is 520px or narrower.
 
+Canvas content adapts to the available pane, not the outer window. Keep related
+actions in a natural inline row when they fit and wrap the group when they do
+not. Keep primary actions distinct from supporting actions, labels readable,
+and content within the canvas. Use the title, subtitle, body, and caption
+roles above to distinguish hierarchy without introducing another type family.
+Forms and editors reflow; only intrinsically wide content such as code or
+tables scrolls inside its own region.
+
 The Pack contact sheet stacks three sticky layers at the top of its scroll area:
 1. The header, 72px tall, with a hairline under it.
 2. The filter field, 34px tall, with 12px above and below, pinned at 72px.

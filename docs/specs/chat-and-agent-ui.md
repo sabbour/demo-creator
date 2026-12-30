@@ -1013,6 +1013,14 @@ and extension support are not required to complete this foundation.
   At supported desktop widths, primary controls remain visible without
   page-wide or canvas-content horizontal overflow. At 720 CSS pixels or less,
   Chat sits below the canvas; above 720 CSS pixels, it sits beside the canvas.
+  Every canvas adapts to its actual available width, including when the author
+  resizes the Chat split while the window stays fixed. Keep a natural inline
+  row when it fits; wrap related actions as a group when it does not. Keep
+  labels readable and actions reachable without clipping or overlap. Use
+  Fluent hierarchy: title, section heading, body, and metadata stay distinct;
+  identify the primary action and group supporting controls beside it. Forms
+  and editors reflow, text and media fit their pane, and only intrinsically
+  wide content such as tables or code scrolls inside its own region.
 - **CHAT-33:** Save conversation history, committed project edits, and canvas
   context: provider and canvas type, instance ID, owning session ID, project
   and edition IDs, selected item IDs, and the last known source version.
