@@ -142,6 +142,16 @@ Keep the artifact hashes with the version and verify both before loading
 the preview. The version's `contentHash` is the approved review digest.
 Apply creates no Edition.
 
+The renderer retrieves an exact saved stage with
+`loadAppliedPrototype(prototypeId, revision, contentHash)`. It returns
+`{ prototypeId, revision, contentHash, stageId, previewHtml, manifest }`.
+Use `prototypeStageUrl(stageId)` to open the stage in an isolated frame;
+do not insert `previewHtml` into the author page. The stage ID is opaque
+and includes the Project, Prototype, revision, and content hash. The
+applied version remains available after a later Apply. Older versions
+without a saved stage stay readable and return an explicit error when
+their stage is requested.
+
 **Isolate each preview.** Main hosts review, preflight, and rehearsal previews
 in a script-only sandbox with an opaque origin and no preload or app bridge.
 The host denies network requests, navigation away from the loaded artifact,

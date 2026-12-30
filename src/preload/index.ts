@@ -95,6 +95,8 @@ const api: DesktopApi = {
   editPrototype: (prototypeId, expectedRevision, path, content) =>
     ipcRenderer.invoke(prototypeIpcChannels.edit, prototypeId, expectedRevision, path, content),
   stopPrototype: (prototypeId) => ipcRenderer.invoke(prototypeIpcChannels.stop, prototypeId),
+  loadAppliedPrototype: (prototypeId, revision, contentHash) =>
+    ipcRenderer.invoke(prototypeIpcChannels.applied, prototypeId, revision, contentHash),
   getAgentAlerts: async () => appAlertSettingsStatusSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getAlerts)),
   setAgentAlerts: async (settings) => appAlertSettingsStatusSchema.parse(

@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { PrototypeWorkspace } from "../src/main/prototype-workspace.js";
+import { prototypeStageUrl } from "../src/shared/prototype-stage.js";
+import { makeTestDirectory } from "./helpers.js";
+
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const manifest = {
+  schemaVersion: 1 as const,
+  initialScreenId: "home",
+  screens: [
+    { screenId: "home", controls: [{ target: "next", kind: "click" as const }] },
+    { screenId: "details", controls: [] },
+  ],
+  interactions: [{ interactionId: "next", screenId: "home", target: "next", kind: "click" as const, destinationScreenId: "details" }],
+};
+
+async function fixture(t: Parameters<typeof makeTestDirectory>[0]) {
+  const directory = (await makeTestDirectory(t, ".test-prototype-applied-")).path;
+  await mkdir(path.join(directory, ".demo-creator"));
+  const pin = { packId: "sample", version: "1.0.0", contentHash: hash("pack") };
+  const project = {
+    schemaVersion: 3 as const, id: randomUUID(), name: "Applied stage", description: "Build a stage.",
+    references: [], editions: [], packDependencies: [pin],
+  };
+  let version = hash("project");
+  const context = () => ({ filePath: path.join(directory, "demo.yaml"), project: structuredClone(project), version });
+  const store = {
+    getOpenProjectContext: context,
+    withProjectWriteLock: async (action: () => Promise<unknown>) => action(),
+    assertCurrentVersion: async (expected: string) => assert.equal(expected, version),
+  };
+  const files = [
+    { path: "consumer/manifest.json", bytes: Buffer.from(JSON.stringify({
+      schemaVersion: 2, packId: pin.packId, packVersion: pin.version, dependencies: [], dependencyComponents: [],
+      dependencyTokens: [], dependencyIcons: [], componentIconUsage: [], templateIconUsage: [], scopeId: "sample",
+      components: [{ componentId: "sample", sourcePath: "consumer/sample.tsx", exportName: "Sample", usage: "Render.",
+        supportedProfiles: ["desktop-light"], api: { props: [], fieldRoles: [], slots: [], events: [], variants: [], states: [] },
+        examplePath: "consumer/example.tsx" }], templates: [], identityMap: [],
+      tokenFiles: { css: "consumer/tokens.css", json: "consumer/tokens.json" }, tokens: [],
+      patterns: "design/patterns.json", api: "consumer/api.json", apiDocs: "consumer/API.md",
+      guide: "consumer/guide.md", readme: "consumer/README.md",
+    })) },
+    { path: "design/patterns.json", bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, patterns: [{
+      patternId: "sample", name: "Sample", type: "list-browse", componentIds: [], tokenIds: [], evidence: [],
+      layouts: [{ profileId: "desktop-light", stateId: "default", breakpoint: { minWidth: 320, maxWidth: 1280 },
+        regions: [], placements: [], form: null }],
+    }] })) },
+    { path: "consumer/tokens.json", bytes: Buffer.from(JSON.stringify({ tokens: [] })) },
+  ];
+  const output = (label = "Original", withManifest = true) => JSON.stringify({
+    files: [{ path: "src/App.tsx", content: `import React, {useState} from "react";
+      export default function App(){const [screen,setScreen]=useState("home");
+      return <main data-prototype-screen={screen}><h1>${label}</h1>{screen==="home" &&
+      <button data-prototype-target="next" data-prototype-interaction="next" onClick={()=>setScreen("details")}>Next</button>}</main>;}` }],
+    ...(withManifest ? { manifest } : {}),
+    basePackId: pin.packId,
+    compositions: [{ packId: pin.packId, composition: { patternId: "sample", profileId: "desktop-light",
+      regions: [], gaps: [], validation: null } }],
+  });
+  let result = output();
+  const workspace = () => new PrototypeWorkspace({
+    projectStore: store as never,
+    agentTasks: {
+      startProject: async () => randomUUID(), parentSessionId: () => "parent",
+      refresh: async () => {}, task: async () => ({ status: "completed", result }),
+      cancelProject: async () => "stopped",
+    } as never,
+    ensureParentSession: async () => {},
+    library: { load: async () => ({
+      record: pin, manifest: { consumerManifestPath: "consumer/manifest.json", dependencies: [] }, files,
+    } as never) },
+  });
+  const statePath = path.join(directory, ".demo-creator", "prototypes.json");
+  const loadState = async () => JSON.parse(await readFile(statePath, "utf8"));
+  const saveState = async (state: unknown) => writeFile(statePath, JSON.stringify(state));
+  const candidate = async (workspace: PrototypeWorkspace) => {
+    const state = await workspace.create({ name: "Stage", scenario: "Build a stage." });
+    const id = state.prototypes[0]!.id;
+    await workspace.start(id, "Build the stage.");
+    return (await workspace.refresh(id)).prototypes[0]!.candidate!;
+  };
+  return { workspace, candidate, loadState, saveState, setResult: (value: string) => { result = value; },
+    output, setVersion: (value: string) => { version = value; }, project, manifest };
+}
+
+test("applied stage survives candidate removal, a new Apply, and reopening; legacy versions stay readable", async (t) => {
+  const f = await fixture(t);
+  const first = f.workspace();
+  const candidate = await f.candidate(first);
+  assert.match(candidate.previewHtml, /demo-creator:prototype-stage/u);
+  assert.deepEqual(candidate.manifest, f.manifest);
+  assert.equal(candidate.checks.every((item) => item.status === "passing"), true);
+  const applied = await first.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
+  assert.equal(applied.prototypes[0]!.candidate, undefined);
+  const reopened = f.workspace();
+  const artifacts = await reopened.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash);
+  assert.equal(artifacts.previewHtml, candidate.previewHtml);
+  assert.deepEqual(artifacts.manifest, candidate.manifest);
+  assert.equal(artifacts.stageId, hash(JSON.stringify([f.project.id, candidate.prototypeId, 1, candidate.contentHash])));
+  assert.equal(prototypeStageUrl(artifacts.stageId), `prototype-stage://preview/${artifacts.stageId}`);
+  assert.equal(await reopened.previewForStage(artifacts.stageId), candidate.previewHtml);
+  assert.equal(await reopened.previewForStage(candidate.id), undefined);
+  assert.equal(await reopened.previewForStage(hash("other")), undefined);
+
+  f.setResult(f.output("Later"));
+  await reopened.start(candidate.prototypeId, "Build a second stage.");
+  const second = (await reopened.refresh(candidate.prototypeId)).prototypes[0]!.candidate!;
+  await reopened.apply(candidate.prototypeId, second.id, second.contentHash);
+  const exact = await f.workspace().loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash);
+  assert.equal(exact.previewHtml, candidate.previewHtml);
+  assert.notEqual((await f.workspace().loadAppliedPrototype(candidate.prototypeId, 2, second.contentHash)).previewHtml, candidate.previewHtml);
+
+  const state = await f.loadState();
+  state.prototypes[0].versions.push({ id: "legacy", revision: 3, contentHash: hash("legacy"), createdAt: new Date().toISOString(), packPins: [], files: [] });
+  await f.saveState(state);
+  assert.equal((await f.workspace().load()).prototypes[0]!.versions.at(-1)!.revision, 3);
+  await assert.rejects(f.workspace().loadAppliedPrototype(candidate.prototypeId, 3, hash("legacy")), /no saved stage/u);
+  await assert.rejects(f.workspace().loadAppliedPrototype(candidate.prototypeId, 1, hash("wrong")), /missing/u);
+});
+
+test("Apply rejects changed candidate bytes, stale project revision, and interrupted writes without publishing artifacts", async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  const original = await f.loadState();
+  const changed = structuredClone(original);
+  changed.prototypes[0].candidate.previewHtml += "changed";
+  await f.saveState(changed);
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /bytes changed/u);
+  assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
+  await f.saveState(original);
+  f.setVersion(hash("new-project"));
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /input changed/u);
+  await f.saveState(original);
+  f.setVersion(hash("project"));
+  Object.defineProperty(workspace, "writeState", { value: async () => { throw new Error("interrupted write"); } });
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /interrupted write/u);
+  assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
+  assert.equal((await f.loadState()).prototypes[0].candidate.id, candidate.id);
+});
+
+test("saved preview and manifest hashes reject altered bytes even when an artifact hash is also changed", async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
+  const original = await f.loadState();
+  const changed = structuredClone(original);
+  changed.prototypes[0].versions[0].artifacts.previewHtml += "changed";
+  await f.saveState(changed);
+  await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /hashes do not match/u);
+  changed.prototypes[0].versions[0].artifacts.previewHash = hash(changed.prototypes[0].versions[0].artifacts.previewHtml);
+  await f.saveState(changed);
+  await assert.rejects(workspace.previewForStage(hash(JSON.stringify([f.project.id, candidate.prototypeId, 1, candidate.contentHash]))), /hashes do not match/u);
+  await f.saveState(original);
+  const manifestChange = structuredClone(original);
+  manifestChange.prototypes[0].versions[0].artifacts.manifest.screens[1].controls = [{ target: "other", kind: "click" }];
+  await f.saveState(manifestChange);
+  await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /hashes do not match/u);
+});
+
+test("legacy candidates without a manifest still apply as non-playable versions", async (t) => {
+  const f = await fixture(t);
+  f.setResult(f.output("Legacy", false));
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  assert.equal(candidate.manifest, undefined);
+  const applied = await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
+  assert.equal(applied.prototypes[0]!.versions[0]!.artifacts, undefined);
+  await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /no saved stage/u);
+});
