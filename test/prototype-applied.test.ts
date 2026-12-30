@@ -84,7 +84,8 @@ async function fixture(t: Parameters<typeof makeTestDirectory>[0]) {
     return (await workspace.refresh(id)).prototypes[0]!.candidate!;
   };
   return { workspace, candidate, loadState, saveState, setResult: (value: string) => { result = value; },
-    output, setVersion: (value: string) => { version = value; }, project, manifest };
+    output, setVersion: (value: string) => { version = value; },
+    setPin: (value: string) => { pin.contentHash = value; }, project, manifest };
 }
 
 test("applied stage survives candidate removal, a new Apply, and reopening; legacy versions stay readable", async (t) => {
@@ -96,6 +97,7 @@ test("applied stage survives candidate removal, a new Apply, and reopening; lega
   assert.equal(candidate.checks.every((item) => item.status === "passing"), true);
   const applied = await first.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
   assert.equal(applied.prototypes[0]!.candidate, undefined);
+  assert.equal(applied.prototypes[0]!.versions[0]!.artifacts, undefined);
   const reopened = f.workspace();
   const artifacts = await reopened.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash);
   assert.equal(artifacts.previewHtml, candidate.previewHtml);
@@ -137,6 +139,9 @@ test("Apply rejects changed candidate bytes, stale project revision, and interru
   await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /input changed/u);
   await f.saveState(original);
   f.setVersion(hash("project"));
+  f.setPin(hash("changed-pack"));
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /exact Pack pins changed/u);
+  f.setPin(hash("pack"));
   Object.defineProperty(workspace, "writeState", { value: async () => { throw new Error("interrupted write"); } });
   await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /interrupted write/u);
   assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
@@ -160,6 +165,11 @@ test("saved preview and manifest hashes reject altered bytes even when an artifa
   const manifestChange = structuredClone(original);
   manifestChange.prototypes[0].versions[0].artifacts.manifest.screens[1].controls = [{ target: "other", kind: "click" }];
   await f.saveState(manifestChange);
+  await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /hashes do not match/u);
+  await f.saveState(original);
+  const bytesChange = structuredClone(original);
+  bytesChange.prototypes[0].versions[0].artifacts.manifestJson += " ";
+  await f.saveState(bytesChange);
   await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /hashes do not match/u);
 });
 
