@@ -213,7 +213,7 @@ export const packConsumerCheckResultSchemaV1 = z.strictObject({
     elapsedMs: z.number().int().nonnegative(),
   }),
   failureReasons: z.array(text).max(32),
-  checkerVersion: z.literal(packConsumerCheckCheckerVersion),
+  checkerVersion: z.string().min(1).max(64),
   kitDigest: packResolvedKitDigestSchemaV1,
 });
 export type PackConsumerCheckResultV1 = z.infer<typeof packConsumerCheckResultSchemaV1>;

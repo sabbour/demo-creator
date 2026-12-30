@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   packBriefSchemaV1,
   packCreationTaskSchemaV1,
@@ -1106,6 +1107,7 @@ export class PackCreatorService {
   private activePreview: ActivePreview | undefined;
   private savingReference = false;
   private persisted: PackStoreExpectedV1;
+  private persistedConsumerCheck: PackWorkspaceSnapshotV1["consumerCheck"];
   /** A revision that differs from the saved files only in preview state. */
   private previewOnlyRevision: number | null = null;
   private workspaceSaved: boolean;
@@ -1124,6 +1126,7 @@ export class PackCreatorService {
     this.snapshot = validatePackWorkspaceSnapshot(initialSnapshot, this.sha256);
     this.draftPackage = initialDraftPackage;
     this.workspaceSaved = initiallySaved;
+    this.persistedConsumerCheck = initiallySaved ? this.snapshot.consumerCheck ?? null : null;
     if (dependencies.consumerCheckAdapter) {
       this.consumerCheck = new PackConsumerSmokeTest(dependencies.consumerCheckAdapter);
     }
@@ -1299,7 +1302,8 @@ export class PackCreatorService {
   /** True when the saved workspace on disk matches the current revision. */
   isPersisted(): boolean {
     return this.workspaceSaved && (this.persisted.workspaceRevision === this.snapshot.revision ||
-      this.previewOnlyRevision === this.snapshot.revision);
+      this.previewOnlyRevision === this.snapshot.revision) &&
+      isDeepStrictEqual(this.persistedConsumerCheck, this.snapshot.consumerCheck ?? null);
   }
 
   /**
@@ -1829,6 +1833,7 @@ export class PackCreatorService {
       candidateRevision: savedCandidate.revision,
       candidateHash: savedCandidate.contentHash,
     };
+    this.persistedConsumerCheck = savedSnapshot.consumerCheck ?? null;
     this.notifyPersisted();
     assertOwnerCurrent?.();
     return packSaveAcknowledgementSchemaV1.parse({
@@ -1851,7 +1856,7 @@ export class PackCreatorService {
     }
     if (this.workspaceSaved && !this.snapshot.candidate &&
         same(binding, this.currentBinding()) &&
-        this.persisted.workspaceRevision === this.snapshot.revision) {
+        this.isPersisted()) {
       assertOwnerCurrent?.();
       return packSaveAcknowledgementSchemaV1.parse({
         schemaVersion: 1,
@@ -1897,6 +1902,7 @@ export class PackCreatorService {
       candidateRevision: null,
       candidateHash: null,
     };
+    this.persistedConsumerCheck = savedSnapshot.consumerCheck ?? null;
     this.notifyPersisted();
     assertOwnerCurrent?.();
     return packSaveAcknowledgementSchemaV1.parse({
@@ -1992,6 +1998,7 @@ export class PackCreatorService {
         candidateRevision: candidate?.revision ?? null,
         candidateHash: candidate?.contentHash ?? null,
       };
+      this.persistedConsumerCheck = savedSnapshot.consumerCheck ?? null;
       this.setSnapshot(savedSnapshot);
       this.notifyPersisted();
       return this.currentSnapshot();
@@ -3125,18 +3132,23 @@ export class PackCreatorService {
   }
 
   private consumerCheckGap(): string | null {
-    if (!this.consumerCheck) return "Run the bounded consumer smoke test before completion or acceptance.";
     if (!this.draftPackage) return "Resolve the consumer kit before the usability check.";
     const result = this.snapshot.consumerCheck;
+    if (!this.consumerCheck && !result) return "Run the bounded consumer smoke test before completion or acceptance.";
     if (!result || result.status !== "passed") {
       return "The bounded consumer smoke test must pass for the current kit.";
     }
     const digest = resolvedConsumerKitDigest(this.draftPackage, this.sha256);
-    if (JSON.stringify(result.kitDigest) !== JSON.stringify(digest) ||
-        result.checkerVersion !== packConsumerCheckCheckerVersion) {
+    if (!isDeepStrictEqual(result.kitDigest, digest) ||
+        result.checkerVersion !== packConsumerCheckCheckerVersion ||
+        !isDeepStrictEqual(result.recipe, this.consumerRecipe(digest, result.recipe.seed))) {
       return "The resolved kit or consumer checker changed. Run a new consumer smoke test.";
     }
     return null;
+  }
+
+  private consumerRecipe(digest: ReturnType<typeof resolvedConsumerKitDigest>, seed = `pack-${digest.sha256.slice(0, 16)}`) {
+    return buildStaticConsumerCheckRecipe(this.consumerManifest(), seed);
   }
 
   consumerCheckPending(): boolean {
@@ -3168,6 +3180,15 @@ export class PackCreatorService {
     modelId: string,
     signal?: AbortSignal,
   ): Promise<void> {
+    if (!this.draftPackage || !same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack kit changed before the usability check.");
+    }
+    const existing = this.snapshot.consumerCheck;
+    const currentDigest = resolvedConsumerKitDigest(this.draftPackage, this.sha256);
+    if (existing?.status === "passed" &&
+        existing.checkerVersion === packConsumerCheckCheckerVersion &&
+        isDeepStrictEqual(existing.kitDigest, currentDigest) &&
+        isDeepStrictEqual(existing.recipe, this.consumerRecipe(currentDigest, existing.recipe.seed))) return;
     if (!modelId || !this.dependencies.model.isModelAvailable(modelId)) {
       throw new PackCreatorError(
         "model-failure",
@@ -3180,25 +3201,13 @@ export class PackCreatorService {
         "The bounded consumer smoke-test runner is unavailable in this app build.",
       );
     }
-    if (!this.draftPackage || !same(binding, this.currentBinding())) {
-      throw new PackCreatorError("stale-identity", "The Pack kit changed before the usability check.");
-    }
-    const existing = this.snapshot.consumerCheck;
-    const currentDigest = resolvedConsumerKitDigest(this.draftPackage, this.sha256);
-    if (existing?.status === "passed" &&
-        existing.checkerVersion === packConsumerCheckCheckerVersion &&
-        JSON.stringify(existing.kitDigest) === JSON.stringify(currentDigest)) return;
-    const manifest = this.consumerManifest();
-    const seed = this.snapshot.consumerCheck?.recipe.seed ??
-      `pack-${resolvedConsumerKitDigest(this.draftPackage, this.sha256).sha256.slice(0, 16)}`;
-    const recipe = buildStaticConsumerCheckRecipe(manifest, seed);
+    const recipe = this.consumerRecipe(currentDigest, existing?.recipe.seed);
     const result = await this.consumerCheck.run(
       this.draftPackage, recipe, this.sha256, modelId, this.currentSnapshot(), signal,
     );
     if (!same(binding, this.currentBinding())) return;
     if (result.status === "passed" &&
-        JSON.stringify(result.kitDigest) !==
-          JSON.stringify(resolvedConsumerKitDigest(this.draftPackage, this.sha256))) {
+        !isDeepStrictEqual(result.kitDigest, resolvedConsumerKitDigest(this.draftPackage, this.sha256))) {
       return;
     }
     this.setSnapshot({ ...this.snapshot, consumerCheck: result });
@@ -3249,6 +3258,10 @@ export class PackCreatorService {
       }
       const consumerGap = this.consumerCheckGap();
       if (consumerGap) blockers.push(consumerGap);
+      else if (this.snapshot.consumerCheck?.status === "passed" &&
+          !isDeepStrictEqual(this.persistedConsumerCheck, this.snapshot.consumerCheck)) {
+        blockers.push("Save the current consumer smoke result before library acceptance.");
+      }
       if (this.draftPackage.manifest.status !== "executable-candidate") {
         blockers.push(...this.draftPackage.manifest.validation
           .filter((record) => record.check !== "rights" && record.status !== "passing")
@@ -3298,6 +3311,10 @@ export class PackCreatorService {
         this.persisted.candidateHash !== candidate.contentHash) {
       throw new PackCreatorError("persistence-failure", "Save the current Pack draft before library acceptance.");
     }
+    if (this.snapshot.consumerCheck?.status === "passed" &&
+        !isDeepStrictEqual(this.persistedConsumerCheck, this.snapshot.consumerCheck)) {
+      throw new PackCreatorError("persistence-failure", "Save the current consumer smoke result before library acceptance.");
+    }
     if (this.snapshot.build?.status !== "succeeded" ||
         draftPackage.manifest.build.status !== "succeeded") {
       throw new PackCreatorError("build-failure", "A successful Pack build is required before library acceptance.");
@@ -3316,6 +3333,9 @@ export class PackCreatorService {
     }
     const consumerGap = this.consumerCheckGap();
     if (consumerGap) throw new PackCreatorError("required-evidence", consumerGap);
+    if (!isDeepStrictEqual(this.persistedConsumerCheck, this.snapshot.consumerCheck ?? null)) {
+      throw new PackCreatorError("persistence-failure", "Save the current consumer smoke result before library acceptance.");
+    }
     const actualContentHash = validatePackPackageBytesForFormat(
       new TextEncoder().encode(draftPackage.manifestYaml),
       draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),

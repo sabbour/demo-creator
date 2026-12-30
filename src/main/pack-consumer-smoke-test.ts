@@ -4,6 +4,7 @@ import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import type { PackPreviewBindingV1, PackPreviewEventV1 } from "../shared/pack-runtime.js";
 import type { PackConsumerManifestV2 } from "../shared/pack-consumer.js";
 import { packConsumerManifestSchemaV2 } from "../shared/pack-consumer.js";
+import { computePackContentHash } from "../shared/pack-validation.js";
 import {
   packConsumerCheckCheckerVersion,
   packConsumerCheckDefaultLimitsV1,
@@ -68,7 +69,7 @@ export interface PackConsumerSmokeAdapter {
 
 export function resolvedConsumerKitDigest(
   draft: PackDraftPackageV1,
-  _sha256: (bytes: Uint8Array) => string,
+  sha256: (bytes: Uint8Array) => string,
 ): PackResolvedKitDigestV1 {
   const manifest = draft.manifest;
   const kitPaths = draft.files
@@ -82,12 +83,13 @@ export function resolvedConsumerKitDigest(
   for (const file of kitPaths) {
     packageHash.update(file.path).update("\0").update(file.bytes);
   }
-  const packageHasher = createHash("sha256")
-    .update(draft.manifestYaml);
-  for (const file of [...draft.files].sort((left, right) => left.path.localeCompare(right.path))) {
-    packageHasher.update("\0").update(file.path).update("\0").update(file.bytes);
-  }
-  const packageContentHash = packageHasher.digest("hex");
+  const packageContentHash = computePackContentHash(
+    new TextEncoder().encode(draft.manifestYaml),
+    draft.files.map((file) => ({
+      path: file.path, byteCount: file.bytes.byteLength, sha256: sha256(file.bytes),
+    })),
+    sha256,
+  );
   return {
     schemaVersion: 1,
     sha256: packageHash.digest("hex"),

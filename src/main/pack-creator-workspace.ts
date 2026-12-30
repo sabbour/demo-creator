@@ -12171,17 +12171,36 @@ export class PackCreatorWorkspaceService {
         throw new PackCreatorError("stale-identity", "The Pack changed after the draft save.");
       }
       if (snapshot.build?.status === "succeeded") {
+        let smokeError: unknown;
         try {
           await workspace.service.runConsumerCheck(binding, modelId, controller.signal);
         } catch (error) {
-          if (controller.signal.aborted ||
-              !sameBinding(binding, workspaceBinding(workspace.service.currentSnapshot())) ||
-              workspace.service.currentSnapshot().consumerCheck?.status !== "failed") {
-            throw new PackCreatorError(
-              error instanceof PackCreatorError ? error.code : "required-evidence",
-              `Consumer smoke test unavailable: ${copilotErrorMessage(error)}`,
-            );
+          smokeError = error;
+        }
+        const current = workspace.service.currentSnapshot();
+        if (!controller.signal.aborted && this.openWorkspaces.get(window) === workspace &&
+            sameBinding(binding, workspaceBinding(current)) &&
+            current.consumerCheck && !workspace.service.isPersisted()) {
+          try {
+            await workspace.service.saveDraft(binding, () =>
+              this.assertSaveOwnerCurrent(window, workspace, binding));
+          } catch (error) {
+            const persistenceError = new PackCreatorError("persistence-failure",
+              `Could not save the consumer smoke result: ${copilotErrorMessage(error)}`);
+            if (smokeError) {
+              throw new AggregateError([smokeError, persistenceError],
+                `${copilotErrorMessage(smokeError)}; ${persistenceError.message}`);
+            }
+            throw persistenceError;
           }
+        }
+        if (smokeError && (controller.signal.aborted ||
+            !sameBinding(binding, workspaceBinding(workspace.service.currentSnapshot())) ||
+            workspace.service.currentSnapshot().consumerCheck?.status !== "failed")) {
+          throw new PackCreatorError(
+            smokeError instanceof PackCreatorError ? smokeError.code : "required-evidence",
+            `Consumer smoke test unavailable: ${copilotErrorMessage(smokeError)}`,
+          );
         }
       }
       snapshot = workspace.service.currentSnapshot();
