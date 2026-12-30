@@ -18,7 +18,7 @@ import {
   createComponentPackEditorState,
   patternResultStatus,
 } from "../src/renderer/component-pack-editor/model.js";
-import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
+import { componentPackCaptureHistoryFixture, componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { componentPackCoverage } from "../src/shared/pack-component-coverage.js";
 import { makeTestDirectory } from "./helpers.js";
 
@@ -33,6 +33,19 @@ test("Component Pack editor model opens Overview and exposes the ten-state grid"
   assert.equal(model.values["color-brand"]?.[0]?.value, "#006CBE");
   assert.equal(model.sampleValue, true);
   assert.deepEqual(model.dependencies, []);
+});
+
+test("Component Pack history keeps 37 decisions and minimum coverage distinct", () => {
+  const snapshot = componentPackCaptureHistoryFixture();
+  const model = componentPackEditorModel(snapshot);
+  assert.equal(snapshot.selectedEvidence.length, 37);
+  assert.deepEqual(["auto-masked", "reviewed", "rejected"].map((review) =>
+    snapshot.selectedEvidence.filter((item) => item.review === review).length), [20, 14, 3]);
+  assert.deepEqual(model.coverage.blockers, []);
+  assert.deepEqual(model.coverage.fidelityMissing, []);
+  assert.deepEqual(model.coverage.residualGaps, []);
+  assert.equal(model.components.length, 8);
+  assert.equal(model.coverage.design.filter((item) => item.count).length, 7);
 });
 
 test("Component Pack editor model caches snapshots and pre-indexes fidelity status", () => {

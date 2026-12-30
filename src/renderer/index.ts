@@ -6262,7 +6262,8 @@ function renderCanvasHost(): void {
   browserHost.hidden = !browserVisible;
   const title = packScreen ? "Pack workspace" : homeView ? "Project" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
-    : active ? canvasLabel(active) : "No editor open";
+    : view.kind === "project" ? "Project canvas" : view.kind === "references" ? "References"
+      : active ? canvasLabel(active) : "No editor open";
   canvasTitle.textContent = active && sdkCanvasAvailability.get(active.instanceId)?.status === "unavailable"
     ? `${title} — SDK unavailable; local editor remains open`
     : title;
@@ -21311,9 +21312,9 @@ function renderProject(): void {
     next.append(actions);
   }
   next.append(references);
+  page.append(heading);
   page.append(renderProjectPrototypes());
   if (typeof demoCreation !== "undefined" && demoCreation && project.id === demoCreation.projectId) page.append(renderDemoCreation("canvas"));
-  page.append(heading);
   if (edition && cues.length > 0) {
     const storyboard = makeSection("Storyboard",
       `${edition.name || "Untitled edition"} · ${cues.length} ${cues.length === 1 ? "cue" : "cues"}`);
@@ -21650,13 +21651,16 @@ function renderProjectPrototypes(): HTMLElement {
       "state-badge",
     ));
     card.append(header, textElement("p", prototype.scenario, "section-description"));
+    const createActions = document.createElement("div");
+    createActions.className = "project-prototype-create-actions";
+    const controls = document.createElement("div");
+    controls.className = "project-prototype-controls";
     if (prototype.versions.length) {
-      card.append(button("Create demo from this Prototype", () => openDemoCreation(prototype.id), {
+      createActions.append(button("Create demo from this Prototype", () => openDemoCreation(prototype.id), {
         className: "button button-quiet", disabled: isDirty() || Boolean(demoCreation),
       }));
     }
-    const controls = document.createElement("div");
-    controls.className = "project-prototype-controls";
+    if (createActions.childElementCount) card.append(createActions);
     if (!prototype.task || ["failed", "interrupted", "needs-input"].includes(prototype.task.status)) {
       const goal = document.createElement("select");
       goal.setAttribute("aria-label", "Prototype goal Story");
@@ -21694,7 +21698,7 @@ function renderProjectPrototypes(): HTMLElement {
         { className: "button button-danger", disabled: prototypeBusy }),
       );
     }
-    if (prototype.task && prototype.task.status !== "running") {
+    if (prototype.task && prototype.task.status !== "running" && !prototype.candidate) {
       controls.append(button("Refresh status", () =>
         void runPrototypeAction(() => window.demoCreator.refreshPrototype(prototype.id)),
       { disabled: prototypeBusy }));
@@ -21863,7 +21867,9 @@ function renderProjectPrototypes(): HTMLElement {
       details.append(reviewControls);
       card.append(details);
     }
-    if (prototype.task?.status === "needs-input") card.append(textElement("p", prototype.task.message, "section-description"));
+    if (prototype.task?.status === "needs-input" && prototype.task.message !== `Prototype ${prototype.name}`) {
+      card.append(textElement("p", prototype.task.message, "section-description"));
+    }
     if (prototype.task?.error) card.append(textElement("p", prototype.task.error, "director-load-error"));
     if (prototype.task?.correction) card.append(textElement("p",
       prototype.task.correction.sent ? "One mechanical correction was sent to this active task." :

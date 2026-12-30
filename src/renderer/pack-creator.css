@@ -171,6 +171,11 @@
   margin-bottom: var(--size120);
 }
 
+.pack-creator:has(> .component-pack-editor-host) {
+  width: 100%;
+  max-width: none;
+}
+
 .pack-creator-header > div:first-child {
   min-width: 0;
 }

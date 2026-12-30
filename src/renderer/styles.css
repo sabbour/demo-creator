@@ -6910,6 +6910,21 @@ p {
   align-items: center;
 }
 
+.demo-creation .field {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--size120);
+}
+
+.demo-creation .field > * {
+  min-width: 0;
+}
+
+.demo-creation .field .fui-Field__label {
+  text-align: left;
+}
+
 .demo-creation select,
 .demo-creation input {
   min-width: 0;
@@ -6999,10 +7014,12 @@ h4.fui-Text {
 }
 
 .project-prototypes {
-  max-width: 790px;
+  width: 100%;
+  max-width: none;
 }
 
 .project-prototype-actions,
+.project-prototype-create-actions,
 .project-prototype-controls,
 .project-prototype-card-header {
   display: flex;
@@ -7033,6 +7050,18 @@ h4.fui-Text {
   margin: 0;
 }
 
+.project-prototype-create-actions {
+  margin-bottom: var(--size120);
+}
+
+.project-prototype-actions {
+  margin-top: var(--size80);
+}
+
+.project-prototype-controls {
+  align-items: flex-end;
+}
+
 .project-prototype-list {
   display: grid;
   gap: var(--size160);
@@ -7054,7 +7083,8 @@ h4.fui-Text {
 
 .project-prototype-preview {
   width: 100%;
-  min-height: 480px;
+  min-height: 240px;
+  height: clamp(240px, 32vh, 360px);
   margin-top: var(--size120);
   border: 1px solid var(--line);
   border-radius: var(--borderRadiusMedium);
@@ -7121,11 +7151,29 @@ h4.fui-Text {
   font-weight: var(--fontWeightSemibold);
 }
 
+.canvas-host .project-overview {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+}
+
+.project-overview .form-stack,
+.project-overview .project-next-steps,
 .project-overview .project-storyboard {
-  max-width: 790px;
+  width: 100%;
+  max-width: none;
+}
+
+.project-overview .project-storyboard {
   padding: 0;
   border: 0;
   background: transparent;
+}
+
+.canvas-host .project-overview > .demo-creation {
+  width: 100%;
+  max-width: none;
+  margin: var(--size200) 0 var(--size240);
 }
 
 .project-storyboard > h2 {
@@ -10080,6 +10128,11 @@ svg.empty-state-icon {
   .canvas-work-area .content {
     padding-inline: var(--size120);
   }
+
+  .demo-creation .field {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--size40);
+  }
 }
 
 .canvas-work-area .content > .page {
@@ -10095,13 +10148,13 @@ svg.empty-state-icon {
   overflow-x: auto;
 }
 
-.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+.canvas-host :is(.project-prototype-actions, .project-prototype-create-actions, .project-prototype-controls, .project-first-story-actions,
   .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
   .pack-sheet-header-actions) .fluent-react-root > .fui-FluentProvider {
   display: contents;
 }
 
-.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+.canvas-host :is(.project-prototype-actions, .project-prototype-create-actions, .project-prototype-controls, .project-first-story-actions,
   .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
   .pack-sheet-header-actions, .component-pack-heading-row, .component-pack-section-heading,
   .component-pack-detail-heading, .component-pack-detail-footer) {
@@ -10110,7 +10163,7 @@ svg.empty-state-icon {
   flex-wrap: wrap;
 }
 
-.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+.canvas-host :is(.project-prototype-actions, .project-prototype-create-actions, .project-prototype-controls, .project-first-story-actions,
   .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
   .pack-sheet-header-actions, .component-pack-heading-row, .component-pack-section-heading,
   .component-pack-detail-heading, .component-pack-detail-footer) .fui-Button {
@@ -10120,7 +10173,7 @@ svg.empty-state-icon {
   overflow-wrap: anywhere;
 }
 
-.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+.canvas-host :is(.project-prototype-actions, .project-prototype-create-actions, .project-prototype-controls, .project-first-story-actions,
   .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
   .pack-sheet-header-actions) > .fluent-button-host {
   min-width: 0;
@@ -10150,13 +10203,22 @@ svg.empty-state-icon {
 }
 
 .canvas-host .project-prototype-controls .field {
+  flex: 0 1 180px;
   min-width: 0;
+  width: 180px;
   max-width: 100%;
 }
 
 .canvas-host .project-prototype-controls .field select {
   min-width: 0;
   max-width: 100%;
+}
+
+@container canvas-pane (max-width: 520px) {
+  .canvas-host .project-prototype-controls .field {
+    flex-basis: 140px;
+    width: 140px;
+  }
 }
 
 .canvas-host .edition-heading-primary-actions {

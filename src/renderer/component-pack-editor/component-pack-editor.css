@@ -17,13 +17,13 @@
 
 .component-pack-layout {
   display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
+  grid-template-columns: 240px minmax(0, 1fr);
   min-height: 100%;
 }
 
 .component-pack-navigator {
   min-width: 0;
-  padding: var(--size160) var(--size100);
+  padding: var(--size160) var(--size120);
   border-right: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground2);
 }
@@ -94,6 +94,7 @@
 .component-pack-inventory-item {
   display: flex;
   width: 100%;
+  min-width: 0;
   align-items: center;
   gap: var(--size80);
   padding: var(--size60) var(--size80);
@@ -163,6 +164,7 @@
 
 .component-pack-inventory-item {
   min-height: 42px;
+  overflow-wrap: anywhere;
   white-space: normal;
 }
 
@@ -196,7 +198,7 @@
 
 .component-pack-page {
   min-width: 0;
-  padding: var(--size200) 0;
+  padding: var(--size200) var(--size240);
 }
 
 .component-pack-page h2,
@@ -219,6 +221,7 @@
 
 .component-pack-next {
   display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--size40);
   margin: var(--size160) 0 var(--size240);
   padding: var(--size120) 0;
@@ -226,6 +229,7 @@
 }
 
 .component-pack-next h3 {
+  grid-column: 1;
   margin: 0;
   color: var(--colorNeutralForeground2);
   font-size: var(--fontSizeBody);
@@ -233,16 +237,21 @@
 }
 
 .component-pack-next strong {
+  grid-column: 1;
   font-size: var(--fontSizeSubtitle);
   line-height: var(--lineHeightSubtitle);
 }
 
 .component-pack-next p {
+  grid-column: 1;
   margin: 0;
   max-width: 65ch;
 }
 
 .component-pack-next .component-pack-button {
+  grid-column: 2;
+  grid-row: 1 / 4;
+  align-self: center;
   justify-self: start;
   margin-top: var(--size40);
 }
@@ -284,11 +293,34 @@
 }
 
 .component-pack-capture-history .component-pack-agent-capture-row {
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
 }
 
 .component-pack-capture-history .component-pack-capture-details {
+  grid-column: 2;
+  min-width: 100px;
+}
+
+.component-pack-capture-history .component-pack-queue-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--size20) var(--size120);
+}
+
+.component-pack-capture-history .component-pack-queue-copy .component-pack-badge {
+  grid-column: 2;
+  grid-row: 1 / 3;
+}
+
+.component-pack-capture-history .component-pack-queue-copy strong,
+.component-pack-capture-history .component-pack-queue-copy > span:not(.component-pack-badge) {
   grid-column: 1;
+}
+
+.component-pack-capture-history .component-pack-capture-content {
+  max-width: 560px;
 }
 
 .component-pack-heading-row,
@@ -822,6 +854,10 @@
 }
 
 @container component-pack-canvas (max-width: 720px) {
+  .component-pack-page {
+    padding-inline: var(--size160);
+  }
+
   .component-pack-coverage-group-heading {
     align-items: flex-start;
     flex-direction: column;
@@ -897,6 +933,16 @@
 @container component-pack-canvas (max-width: 520px) {
   .component-pack-page {
     padding-block: var(--size120);
+    padding-inline: var(--size120);
+  }
+
+  .component-pack-next {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .component-pack-next .component-pack-button {
+    grid-column: 1;
+    grid-row: auto;
   }
 
   .component-pack-badge.danger,
@@ -956,6 +1002,28 @@
 
   .component-pack-capture-history .component-pack-queue-copy {
     flex-basis: 100%;
+    grid-column: 1 / -1;
+    align-self: start;
+  }
+
+  .component-pack-capture-history .component-pack-agent-capture-row {
+    display: grid;
+    min-height: 64px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 var(--size80);
+  }
+
+  .component-pack-capture-history .component-pack-capture-details {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: end;
+    margin-top: var(--size240);
+  }
+
+  .component-pack-capture-history .component-pack-capture-details[open] {
+    grid-column: 1 / -1;
+    grid-row: auto;
+    margin-top: 0;
   }
 }
 
