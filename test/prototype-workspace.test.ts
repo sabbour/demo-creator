@@ -182,7 +182,7 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
   const reviewed = await workspace.refresh(created.prototypes[0]!.id);
   const review = reviewed.prototypes[0]!;
   assert.equal(
-    review.candidate?.checks.every((check) => check.status === "passing"),
+    review.candidate?.checks.filter((check) => check.id !== "stage-manifest").every((check) => check.status === "passing"),
     true,
     JSON.stringify(review.candidate?.checks),
   );
@@ -190,10 +190,14 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
   assert.match(review.candidate!.previewHtml, /Content-Security-Policy/u);
   assert.deepEqual(review.candidate!.manifest, stageFixtureManifest);
   assert.match(review.candidate!.previewHtml, /data-prototype-target/u);
+  const instanceId = `${review.candidate!.id}-${randomUUID()}`;
+  await workspace.confirmPrototypeStage(review.id, review.candidate!.id, review.candidate!.contentHash, instanceId, {
+    activeScreenId: "home", settled: true, controls: [{ target: "open", kind: "click", available: true }],
+  });
 
   version = hash("project-v2");
   await assert.rejects(
-    workspace.apply(review.id, review.candidate!.id, review.candidate!.contentHash),
+    workspace.apply(review.id, review.candidate!.id, review.candidate!.contentHash, instanceId),
     /input changed/u,
   );
   version = review.candidate!.projectVersion;
@@ -201,6 +205,7 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
     review.id,
     review.candidate!.id,
     review.candidate!.contentHash,
+    instanceId,
   );
   assert.equal(applied.prototypes[0]!.candidate, undefined);
   assert.equal(applied.prototypes[0]!.revision, 2);
@@ -622,7 +627,7 @@ test("Prototype normalizes consumer placement records from native child output",
   await workspace.start(created.prototypes[0]!.id, "Build the Prototype.");
   const refreshed = await workspace.refresh(created.prototypes[0]!.id);
   assert.equal(
-    Boolean(refreshed.prototypes[0]!.candidate?.checks.every((check) => check.status === "passing")),
+    Boolean(refreshed.prototypes[0]!.candidate?.checks.filter((check) => check.id !== "stage-manifest").every((check) => check.status === "passing")),
     true,
     JSON.stringify(refreshed.prototypes[0]!.candidate?.checks ?? refreshed.prototypes[0]!.task),
   );

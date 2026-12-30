@@ -88,8 +88,8 @@ const api: DesktopApi = {
   startPrototype: (prototypeId, message) =>
     ipcRenderer.invoke(prototypeIpcChannels.start, prototypeId, message),
   refreshPrototype: (prototypeId) => ipcRenderer.invoke(prototypeIpcChannels.refresh, prototypeId),
-  applyPrototype: (prototypeId, candidateId, candidateHash) =>
-    ipcRenderer.invoke(prototypeIpcChannels.apply, prototypeId, candidateId, candidateHash),
+  applyPrototype: (prototypeId, candidateId, candidateHash, instanceId) =>
+    ipcRenderer.invoke(prototypeIpcChannels.apply, prototypeId, candidateId, candidateHash, instanceId),
   discardPrototype: (prototypeId, candidateId) =>
     ipcRenderer.invoke(prototypeIpcChannels.discard, prototypeId, candidateId),
   editPrototype: (prototypeId, expectedRevision, path, content) =>
@@ -99,6 +99,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke(prototypeIpcChannels.applied, prototypeId, revision, contentHash),
   confirmPrototypeStage: (prototypeId, candidateId, candidateHash, instanceId, snapshot) =>
     ipcRenderer.invoke(prototypeIpcChannels.confirmStage, prototypeId, candidateId, candidateHash, instanceId, snapshot),
+  closePrototypeStage: (prototypeId, candidateId, instanceId) =>
+    ipcRenderer.invoke(prototypeIpcChannels.closeStage, prototypeId, candidateId, instanceId),
   getAgentAlerts: async () => appAlertSettingsStatusSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getAlerts)),
   setAgentAlerts: async (settings) => appAlertSettingsStatusSchema.parse(

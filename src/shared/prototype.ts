@@ -167,6 +167,7 @@ export const prototypeIpcChannels = {
   stop: "prototype:stop",
   applied: "prototype:applied",
   confirmStage: "prototype:confirm-stage",
+  closeStage: "prototype:close-stage",
 } as const;
 
 export const prototypeCreateRequestSchemaV1 = z.strictObject({
@@ -180,7 +181,7 @@ export interface PrototypeApi {
   createPrototype(request: z.infer<typeof prototypeCreateRequestSchemaV1>): Promise<PrototypeStateV1>;
   startPrototype(prototypeId: string, message: string): Promise<PrototypeStateV1>;
   refreshPrototype(prototypeId: string): Promise<PrototypeStateV1>;
-  applyPrototype(prototypeId: string, candidateId: string, candidateHash: string): Promise<PrototypeStateV1>;
+  applyPrototype(prototypeId: string, candidateId: string, candidateHash: string, instanceId?: string): Promise<PrototypeStateV1>;
   discardPrototype(prototypeId: string, candidateId: string): Promise<PrototypeStateV1>;
   editPrototype(
     prototypeId: string,
@@ -192,4 +193,5 @@ export interface PrototypeApi {
   loadAppliedPrototype(prototypeId: string, revision: number, contentHash: string): Promise<PrototypeAppliedArtifactsV1>;
   confirmPrototypeStage(prototypeId: string, candidateId: string, candidateHash: string,
     instanceId: string, snapshot: z.infer<typeof prototypeStageSnapshotSchemaV1>): Promise<PrototypeStateV1>;
+  closePrototypeStage(prototypeId: string, candidateId: string, instanceId: string): Promise<void>;
 }
