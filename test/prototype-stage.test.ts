@@ -158,7 +158,7 @@ for (const packaged of [false, true]) test(packaged
       await page.getByRole("textbox", { name: "Interaction input" }).fill("Northwind");
       await page.getByRole("button", { name: "Run interaction" }).click();
       await frame.locator("output").getByText("Northwind").waitFor();
-      assert.equal(await frame.locator("input").inputValue(), "Northwind");
+      assert.equal(await frame.locator("input").first().inputValue(), "Northwind");
       assert.equal(await frame.locator("h1").textContent(), "Details");
       assert.equal(await frame.locator("body").evaluate(() => typeof (window as unknown as { demoCreator?: unknown }).demoCreator), "undefined");
       assert.equal(await frame.locator("body").evaluate((_, port) =>
@@ -223,13 +223,21 @@ for (const packaged of [false, true]) test(packaged
   assert.match(result.failed, /disabled/u);
   assert.equal(result.afterFailed.observedInteraction, undefined);
   assert.equal(result.details.activeScreenId, "details");
-  assert.deepEqual(result.details.controls, [{ target: "name", kind: "type", available: true }]);
+  assert.deepEqual(result.details.controls, [{ target: "name", kind: "type", available: true }, { target: "other", kind: "type", available: true },
+    { target: "choice", kind: "select", available: true }]);
   assert.equal(result.title, "Details");
   assert.equal(result.changed.activeScreenId, "details");
+  assert.equal(result.retainedValue, "Northwind");
   assert.equal(result.field, "Northwind");
   assert.equal(result.output, "Northwind");
+  assert.equal(result.second, "Second");
+  assert.equal(result.retained, "Northwind");
+  assert.match(result.readOnly, /not an editable field/u);
+  assert.equal(result.readOnlySnapshot.controls[1].available, false);
   assert.match(result.badInput, /must be string/u);
-  assert.equal(result.final.observedInteraction.interactionId, "name");
+  assert.equal(result.selectedValue, "second");
+  assert.equal(result.selected.values.choice, "second");
+  assert.equal(result.final.observedInteraction.interactionId, "choice");
   assert.equal(result.afterNavigation, "prototype-stage://preview/fixture", stderr);
   assert.deepEqual(requests, []);
   const html = await readFile(path.join(directory, "frame.html"), "utf8");

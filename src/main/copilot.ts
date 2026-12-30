@@ -68,6 +68,7 @@ import {
   type PackChatActivityUpdate,
 } from "../shared/pack-chat-activity.js";
 import { packIntakeResponseSchemaV1 } from "../shared/pack-intake.js";
+import { normalizeDemoProposal } from "../shared/demo-actions.js";
 import { packLibraryChatDecisionSchemaV1 } from "../shared/pack-library-chat.js";
 import { agentStopMessage, type AgentStopCause } from "../shared/agent-stop-reasons.js";
 import { ToolLoopStopError } from "./agent-tool-loop-guard.js";
@@ -394,7 +395,7 @@ const projectSessionConfigurationSchema = z.object({
   modelId: z.string().min(1),
   customModelFingerprint: z.string().min(1).optional(),
   reasoningEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
-  taskName: z.enum(["demo-story-single", "demo-story-batch"]).optional(),
+  taskName: z.enum(["demo-story-single", "demo-story-batch", "demo-action-mapping"]).optional(),
   includeBrowserTools: z.boolean(),
   readOnly: z.boolean(),
   streaming: z.boolean(),
@@ -568,8 +569,11 @@ export function sessionOptions(
   agentRuntime?: Pick<AssembledAgentTaskRuntime, "agentName" | "profile" | "enableSkills" | "skillDirectories">,
   customModelBinding?: CustomModelBinding,
   programmaticToolCalling = false,
+  agentRuntimeDirectory = resolveAgentRuntimeDirectory(),
 ): CreateSessionOptions {
   const enableSkills = agentRuntime?.enableSkills ?? false;
+  const prototypeRuntime = agentRuntime?.agentName === "prototype" ? undefined :
+    assembleAgentTaskRuntime("prototype-build", { agentRuntimeDirectory });
   return {
     model: modelId,
     policy: { allowedModels: [modelId] },
@@ -648,17 +652,7 @@ export function sessionOptions(
       directories: [],
       definitions: [
         ...(agentRuntime ? [agentRuntime.profile] : []),
-        ...(agentRuntime?.agentName === "prototype" ? [] : [{
-          name: "prototype",
-          displayName: "Prototype",
-          description: "Builds reviewable interactive Prototype candidates from exact Pack consumer kits.",
-          prompt: [
-            "You are the Prototype agent. Build editable React simulations from the exact Pack consumer kits disclosed in the task.",
-            "Use synthetic content and local interaction state. Do not inspect or change source Packs, live products, Project records, sibling Prototypes, or credentials.",
-            "Return the exact JSON candidate contract requested by the host. The host owns private staging, offline build, checks, preview, Stop, review, and Apply.",
-          ].join(" "),
-          infer: false,
-        }]),
+        ...(prototypeRuntime ? [{ ...prototypeRuntime.profile, infer: false }] : []),
       ],
       ...(agentRuntime ? { selected: agentRuntime.agentName } : {}),
       localDiscoveryOnly: true,
@@ -2267,15 +2261,26 @@ export class CopilotService {
     if (reasoningEffort && !this.isReasoningEffortAvailable(modelId, reasoningEffort)) {
       throw new Error("The selected reasoning effort is no longer available for this model.");
     }
+    const taskName = request.demo ? "demo-action-mapping" : "demo-story-single";
     return this.generateWithSchema(
       prompt,
       modelId,
       "",
       request.demo ? generatedDemoChatResponseSchema : generatedChatResponseSchema,
-      normalizeGeneratedChatResponse,
+      (value) => {
+        const response = normalizeGeneratedChatResponse(value);
+        if (request.demo && !response.clarification) {
+          try {
+            return { ...response, story: normalizeDemoProposal(request.story, response.story, request.demo.manifest, request.demo.rewriteNarration) };
+          } catch (error) {
+            throw new z.ZodError([{ code: "custom", path: ["story"], message: error instanceof Error ? error.message : String(error) }]);
+          }
+        }
+        return response;
+      },
       reasoningEffort as ReasoningEffort | undefined,
       [], undefined, onMessageDelta, readOnly ? undefined : canvasOwner, true,
-      undefined, false, undefined, true, onActivity, "demo-story-single", expectedDisclosure, readOnly,
+      undefined, false, undefined, true, onActivity, taskName, expectedDisclosure, readOnly,
       undefined, projectId
     );
   }
@@ -3258,6 +3263,7 @@ export class CopilotService {
       taskName === "demo-welcome-setup" ||
       taskName === "demo-story-single" ||
       taskName === "demo-story-batch" ||
+      taskName === "demo-action-mapping" ||
       packChatTask;
     try {
       const interrupted = new Promise<never>((_resolve, reject) => {
@@ -3500,7 +3506,7 @@ export class CopilotService {
           }
         : undefined;
       const baseOptions = sessionOptions(
-          modelId, workDirectory, configDirectory, sessionInstructions, reasoningEffort, undefined, guardedBrowserTools, agentRuntime, customModelBinding, programmaticToolCallingEnabled
+          modelId, workDirectory, configDirectory, sessionInstructions, reasoningEffort, undefined, guardedBrowserTools, agentRuntime, customModelBinding, programmaticToolCallingEnabled, this.agentRuntimeDirectory
         );
       const configuredOptions: CreateSessionOptions = {
         ...baseOptions,
@@ -3872,7 +3878,7 @@ export class CopilotService {
           normalized = normalize(result);
           break;
         } catch (error) {
-          const formatProblem = (packChatTask || taskName === "pack-consumer-smoke") &&
+          const formatProblem = (packChatTask || taskName === "pack-consumer-smoke" || taskName === "demo-action-mapping") &&
             !formatRepaired && !this.abortRequested
             ? responseFormatProblem(error)
             : undefined;

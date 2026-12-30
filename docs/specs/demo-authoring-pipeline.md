@@ -18,6 +18,9 @@ Planned.
 **Status of generating Prototype demo actions from written cues:** Proposed.
 Acceptance checks are Planned.
 
+**Status of goal-driven Prototype generation and reusable reference mapping:** Proposed.
+Acceptance checks are Planned.
+
 This specification is for contributors who design and build Demo Creator. It
 defines the logical M1 Demo data contract and the wider authoring pipeline.
 The wider pipeline outside accepted PIPE-RESOURCE-12 and future M2 Pack
@@ -1913,6 +1916,30 @@ ordinary Edition Chat behavior stay unchanged.
    save fails. Keep manual editing available; a failed proposal does not
    block it. Rehearsal requires an explicitly reviewed, resolved Story.
 
+5. **Build from the selected goal.** Prototype build can select an actual
+   Edition Story in the same Project, not only a Project description. Main
+   owns the immutable snapshot: Project and selected Edition IDs and revision,
+   ordered cues, narration, action intent, approved Pack kit pins and bytes.
+   The agent derives the screens and transitions needed to reach the goal;
+   it must not require authors to provide control IDs, coordinates, gestures,
+   site names, or fixture-specific instructions. Preserve the original Story.
+6. **Check the whole workflow.** Check each selected cue and its required
+   interactions against reachable screens and usable controls, not just JSON
+   validity. A cue requiring typing must have a writable control on a
+   reachable screen; a cue requiring navigation must have a declared
+   transition. Main checks one continuous path in Story order from the
+   initial screen, respecting each cue-ending transition. A field must
+   accept distinct values through its public control and preserve them
+   through rerender; a disabled or read-only field is not coverage. Do not
+   treat an unrelated click as coverage. A reachable but ambiguous choice asks the author for meaning;
+   a malformed candidate or an unsupported action is a precise failure.
+   The agent receives one disclosed mechanical correction for the same active
+   child task when the runtime supports it; refresh, cancellation and invalid
+   or stale replies must not repeat that correction or trigger another
+   approval. Consume the single budget before sending it; a terminal child
+   or unavailable/rejected message fails immediately. The pinned demo proposal uses the existing format repair plus
+   `normalizeDemoProposal`; this is not a new provider or hidden retry.
+
 The [Prototype specification](./prototype-agent.md#make-a-demo-from-a-prototype-version--proposed)
 owns preview integrity, execution, and replay. The
 [Stage specification](./playback-and-stage-mode.md#prototype-rehearsal--proposed)
@@ -2422,6 +2449,19 @@ requests nor their approval, storage, or C8 closeout.
   not only the planned action list or successful process exit.
 
 ### Verified reuse map and remaining manual work
+
+The following adaptation map uses the reference commit `5536622` to identify
+technical behavior. It does not import that application's data, assets or
+scenario. The earlier source context below remains part of the record.
+
+| Reference behavior | Demo Creator module or contract | Exists or proposed | Measurable check |
+| --- | --- | --- | --- |
+| Pack controls and local state; `interact.ts` target checks and native input events | `src/shared/prototype-stage.ts`, `src/main/prototype-workspace.ts`, `src/shared/pack-consumer.ts` | Manifest, public Pack kit, offline preview and typed dispatch exist; goal coverage and writable controls are proposed | A selected typing cue must reach a writable Pack field; verify two distinct fields and preserve their values, in unrelated Packs |
+| Goal and Story workflow | `src/renderer/index.ts`, `src/main/chat-service.ts`, `src/shared/demo-actions.ts`, `resources/agent-runtime/` | Story copying and demo action mapping exist; explicit Prototype goal selection and packaged task/skill dispatch are proposed | Exercise real dispatch payloads, failed/corrected replies and legitimate questions; original Story is unchanged |
+| Frame clock, transitions and state | `src/playback` (proposed), `src/renderer/prototype-stage.ts`, `src/shared/prototype-stage.ts`; `StageMode.tsx`, `time.ts`, `stage.ts` in the reference | Typed stage and forward rehearsal exist; timed frame runner is proposed | At 50 fps, compare ordered action state and settled destinations across repeated runs; keep drift under 100 ms and cursor jumps at or below 2 px under ADR 0006 |
+| Cursor and typing | `src/renderer/prototype-stage.ts` and the separate cursor/typing owner in #76; `interact.ts` in the reference | Target dispatch exists; actual stage motion and typing choreography are separate work | Compare pointer travel, press and typing timing against the shared frame clock; verify the destination control is writable |
+| Word-anchored narration and synchronized captions | `src/shared/model.ts`, `src/shared/demo-actions.ts`, playback and render contracts; `time.ts`, `DemoPlayer.tsx`, `scripts/export-rehearsal-captions.mjs` in the reference | Cues and narration exist; word-boundary timing and synchronized captions are proposed | Change wording, then compare action and caption boundaries to the cue's verified word events |
+| Scale and export | `src/renderer/prototype-stage.ts`; `scripts/ui-scale.mjs`, `scripts/capture-demo.mjs`, `scripts/assemble-demo.mjs` in the reference | Isolated stage exists; generic size checks and media/export are outside this implementation | Compare unrelated Packs at 1280×720 and 1920×1080; check control visibility and geometry, and keep export checks separate |
 
 Source identity was checked on 2026-11-06. Git worktree metadata locates the
 source owner's `caldova-v2-custom-training` branch at

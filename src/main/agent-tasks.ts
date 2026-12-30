@@ -143,7 +143,18 @@ export class AgentTasksAdapter {
     if (!listed.tasks.some((task) => task.type === "agent" && task.id === taskId)) {
       return "not-found";
     }
+
     return (await session.rpc.tasks.cancel({ id: taskId })).cancelled ? "stopped" : "failed";
+  }
+
+  async correctProject(context: OpenProjectContext, taskId: string, message: string): Promise<boolean> {
+    const session = this.provider.projectAgentTaskSession(context.project.id);
+    if (!session) return false;
+    const task = (await session.rpc.tasks.list()).tasks.find((item): item is TaskAgentInfo =>
+      item.type === "agent" && item.id === taskId);
+    if (!task || task.status !== "idle") return false;
+    const result = await session.rpc.tasks.sendMessage({ id: taskId, message });
+    return result.sent;
   }
 
   refreshAfterEvent(context: OpenProjectContext, event: SessionEvent): Promise<void> {

@@ -1703,6 +1703,14 @@ below changes these three boundaries through the existing
   contains the validation error and asks for a corrected reply object without
   repeated work. It is part of the same request, not a resend. If the repaired
   reply also fails, the request fails and Chat shows the format error.
+  A Prototype build has the same bounded, disclosed correction for a malformed
+  candidate or a missing explicitly required interaction, on the same active
+  child task when supported. A pinned demo action proposal uses the existing
+  format repair plus `normalizeDemoProposal` for its exact manifest. Genuine
+  ambiguity asks the author for meaning, not an internal schema. Refresh,
+  stale input, invalid repeated replies and cancellation never repeat the
+  correction or add approvals or a provider change. Keep the original Story
+  and manual editing available after failure.
 
 #### Create a project from Welcome Chat — Proposed
 

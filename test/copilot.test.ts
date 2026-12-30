@@ -48,6 +48,7 @@ import {
 import { ProjectStore } from "../src/main/project-store.js";
 import {
   generatedChatResponseSchema,
+  generatedDemoChatResponseSchema,
   generatedStorySchema
 } from "../src/shared/validation.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
@@ -399,7 +400,7 @@ class FakeClient implements DraftClient {
             throw error;
           }
         }
-        if (schema === generatedChatResponseSchema) {
+        if (schema === generatedChatResponseSchema || schema === generatedDemoChatResponseSchema) {
           return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { story: generatedStory, a2uiMessages: [] }) };
         }
         if (schema === welcomeProjectSetupResponseSchema) {
@@ -3981,6 +3982,56 @@ test("Pack Chat surfaces a response format failure after one repair", async () =
       new AbortController().signal,
     ), (error) => /choice\.options: Too small/u.test(copilotErrorMessage(error)));
     assert.equal(fake.sendCount, 2);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("pinned demo action mapping repairs one semantic failure and leaves genuine questions alone", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const store = new ProjectStore();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  bindProjectSessions(copilot, store, directory.path);
+  const manifest = { schemaVersion: 1, initialScreenId: "home",
+    screens: [{ screenId: "home", controls: [{ target: "name", kind: "type" }] }],
+    interactions: [{ interactionId: "name", screenId: "home", target: "name", kind: "type",
+      input: { type: "string", required: true } }] };
+  const source = { cues: [{ id: "cue", narration: "Enter the name.", actions: [
+    { id: "action", kind: "type", summary: "Enter the name." },
+  ] }] };
+  const prompt = JSON.stringify({ message: "Map this Story.", story: source,
+    demo: { manifest, rewriteNarration: false } });
+  const mapped = { cues: [{ ...source.cues[0], prototypeScreenId: "home", componentRef: null, actions: [
+    { ...source.cues[0]!.actions[0], target: "name", prototypeInteraction: { interactionId: "name", input: "First" } },
+  ] }] };
+  try {
+    await copilot.check();
+    fake.chatResponse = { message: "Review.", story: { cues: [{ ...mapped.cues[0], actions: [
+      { ...mapped.cues[0]!.actions[0], target: "wrong" },
+    ] }] }, a2uiMessages: [] };
+    fake.sendStarted = () => {
+      if (fake.sendCount === 2) fake.chatResponse = { message: "Review.", story: mapped, a2uiMessages: [] };
+    };
+    const result = await copilot.generateChat(prompt, "model-live", undefined, undefined, undefined, undefined,
+      undefined, false, project.id);
+    assert.equal(result.story.cues[0]!.actions[0]!.prototypeInteraction?.input, "First");
+    assert.equal(fake.sendCount, 2);
+    assert.equal(fake.createdSessions, 1);
+    assert.match(fake.prompt ?? "", /Correct|corrected|response format/u);
+    fake.chatResponse = { message: "Which field?", story: { cues: [{ ...source.cues[0], componentRef: null,
+      actions: [{ ...source.cues[0]!.actions[0], target: null }] }] }, a2uiMessages: [],
+      clarification: { cueId: "cue", message: "Which field?", choices: [{ interactionId: "name", target: "name" }] } };
+    fake.sendStarted = undefined;
+    const question = await copilot.generateChat(prompt, "model-live", undefined, undefined, undefined, undefined,
+      undefined, false, project.id);
+    assert.equal(question.clarification?.cueId, "cue");
+    assert.equal(fake.sendCount, 3);
   } finally {
     await copilot.stop();
     await directory.cleanup();

@@ -113,6 +113,93 @@ export function parseDemoManifest(value: unknown): DemoManifest {
   return prototypeInteractionManifestSchemaV1.parse(value);
 }
 
+export function prototypeGoalCoverageProblem(story: Story, manifest: DemoManifest | undefined): string | undefined {
+  return prototypeGoalPath(story, manifest).problem;
+}
+
+export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefined): {
+  interactions: DemoManifest["interactions"]; problem?: string;
+} {
+  if (!manifest) return { interactions: [], problem: "The Prototype goal needs a playable stage manifest." };
+  const required = (text: string): "type" | "select" | "click" | undefined => {
+    if (/\b(?:typ(?:e|es|ing)|enter(?:s|ing)?|fill(?:s|ing)?|writ(?:e|es|ing)|input|edit(?:s|ing)?|chang(?:e|es|ing) (?:the )?(?:name|text|value))\b/iu.test(text)) return "type";
+    if (/\b(?:select(?:s|ing)?|choos(?:e|es|ing)|pick(?:s|ing)?)\b/iu.test(text)) return "select";
+    if (/\b(?:click(?:s|ing)?|press(?:es|ing)?|open(?:s|ing)?|navigat(?:e|es|ing)|go to|return to|back to)\b/iu.test(text)) return "click";
+    return undefined;
+  };
+  const matching = (text: string, id: string): boolean => text.toLowerCase().includes(id.replaceAll("-", " "));
+  const path: DemoManifest["interactions"][number][] = [];
+  let position = manifest.initialScreenId;
+  let navigated = false;
+  for (const [index, cue] of story.cues.entries()) {
+    const kinds = new Set<PlannedAction["kind"]>();
+    for (const action of cue.actions) {
+      const intent = required(action.summary);
+      if (intent) kinds.add(intent);
+      else if (action.kind !== "hold") kinds.add(action.kind);
+    }
+    const cueIntent = required(cue.narration);
+    if (cueIntent) kinds.add(cueIntent);
+    if (cue.prototypeScreenId && cue.prototypeScreenId !== position) {
+      if (cue.prototypeScreenId !== position && !manifest.interactions.some((item) =>
+        item.screenId === position && item.destinationScreenId === cue.prototypeScreenId)) {
+        return { interactions: path, problem: `Cue ${index + 1} needs a reachable transition to screen "${cue.prototypeScreenId}".` };
+      }
+      if (cue.prototypeScreenId !== position) {
+        const transition = manifest.interactions.find((item) => item.screenId === position && item.destinationScreenId === cue.prototypeScreenId);
+        if (transition) path.push(transition);
+        navigated = true;
+      }
+      position = cue.prototypeScreenId;
+    }
+    for (const kind of kinds) {
+      if (kind === "hold") continue;
+      const available = (interaction: DemoManifest["interactions"][number]) => interaction.kind === kind &&
+        (kind !== "type" || interaction.input?.type === "string") &&
+        (kind !== "select" || Boolean(interaction.input));
+      let candidates = manifest.interactions.filter((interaction) => interaction.screenId === position && available(interaction));
+      if (!candidates.length && !navigated && !cue.prototypeScreenId && kind !== "click") {
+        const queue = [{ screen: position, route: [] as DemoManifest["interactions"][number][] }];
+        const seen = new Set([position]);
+        for (let index = 0; index < queue.length; index++) {
+          const current = queue[index]!;
+          for (const item of manifest.interactions.filter((item) => item.screenId === current.screen)) {
+            if (!item.destinationScreenId || seen.has(item.destinationScreenId)) continue;
+            seen.add(item.destinationScreenId);
+            const route = [...current.route, item];
+            if (manifest.interactions.some((next) => next.screenId === item.destinationScreenId && available(next))) {
+              path.push(...route);
+              position = item.destinationScreenId;
+              candidates = manifest.interactions.filter((next) => next.screenId === position && available(next));
+              navigated = true;
+              break;
+            }
+            queue.push({ screen: item.destinationScreenId, route });
+          }
+          if (candidates.length) break;
+        }
+      }
+      const explicit = cue.actions.find((action) => action.prototypeInteraction && action.kind === kind);
+      const destination = /\b(?:open|go to|return to|back to|navigat)/iu.test(cue.narration)
+        ? manifest.screens.find((screen) => screen.screenId !== position && matching(cue.narration, screen.screenId)) : undefined;
+      const directed = Boolean(destination) || /\b(?:open|go to|return to|back to|navigat)/iu.test(cue.narration);
+      const choices = kind === "click" && directed ? candidates.filter((item) => item.destinationScreenId &&
+        (!destination || item.destinationScreenId === destination.screenId)) : candidates;
+      const selected = (explicit && choices.find((item) => item.interactionId === explicit.prototypeInteraction?.interactionId)) ??
+        choices.find((item) => matching(`${cue.narration} ${cue.actions.map((action) => action.summary).join(" ")}`, item.target)) ??
+        choices[0];
+      if (!selected) {
+        return { interactions: path, problem: kind === "click" && directed
+          ? `Cue ${index + 1} needs a reachable transition${destination ? ` to screen "${destination.screenId}"` : ""}.`
+          : `Cue ${index + 1} needs a reachable ${kind} interaction on the selected Story path.` };
+      }
+      path.push(selected);
+      if (selected.destinationScreenId) { position = selected.destinationScreenId; navigated = true; }
+    }
+  }
+  return { interactions: path };
+}
+
 export function demoActionDestination(cue: Cue, action: PlannedAction, manifest: DemoManifest): string | undefined {
   if (action.kind === "hold") return cue.prototypeScreenId;
   return demoActionMapping(cue, action, manifest)?.destinationScreenId ?? cue.prototypeScreenId;

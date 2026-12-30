@@ -903,6 +903,7 @@ const prototypeWorkspace = new PrototypeWorkspace({
   projectStore,
   library: packLibrary,
   agentTasks,
+  ...(app.isPackaged ? { agentRuntimeDirectory: path.join(process.resourcesPath, "agent-runtime") } : {}),
   ensureParentSession: async (context) => {
     await chatMetadata.ensureSession(
       context,

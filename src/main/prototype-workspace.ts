@@ -10,6 +10,7 @@ import {
   prototypeCreateRequestSchemaV1,
   prototypeFileSchemaV1,
   prototypeIpcChannels,
+  prototypeStartRequestSchemaV1,
   prototypeStateSchemaV1,
   type PrototypeCandidateV1,
   type PrototypeDraftV1,
@@ -27,8 +28,11 @@ import {
 import type { PackLibraryPackageV1 } from "./pack-library-store.js";
 import type { ProjectStore } from "./project-store.js";
 import type { AgentTasksAdapter } from "./agent-tasks.js";
-import type { DemoProject } from "../shared/model.js";
+import type { DemoProject, Story } from "../shared/model.js";
 import { isProjectReferencePath } from "../shared/validation.js";
+import { assembleAgentTaskRuntime, formatAgentTaskDispatchPrompt, resolveAgentRuntimeDirectory } from "./agent-runtime.js";
+import { prototypeGoalCoverageProblem, prototypeGoalPath } from "../shared/demo-actions.js";
+import { responseFormatProblem } from "../shared/copilot-errors.js";
 
 if (process.platform === "win32" && process.versions.electron &&
     !process.env.ESBUILD_BINARY_PATH) {
@@ -53,6 +57,7 @@ interface PrototypeWorkspaceOptions {
   };
   agentTasks: AgentTasksAdapter;
   ensureParentSession(context: ReturnType<ProjectStore["getOpenProjectContext"]>): Promise<void>;
+  agentRuntimeDirectory?: string;
 }
 
 interface LoadedPack {
@@ -120,7 +125,7 @@ export class PrototypeWorkspace {
   }
 
   async confirmPrototypeStage(prototypeId: string, candidateId: string, candidateHash: string,
-    instanceId: string, snapshot: PrototypeStageSnapshotV1): Promise<PrototypeStateV1> {
+    instanceId: string, snapshot: PrototypeStageSnapshotV1, goalSnapshots?: PrototypeStageSnapshotV1[]): Promise<PrototypeStateV1> {
     return this.options.projectStore.withProjectWriteLock(async () => {
       const context = this.options.projectStore.getOpenProjectContext();
       const state = await this.readState();
@@ -139,7 +144,8 @@ export class PrototypeWorkspace {
         throw new Error("The stage instance does not belong to this candidate.");
       }
       const parsed = prototypeStageSnapshotSchemaV1.parse(snapshot);
-      const problem = stageReadinessProblem(candidate.manifest, parsed);
+      const goal = goalSnapshots?.map((item) => prototypeStageSnapshotSchemaV1.parse(item));
+      const problem = stageReadinessProblem(candidate.manifest, parsed) ?? stageGoalReadinessProblem(prototype.task?.goal?.story, candidate.manifest, goal);
       if (problem) {
         this.liveStages.delete(this.stageKey(context.project.id, prototypeId, candidateId, candidateHash));
         delete candidate.stageReadiness;
@@ -149,7 +155,7 @@ export class PrototypeWorkspace {
         return publicState(state);
       }
       this.liveStages.set(this.stageKey(context.project.id, prototypeId, candidateId, candidateHash), instanceId);
-      candidate.stageReadiness = { instanceId, contentHash: candidateHash, snapshot: parsed };
+      candidate.stageReadiness = { instanceId, contentHash: candidateHash, snapshot: parsed, ...(goal ? { goalSnapshots: goal } : {}) };
       candidate.checks = candidate.checks.filter((item) => item.id !== "stage-manifest");
       candidate.checks.push({ id: "stage-manifest", status: "passing", message: "The stage is ready and its initial controls are available." });
       await this.writeState(state);
@@ -187,7 +193,7 @@ export class PrototypeWorkspace {
     });
   }
 
-  async start(prototypeId: string, message: string): Promise<PrototypeStateV1> {
+  async start(prototypeId: string, message: string, goalEditionId?: string): Promise<PrototypeStateV1> {
     return this.options.projectStore.withProjectWriteLock(async () => {
       const context = this.options.projectStore.getOpenProjectContext();
       const state = await this.readState();
@@ -202,6 +208,9 @@ export class PrototypeWorkspace {
       await this.options.ensureParentSession(context);
       const packs = await this.loadComponentPacks(context.project);
       await this.validateReferences(context.project, prototype.referenceIds);
+      const source = goalEditionId ? context.project.editions.find((edition) => edition.id === goalEditionId) : undefined;
+      if (goalEditionId && !source) throw new Error("The selected Story Edition no longer exists. Choose another Story.");
+      const goal = source ? { editionId: source.id, revision: digest(JSON.stringify(source.story)), story: structuredClone(source.story) } : undefined;
       const input = {
         project: {
           id: context.project.id,
@@ -217,6 +226,7 @@ export class PrototypeWorkspace {
           files: prototype.files,
         },
         request: z.string().trim().min(1).max(16_384).parse(message),
+        ...(goal ? { goal } : {}),
         packPins: packs.map(({ packId, version, contentHash }) => ({
           packId, version, contentHash,
         })),
@@ -245,7 +255,10 @@ export class PrototypeWorkspace {
       };
       const inputHash = digest(JSON.stringify(input));
       const requestId = randomUUID();
-      const prompt = prototypeTaskPrompt(input);
+      const runtimeDirectory = this.options.agentRuntimeDirectory ?? resolveAgentRuntimeDirectory();
+      const runtime = assembleAgentTaskRuntime("prototype-build", { agentRuntimeDirectory: runtimeDirectory });
+      const prompt = formatAgentTaskDispatchPrompt(runtime, runtimeDirectory, JSON.stringify(input));
+      if (goal) prototypeStartRequestSchemaV1.parse({ message, goal });
       const taskId = await this.options.agentTasks.startProject(context, {
         agentType: "prototype",
         name: `Prototype ${prototype.name}`,
@@ -260,6 +273,7 @@ export class PrototypeWorkspace {
         inputHash,
         projectVersion: context.version,
         prototypeRevision: prototype.revision,
+        ...(goal ? { goal } : {}),
         startedAt: new Date().toISOString(),
         status: "running",
         message: "The Prototype task is running.",
@@ -280,6 +294,7 @@ export class PrototypeWorkspace {
     const prototype = this.requirePrototype(state, prototypeId);
     const task = prototype.task;
     if (!task) return publicState(state);
+    if (task.status === "done" && prototype.candidate) return publicState(state);
     if (task.parentSessionId !== this.options.agentTasks.parentSessionId(context.project.id)) {
       task.status = "interrupted";
       task.message = "The Project parent session changed. Send a new Prototype request.";
@@ -299,17 +314,29 @@ export class PrototypeWorkspace {
       task.status = "interrupted";
       task.message = "The runtime no longer reports this Prototype task.";
     } else if (info.status === "running") {
+      if (task.correction?.sent) task.correction.observedRunning = true;
       task.status = "running";
       task.message = info.displayName ?? "The Prototype task is running.";
     } else if (info.status === "idle") {
       const fromResult = info.result !== undefined;
       const raw = fromResult ? info.result : info.latestResponse;
       if (raw) {
+        if (prototypeQuestion(raw)) {
+          task.status = "needs-input";
+          task.message = raw.slice(0, 4000);
+          delete task.error;
+          delete prototype.candidate;
+          await this.writeState(state);
+          return publicState(state);
+        }
         try {
           prototype.candidate = await this.buildCandidate(context, prototype, task, raw);
+          const coverage = goalCoverage(task, prototype.candidate, context);
+          if (coverage) throw new Error(coverage);
           task.status = "done";
           task.message = "A Prototype candidate is ready for review.";
         } catch (error) {
+          if (await this.correctCandidate(context, prototype, task, raw, error)) return publicState(state);
           if (fromResult) {
             task.status = "failed";
             task.error = error instanceof Error ? error.message : String(error);
@@ -337,9 +364,19 @@ export class PrototypeWorkspace {
       } else {
         try {
           prototype.candidate = await this.buildCandidate(context, prototype, task, raw);
+          const coverage = goalCoverage(task, prototype.candidate, context);
+          if (coverage) throw new Error(coverage);
           task.status = "done";
           task.message = "A Prototype candidate is ready for review.";
         } catch (error) {
+          if (prototypeQuestion(raw)) {
+            task.status = "needs-input";
+            task.message = raw.slice(0, 4000);
+            delete prototype.candidate;
+            await this.writeState(state);
+            return publicState(state);
+          }
+          if (await this.correctCandidate(context, prototype, task, raw, error, true)) return publicState(state);
           task.status = "failed";
           task.error = error instanceof Error ? error.message : String(error);
           task.message = "The Prototype task result was invalid.";
@@ -349,6 +386,81 @@ export class PrototypeWorkspace {
     }
     await this.writeState(state);
     return publicState(state);
+  }
+
+  private async correctCandidate(
+    context: ReturnType<ProjectStore["getOpenProjectContext"]>,
+    prototype: PrototypeDraftV1,
+    task: NonNullable<PrototypeDraftV1["task"]>,
+    raw: string,
+    error: unknown,
+    terminal = false,
+  ): Promise<boolean> {
+    const outputHash = digest(raw);
+    if (task.correction?.outputHash === outputHash) {
+      if (task.status === "running" && !terminal) {
+        if (!task.correction.observedRunning) {
+          task.correction.idleRepeats = (task.correction.idleRepeats ?? 0) + 1;
+          if (task.correction.idleRepeats < 2) {
+            const state = await this.readState();
+            this.requirePrototype(state, prototype.id).task = task;
+            await this.writeState(state);
+            return true;
+          }
+        } else {
+          task.correction.idleRepeats = 0;
+        }
+      }
+      task.status = "failed";
+      task.message = "The Prototype correction did not produce a usable candidate.";
+      task.error = error instanceof Error ? error.message : String(error);
+      delete prototype.candidate;
+      const state = await this.readState();
+      this.requirePrototype(state, prototype.id).task = task;
+      delete this.requirePrototype(state, prototype.id).candidate;
+      await this.writeState(state);
+      return true;
+    }
+    if (task.correction) {
+      task.status = "failed";
+      task.message = "The Prototype correction did not produce a usable candidate.";
+      task.error = error instanceof Error ? error.message : String(error);
+      delete prototype.candidate;
+      const state = await this.readState();
+      this.requirePrototype(state, prototype.id).task = task;
+      delete this.requirePrototype(state, prototype.id).candidate;
+      await this.writeState(state);
+      return true;
+    }
+    const structured = /^\s*(?:```|[{\[])/u.test(raw);
+    if (prototypeQuestion(raw)) return false;
+    const problem = (responseFormatProblem(error) ?? (error instanceof Error ? error.message : String(error))).slice(0, 4000);
+    if (!structured && !/JSON|candidate|manifest|coverage|interaction|control|screen/iu.test(problem)) return false;
+    const state = await this.readState();
+    const saved = this.requirePrototype(state, prototype.id);
+    if (saved.task?.correction) return true;
+    saved.task = task;
+    delete saved.candidate;
+    task.correction = { sent: false, problem, outputHash };
+    task.status = "running";
+    task.message = "Sending one mechanical correction to this active Prototype task.";
+    delete prototype.candidate;
+    await this.writeState(state);
+    try {
+      if (!this.options.agentTasks.correctProject) throw new Error("The active child cannot receive a correction.");
+      const sent = await this.options.agentTasks.correctProject(context, task.id,
+        `Correct only this reply; do not repeat work or tools. ${problem} Return one corrected JSON candidate object. Do not ask the author to repair schema.`);
+      if (!sent) throw new Error("The active child did not accept the correction.");
+      task.correction.sent = true;
+      task.message = "One mechanical correction was sent to this active Prototype task.";
+      await this.writeState(state);
+    } catch (failure) {
+      task.status = "failed";
+      task.message = "The active Prototype child could not receive the correction.";
+      task.error = `${failure instanceof Error ? failure.message : String(failure)} ${problem}`.slice(0, 8000);
+      await this.writeState(state);
+    }
+    return true;
   }
 
   async apply(prototypeId: string, candidateId: string, candidateHash: string, instanceId?: string): Promise<PrototypeStateV1> {
@@ -372,7 +484,8 @@ export class PrototypeWorkspace {
           !candidate.stageReadiness || candidate.stageReadiness.contentHash !== candidateHash ||
           candidate.stageReadiness.instanceId !== instanceId ||
           !stageInstanceMatches(candidateId, candidate.stageReadiness.instanceId) ||
-          stageReadinessProblem(candidate.manifest, candidate.stageReadiness.snapshot))) {
+          stageReadinessProblem(candidate.manifest, candidate.stageReadiness.snapshot) ||
+          stageGoalReadinessProblem(prototype.task?.goal?.story, candidate.manifest, candidate.stageReadiness.goalSnapshots))) {
         const stage = candidate.checks.find((item) => item.id === "stage-manifest");
         throw new Error(`The Prototype stage is not ready. ${stage?.message ?? "Open review and wait for its controls to respond."}`);
       }
@@ -909,10 +1022,62 @@ function stageReadinessProblem(manifest: NonNullable<PrototypeCandidateV1["manif
       !controls.length || !hasInitialInteraction) {
     return "The stage needs a live interaction on its initial screen. Mark a usable control, declare its interaction, and build again.";
   }
+
   if (unavailable.length) {
     return `The stage control "${unavailable.map((item) => item.target).join(", ")}" is missing, disabled, or ambiguous. Mark a unique usable control on the initial screen and build again.`;
   }
   return undefined;
+}
+
+function stageGoalReadinessProblem(story: Story | undefined,
+  manifest: NonNullable<PrototypeCandidateV1["manifest"]>, snapshots: PrototypeStageSnapshotV1[] | undefined): string | undefined {
+  if (!story) return undefined;
+  const path = prototypeGoalPath(story, manifest);
+  if (path.problem) return path.problem;
+  if (path.interactions.length && (!snapshots || snapshots.length !== path.interactions.length)) {
+    return "Run the selected Story path in the live preview before applying this candidate.";
+  }
+  for (const [index, interaction] of path.interactions.entries()) {
+    const snapshot = snapshots![index]!;
+    if (!snapshot.settled || snapshot.observedInteraction?.interactionId !== interaction.interactionId ||
+        snapshot.activeScreenId !== (interaction.destinationScreenId ?? interaction.screenId) ||
+        !snapshot.controls?.some((control) => control.target === interaction.target && control.kind === interaction.kind && control.available) &&
+        (interaction.kind === "type" || interaction.kind === "select")) {
+      return `The live Story path did not complete interaction "${interaction.interactionId}".`;
+    }
+    if ((interaction.kind === "type" || interaction.kind === "select") && interaction.input?.required &&
+        snapshot.values?.[interaction.target] === undefined) {
+      return `The live Story path did not retain the value for "${interaction.target}".`;
+    }
+  }
+  return undefined;
+}
+
+function goalCoverage(
+  task: NonNullable<PrototypeDraftV1["task"]>,
+  candidate: PrototypeCandidateV1,
+  context: ReturnType<ProjectStore["getOpenProjectContext"]>,
+): string | undefined {
+  if (!task.goal) return undefined;
+  const edition = context.project.editions.find((item) => item.id === task.goal!.editionId);
+  if (!edition || digest(JSON.stringify(edition.story)) !== task.goal.revision) {
+    return "The selected Story changed. Choose the current Story and start a new Prototype build.";
+  }
+
+  return prototypeGoalCoverageProblem(task.goal.story, candidate.manifest);
+}
+
+function prototypeQuestion(raw: string): boolean {
+  if (!/^\s*(?:```|[{\[])/u.test(raw)) {
+    return /\?\s*$|^(?:which|what|could|can|please|do you|would you)\b/iu.test(raw.trim());
+  }
+  try {
+    const reply = JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/gu, ""));
+    return Boolean(reply && typeof reply === "object" && !("files" in reply) &&
+      typeof reply.message === "string" && /\?/u.test(reply.message));
+  } catch {
+    return false;
+  }
 }
 
 function publicState(state: PrototypeStateV1): PrototypeStateV1 {
@@ -966,25 +1131,6 @@ function parseAgentOutput(value: string): AgentOutput {
   return agentOutputSchema.parse(JSON.parse(fenced?.[1] ?? trimmed));
 }
 
-function prototypeTaskPrompt(input: unknown): string {
-  return [
-    "Build the requested editable interactive Prototype from the disclosed exact Pack consumer kits.",
-    "Use only the disclosed Pack files. Reuse their public components, templates, tokens, layout rules, and synthetic fixtures.",
-    "Do not copy a captured page. Do not connect to live services. Do not write files or return a plan.",
-    "Create local interactive React state and synthetic data. Return only one JSON object with:",
-    '{ "files": [{ "path": "src/App.tsx", "content": "..." }], "manifest": { "schemaVersion": 1, "initialScreenId": "...", "screens": [{ "screenId": "...", "controls": [{ "target": "...", "kind": "click" }] }], "interactions": [{ "interactionId": "...", "screenId": "...", "target": "...", "kind": "click" }] }, "basePackId": "...", "compositions": [{ "packId": "...", "composition": { "patternId": "...", "profileId": "...", "regions": [...], "gaps": [...], "validation": null } }] }',
-    "Import exact Pack files only through pack:<packId>:<consumer-path>. Keep every file under src/ or fixtures/. Include a default-exported React App in src/App.tsx.",
-    "Mark the active screen with data-prototype-screen and each declared target with data-prototype-target and data-prototype-interaction. Targets must be unique and visible on their screen. For a Pack control, add the markers to its public control or a wrapper with the declared native action.",
-    "Declare every controllable action, its input type (string, number, or boolean), required flag, optional enum, and destinationScreenId when it changes screens. Use stable IDs and an initial screen that renders immediately.",
-    "Use the Pack's public form and template components for forms. Do not replace them with a hand-written form.",
-    "The host independently builds the offline preview and rejects failed consumer composition checks. Do not claim a check passed.",
-    "Use componentIds for each composition region. Use invalid, recovered, fieldIds, and errorMessage as the validation field names when validation details apply.",
-    "",
-    "Disclosed immutable request:",
-    JSON.stringify(input),
-  ].join("\n");
-}
-
 function previewFailure(error: string): { ok: false; html: string; error: string } {
   const safe = error.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   return {
@@ -1015,9 +1161,10 @@ export function registerPrototypeIpc(
     requireTrustedWindow(event);
     return workspace.create(value);
   });
-  ipcMain.handle(prototypeIpcChannels.start, (event, id, message) => {
+  ipcMain.handle(prototypeIpcChannels.start, (event, id, message, goalEditionId) => {
     requireTrustedWindow(event);
-    return workspace.start(z.string().min(1).parse(id), z.string().min(1).max(16_384).parse(message));
+    return workspace.start(z.string().min(1).parse(id), z.string().min(1).max(16_384).parse(message),
+      goalEditionId === undefined ? undefined : z.string().min(1).parse(goalEditionId));
   });
   ipcMain.handle(prototypeIpcChannels.refresh, (event, id) => {
     requireTrustedWindow(event);
@@ -1052,11 +1199,12 @@ export function registerPrototypeIpc(
       z.string().regex(/^[a-f0-9]{64}$/u).parse(contentHash),
     );
   });
-  ipcMain.handle(prototypeIpcChannels.confirmStage, (event, id, candidateId, candidateHash, instanceId, snapshot) => {
+  ipcMain.handle(prototypeIpcChannels.confirmStage, (event, id, candidateId, candidateHash, instanceId, snapshot, goalSnapshots) => {
     requireTrustedWindow(event);
     return workspace.confirmPrototypeStage(z.string().min(1).parse(id), z.string().min(1).parse(candidateId),
       z.string().regex(/^[a-f0-9]{64}$/u).parse(candidateHash), z.string().min(1).parse(instanceId),
-      prototypeStageSnapshotSchemaV1.parse(snapshot));
+      prototypeStageSnapshotSchemaV1.parse(snapshot),
+      goalSnapshots === undefined ? undefined : z.array(prototypeStageSnapshotSchemaV1).max(256).parse(goalSnapshots));
   });
   ipcMain.handle(prototypeIpcChannels.closeStage, (event, id, candidateId, instanceId) => {
     requireTrustedWindow(event);

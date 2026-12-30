@@ -126,6 +126,7 @@ export const prototypeStageSnapshotSchemaV1 = z.strictObject({
   controls: z.array(z.strictObject({
     target: identifier, kind: prototypeInteractionKindSchemaV1, available: z.boolean(),
   })).max(256).optional(),
+  values: z.record(identifier, z.union([z.string().max(16_384), z.number(), z.boolean()])).optional(),
 });
 export type PrototypeStageSnapshotV1 = z.infer<typeof prototypeStageSnapshotSchemaV1>;
 
@@ -186,7 +187,8 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   type Action = { interactionId: string; input?: unknown; preserve?: boolean; motion?: boolean };
   type Snapshot = { activeScreenId: string; settled: boolean; observedInteraction?: {
     interactionId: string; screenId: string; target: string; kind: PrototypeInteractionKindV1;
-  }; visualState?: string; controls?: { target: string; kind: PrototypeInteractionKindV1; available: boolean }[] };
+  }; visualState?: string; controls?: { target: string; kind: PrototypeInteractionKindV1; available: boolean }[];
+    values?: Record<string, string | number | boolean> };
   let port: MessagePort | undefined;
   let instanceId = "";
   let closed = false;
@@ -259,14 +261,24 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   const snapshot = (): Snapshot => {
     const activeScreenId = current();
     const controls = manifest.screens.find((screen) => screen.screenId === activeScreenId)?.controls ?? [];
+    const values: NonNullable<Snapshot["values"]> = {};
+    if (observed?.screenId === activeScreenId && (observed.kind === "type" || observed.kind === "select")) {
+      try {
+        const element = target(activeScreenId, observed.target, observed.kind);
+        if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) {
+          values[observed.target] = element.value;
+        }
+      } catch { /* The target can disappear after a rerender. */ }
+    }
     return {
       activeScreenId, settled: true, visualState: visualState(activeScreenId),
       ...(observed ? { observedInteraction: observed } : {}),
+      ...(Object.keys(values).length ? { values } : {}),
       controls: controls.map((control) => {
         try {
           const element = target(activeScreenId, control.target, control.kind);
           const available = !element.matches(":disabled,[aria-disabled=true]") && !element.closest("[inert]") &&
-            (control.kind !== "type" || "value" in element) &&
+            (control.kind !== "type" || writable(element)) &&
             (control.kind !== "select" || element instanceof HTMLSelectElement);
           return { ...control, available };
         } catch {
@@ -329,9 +341,15 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     } else if (input !== undefined) throw new Error("This interaction does not accept input.");
     return interaction;
   };
+  const writable = (element: HTMLElement): boolean =>
+    (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) &&
+    !element.disabled && !element.readOnly &&
+    (!(element instanceof HTMLInputElement) || ["text", "search", "email", "url", "tel", "password", "number"].includes(element.type));
   const write = (element: HTMLElement, value: string) => {
-    const field = element as HTMLInputElement | HTMLTextAreaElement;
-    if (!("value" in field) || field.disabled) throw new Error("The preview target is not an editable field.");
+    const field = element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+    if (!writable(element) && !(element instanceof HTMLSelectElement && !element.disabled)) {
+      throw new Error("The preview target is not an editable field.");
+    }
     const prototype = Object.getPrototypeOf(field);
     const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
     if (!setter) throw new Error("The preview target does not support native input.");
