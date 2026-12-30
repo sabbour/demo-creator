@@ -703,6 +703,8 @@ const api: DesktopApi = {
     ),
   cancelChatRequest: () => ipcRenderer.invoke("chat:cancel-current"),
   refreshChatCandidate: (candidateId) => ipcRenderer.invoke("chat:candidate-refresh", candidateId),
+  editDemoProposal: (candidateId, cueId, actionId, interactionId, input) =>
+    ipcRenderer.invoke("chat:demo-proposal-edit", candidateId, cueId, actionId, interactionId, input),
   refreshChatBatchCandidate: (candidateId) =>
     ipcRenderer.invoke(chatBatchIpcChannels.refresh, candidateId),
   authorizeChatA2UIAction: (requestId, projectVersion, action) =>

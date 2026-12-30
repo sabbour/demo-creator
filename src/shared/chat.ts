@@ -4,6 +4,8 @@ import type { A2UIChatAction, A2UIChatSurface } from "./a2ui.js";
 import type { DemoProject, Story } from "./model.js";
 import { normalizeGeneratedStory, validateStory } from "./validation.js";
 import { packHashSchema, packIdSchema, packTextSchema, packVersionSchema } from "./packs.js";
+import { prototypeInteractionManifestSchemaV1 } from "./prototype-stage.js";
+import { demoActionReview, type DemoManifest } from "./demo-actions.js";
 
 export const chatRoles = ["user", "assistant"] as const;
 export const chatExecutionModes = ["interactive", "plan", "autopilot"] as const;
@@ -133,6 +135,13 @@ export interface ChatCandidate {
   diff: StoryDiffEntry[];
   a2uiSurface?: A2UIChatSurface;
   a2uiUnavailable?: boolean;
+  demo?: { manifest: DemoManifest; actions: ReturnType<typeof demoActionReview>; clarification?: DemoClarification };
+}
+
+export interface DemoClarification {
+  cueId: string;
+  message: string;
+  choices: Array<{ interactionId: string; target: string }>;
 }
 
 export interface ChatA2UIActionAuthorization {
@@ -185,6 +194,7 @@ export interface ChatSinglePromptPayload {
   proposal?: { story: Story };
   mode?: ChatExecutionMode;
   packReferences?: ProjectChatPackReference[];
+  demo?: { manifest: DemoManifest; rewriteNarration: boolean };
 }
 
 export interface ProjectChatPackReference {
@@ -394,6 +404,7 @@ const chatSinglePromptSchema = z.object({
   }).strict()).max(40).optional(),
   proposal: z.object({ story: z.unknown() }).strict().optional(),
   packReferences: z.array(projectChatPackReferenceSchema).max(32).optional(),
+  demo: z.strictObject({ manifest: prototypeInteractionManifestSchemaV1, rewriteNarration: z.boolean() }).optional(),
   mode: chatExecutionModeSchema.optional()
 }).strict();
 
@@ -410,6 +421,7 @@ export function validateChatSinglePrompt(value: unknown): ChatSinglePromptPayloa
         ...(reference.summary ? { summary: reference.summary } : {}),
       })),
     } : {}),
+    ...(parsed.demo ? { demo: parsed.demo } : {}),
     ...(parsed.mode ? { mode: parsed.mode } : {})
   };
 }
@@ -954,6 +966,10 @@ export function buildStoryDiff(before: Story, after: Story): StoryDiffEntry[] {
         after: nextComponent === "null" ? "None" : nextComponent
       });
     }
+    if (previous.cue.prototypeScreenId !== next.cue.prototypeScreenId) {
+      changes.push({ id: `cue:${cueId}:screen`, kind: "changed", subject: "cue", cueId,
+        label: `${label} screen`, before: previous.cue.prototypeScreenId ?? "None", after: next.cue.prototypeScreenId ?? "None" });
+    }
     appendActionChanges(cueId);
   }
   return changes;
@@ -1074,6 +1090,12 @@ function diffActions(
         after: newAction.target ?? "None"
       });
     }
+    if (JSON.stringify(oldAction.prototypeInteraction ?? null) !== JSON.stringify(newAction.prototypeInteraction ?? null)) {
+      addChange({ id: `action:${actionId}:interaction`, kind: "changed", subject: "action", cueId, actionId,
+        label: `${label} interaction and input`,
+        before: oldAction.prototypeInteraction ? JSON.stringify(oldAction.prototypeInteraction) : "None",
+        after: newAction.prototypeInteraction ? JSON.stringify(newAction.prototypeInteraction) : "None" });
+    }
   }
   return changes;
 }
@@ -1082,7 +1104,8 @@ function describeCue(cue: Story["cues"][number]): string {
   return [
     `Narration: ${cue.narration}`,
     ...cue.actions.map((action) => `Action: ${describeAction(action)}`),
-    `Component reference: ${cue.componentRef ? JSON.stringify(cue.componentRef) : "None"}`
+    `Component reference: ${cue.componentRef ? JSON.stringify(cue.componentRef) : "None"}`,
+    ...(cue.prototypeScreenId ? [`Screen: ${cue.prototypeScreenId}`] : [])
   ].join("\n");
 }
 
@@ -1090,6 +1113,8 @@ function describeAction(action: Story["cues"][number]["actions"][number]): strin
   return [
     `Kind: ${action.kind}`,
     `Summary: ${action.summary}`,
-    `Target: ${action.target ?? "None"}`
+    `Target: ${action.target ?? "None"}`,
+    ...(action.prototypeInteraction ? [`Interaction: ${action.prototypeInteraction.interactionId}`,
+      ...(action.prototypeInteraction.input !== undefined ? [`Input: ${JSON.stringify(action.prototypeInteraction.input)}`] : [])] : [])
   ].join("\n");
 }

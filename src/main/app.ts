@@ -29,6 +29,7 @@ import {
   startMainThreadDelayMonitor,
 } from "./copilot-diagnostics.js";
 import { z } from "zod";
+import { boundedPrototypeStageInput } from "../shared/prototype-stage.js";
 import { ResourceService } from "./resource-service.js";
 import { LinkMetadataService } from "./link-metadata.js";
 import { SafeLinkFetcher } from "./safe-link-fetch.js";
@@ -611,6 +612,7 @@ const chat = new ChatService(
   }, undefined, stillCurrent),
   async () => {},
   () => packLibrary.listAcceptedPackReferences(""),
+  (pin) => prototypeWorkspace.loadAppliedPrototype(pin.prototypeId, pin.revision, pin.contentHash),
 );
 function projectOperationBusy(): boolean { return chat.isBusy || resources.isBusy; }
 const reviewedPageChatBindings = new Map<string, {
@@ -4182,6 +4184,13 @@ ipcMain.handle("chat:cancel-current", async (event) => {
 ipcMain.handle("chat:candidate-refresh", async (event, candidateId: unknown) => {
   requireTrustedAppWindow(event);
   return chat.refreshCandidate(candidateId);
+});
+ipcMain.handle("chat:demo-proposal-edit", async (event, candidateId: unknown, cueId: unknown,
+  actionId: unknown, interactionId: unknown, input: unknown) => {
+  requireTrustedAppWindow(event);
+  if (input !== undefined && !boundedPrototypeStageInput(input)) throw new Error("Prototype input exceeds the 16 KiB JSON limit.");
+  return chat.editDemoProposal(candidateId, cueId, actionId, interactionId,
+    input === undefined ? undefined : input);
 });
 
 ipcMain.handle(

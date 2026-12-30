@@ -36,6 +36,7 @@ import {
 } from "../shared/director.js";
 import {
   generatedChatResponseSchema,
+  generatedDemoChatResponseSchema,
   generatedStorySchema,
   normalizeGeneratedChatResponse,
   normalizeGeneratedStory,
@@ -2262,7 +2263,7 @@ export class CopilotService {
     } catch {
       throw new Error("The consented chat prompt is not valid JSON.");
     }
-    validateChatSinglePrompt(payload);
+    const request = validateChatSinglePrompt(payload);
     if (reasoningEffort && !this.isReasoningEffortAvailable(modelId, reasoningEffort)) {
       throw new Error("The selected reasoning effort is no longer available for this model.");
     }
@@ -2270,7 +2271,7 @@ export class CopilotService {
       prompt,
       modelId,
       "",
-      generatedChatResponseSchema,
+      request.demo ? generatedDemoChatResponseSchema : generatedChatResponseSchema,
       normalizeGeneratedChatResponse,
       reasoningEffort as ReasoningEffort | undefined,
       [], undefined, onMessageDelta, readOnly ? undefined : canvasOwner, true,

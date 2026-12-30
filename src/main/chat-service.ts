@@ -10,6 +10,7 @@ import {
   type ChatBatchSendResult,
   type ChatCandidate,
   type ChatConversationTurn,
+  type DemoClarification,
   type ChatExecutionMode,
   type ChatRequestPreview,
   type ChatReferenceContext,
@@ -25,9 +26,10 @@ import {
   validateChatBatchResult
 } from "../shared/chat.js";
 import type { ProjectApplyPermissionFacts } from "../shared/permissions.js";
-import type { DemoProject, Story } from "../shared/model.js";
+import type { DemoProject, PrototypeInteractionInput, PrototypeVersionRef, Story } from "../shared/model.js";
 import type { A2UIChatAction } from "../shared/a2ui.js";
-import { generatedChatResponseSchema, validateStory } from "../shared/validation.js";
+import { generatedChatResponseSchema, generatedDemoChatResponseSchema, validateStory } from "../shared/validation.js";
+import { demoActionReview, demoInputValid, demoMappingProblems, normalizeDemoProposal, parseDemoManifest, type DemoApplied, type DemoManifest } from "../shared/demo-actions.js";
 import {
   descriptionChatInstructions,
   CopilotService,
@@ -59,6 +61,7 @@ interface PreparedRequest extends ChatRequestPreview {
   sourceFilePath: string;
   descriptionOnly?: true;
   refinement?: { candidate?: CandidateRecord; batchCandidate?: BatchCandidateRecord };
+  demo?: { pin: PrototypeVersionRef; manifest: DemoManifest; rewrite: boolean };
 }
 
 interface PreparedBatchRequest extends ChatBatchRequestPreview {
@@ -90,6 +93,8 @@ interface CandidateRecord extends ChatCandidate {
   beforeStory: Story;
   beforeReviewState: "draft" | "reviewed";
   diffDigest: string;
+  demo?: ChatCandidate["demo"] & { pin?: PrototypeVersionRef };
+  originalClarification?: DemoClarification;
 }
 
 interface BatchCandidateTarget {
@@ -201,6 +206,7 @@ export class ChatService {
       name: string;
       kind: "icon-collection" | "component-pack";
     }>> = async () => [],
+    private readonly loadDemoApplied?: (pin: PrototypeVersionRef) => Promise<DemoApplied>,
   ) {}
 
   get isBusy(): boolean {
@@ -281,6 +287,10 @@ export class ChatService {
       throw new Error("The selected edition no longer exists. Reload the project.");
     }
     const sourceStory = validateStory(edition.story);
+    const demo = edition.prototypeVersionRef
+      ? { pin: structuredClone(edition.prototypeVersionRef), manifest: await this.demoManifest(edition.prototypeVersionRef),
+          rewrite: /\b(rewrite|reword|change|revise|replace|update)\b.*\b(narration|narrations|wording|spoken|voiceover|script)\b|\b(narration|narrations|wording|spoken|voiceover|script)\b.*\b(rewrite|reword|change|revise|replace|update)\b/iu.test(message) }
+      : undefined;
     const validatedPackReferences = await this.validatePackReferences(packReferences);
     const scope = [editionId];
     if (this.candidate && this.candidate.editionId !== editionId ||
@@ -296,6 +306,7 @@ export class ChatService {
         this.batchCandidate ? { proposal: { story: this.batchCandidate.editions[0]!.story } } : {}),
       ...(executionMode !== "interactive" ? { mode: executionMode } : {}),
       ...(validatedPackReferences.length ? { packReferences: validatedPackReferences } : {}),
+      ...(demo ? { demo: { manifest: demo.manifest, rewriteNarration: demo.rewrite } } : {}),
     });
     const prompt = JSON.stringify(promptPayload);
     const contextWindowTokens = this.copilot.getModelChoice(modelId)?.maxContextWindowTokens;
@@ -312,7 +323,7 @@ export class ChatService {
         formatAgentDisclosure(assembleAgentTaskRuntime("demo-story-single", {
           agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
         })),
-      responseSchema: generatedStorySchemaForPreview(),
+      responseSchema: (demo ? generatedDemoChatResponseSchema : generatedChatResponseSchema).toJSONSchema() as Record<string, unknown>,
       ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {}),
       ...(typeof contextWindowTokens === "number" ? { contextWindowTokens } : {}),
       ...(executionMode !== "interactive" ? { mode: executionMode } : {}),
@@ -320,6 +331,7 @@ export class ChatService {
       executionMode,
       sourceStory,
       sourceFilePath: context.filePath,
+      ...(demo ? { demo } : {}),
       ...(this.candidate || this.batchCandidate ? {
         refinement: {
           ...(this.candidate ? { candidate: this.candidate } : {}),
@@ -396,6 +408,9 @@ export class ChatService {
       const edition = editionsById.get(editionId);
       if (!edition) {
         throw new Error(`The target edition "${editionId}" no longer exists. Resolve the target again.`);
+      }
+      if (edition.prototypeVersionRef) {
+        throw new Error("Prototype demos use single-Edition Chat. Choose only the demo and remove selected References before sending.");
       }
       return {
         editionId,
@@ -1170,6 +1185,7 @@ export class ChatService {
       if (!edition || JSON.stringify(edition.story) !== JSON.stringify(request.sourceStory)) {
         throw new Error("The selected story changed. Prepare a new request and review its consent preview.");
       }
+      if (request.demo) await this.assertDemoCurrent(request.demo, edition);
       if (!request.descriptionOnly &&
           typeof this.copilot.getTaskInstructions === "function" &&
           this.copilot.getTaskInstructions("demo-story-single", readOnlyPlan ? { readOnly: true } : undefined) !== request.instructions) {
@@ -1219,13 +1235,25 @@ export class ChatService {
           story: structuredClone(request.sourceStory),
           diff: []
         };
+        if (request.demo) {
+          await this.assertDemoCurrent(request.demo, afterEdition);
+          planCandidate.demo = { manifest: request.demo.manifest, actions: demoActionReview(request.sourceStory, request.demo.manifest) };
+        }
         stream.complete(planCandidate.message);
         return { candidate: planCandidate };
       }
-      const story = preserveSavedCueComponentRefs(
+      let story = preserveSavedCueComponentRefs(
         request.sourceStory,
         validateStory(generated.story)
       );
+      if (request.demo) {
+        if (generated.clarification) {
+          this.assertDemoClarification(generated.clarification, request, story);
+          story = structuredClone(request.sourceStory);
+        } else {
+          story = normalizeDemoProposal(request.sourceStory, story, request.demo.manifest, request.demo.rewrite);
+        }
+      }
       let a2uiUnavailable = false;
       let a2uiSurface: ChatCandidate["a2uiSurface"];
       try {
@@ -1254,6 +1282,7 @@ export class ChatService {
       if (!afterEdition || JSON.stringify(afterEdition.story) !== JSON.stringify(request.sourceStory)) {
         throw new Error("The selected story changed while the proposal was being generated.");
       }
+      if (request.demo) await this.assertDemoCurrent(request.demo, afterEdition);
 
       if (request.refinement) {
         this.candidate = undefined;
@@ -1276,6 +1305,11 @@ export class ChatService {
         beforeStory: structuredClone(request.sourceStory),
         beforeReviewState: afterEdition.reviewState,
         diffDigest: digest(diff),
+        ...(request.demo ? { demo: {
+          pin: request.demo.pin, manifest: request.demo.manifest, actions: demoActionReview(story, request.demo.manifest),
+          ...(generated.clarification ? { clarification: generated.clarification } : {}),
+        } } : {}),
+        ...(request.demo && generated.clarification ? { originalClarification: generated.clarification } : {}),
         ...(request.descriptionOnly ? {
           descriptionOnly: { description: request.prompt }
         } : {})
@@ -1288,6 +1322,7 @@ export class ChatService {
       }
       let applied: ChatApplyResult | undefined;
       if (request.executionMode === "autopilot" && diff.length > 0) {
+        if (request.demo) throw new Error("Prototype demo actions require explicit review and Apply.");
         if (this.abandonedRequestId === request.requestId) {
           throw new Error("The request was stopped. Data already sent cannot be recalled.");
         }
@@ -1440,6 +1475,7 @@ export class ChatService {
       this.candidate = undefined;
       throw new Error("The selected story changed. Prepare a new consented request.");
     }
+    if (candidate.demo?.pin) await this.assertDemoCurrent({ pin: candidate.demo.pin, manifest: candidate.demo.manifest, rewrite: false }, edition);
     const diff = buildStoryDiff(candidate.beforeStory, candidate.story);
     if (
       digest(diff) !== candidate.diffDigest ||
@@ -1448,7 +1484,7 @@ export class ChatService {
       this.candidate = undefined;
       throw new Error("The displayed change proposal is invalid. Prepare a new consented request.");
     }
-    if (current.version !== candidate.projectVersion) {
+    if (current.version !== candidate.projectVersion && !candidate.demo) {
       candidate.beforeStory = structuredClone(edition.story);
       candidate.beforeReviewState = edition.reviewState;
       candidate.projectVersion = current.version;
@@ -1456,6 +1492,50 @@ export class ChatService {
       candidate.diffDigest = digest(candidate.diff);
       delete candidate.a2uiSurface;
     }
+    if (current.version !== candidate.projectVersion && candidate.demo) {
+      this.candidate = undefined;
+      throw new Error("The project changed. Prepare a new demo proposal.");
+    }
+    return publicCandidate(candidate);
+  }
+
+  async editDemoProposal(candidateId: unknown, cueId: unknown, actionId: unknown, interactionId: unknown,
+    input?: PrototypeInteractionInput): Promise<ChatCandidate> {
+    if (this.busy || this.resourceBusy()) throw new Error("Wait for the current chat request or save to finish.");
+    const candidate = this.requireCandidate(candidateId);
+    if (!candidate.demo?.pin) throw new Error("This proposal does not belong to a Prototype demo.");
+    if (typeof cueId !== "string" || typeof actionId !== "string" || typeof interactionId !== "string") {
+      throw new Error("Choose a cue, action, and interaction.");
+    }
+    const context = this.projectStore.getOpenProjectContext();
+    await this.projectStore.assertCurrentVersion(candidate.projectVersion);
+    const edition = context.project.editions.find((item) => item.id === candidate.editionId);
+    if (context.version !== candidate.projectVersion || !edition ||
+        JSON.stringify(edition.story) !== JSON.stringify(candidate.beforeStory)) {
+      throw new Error("The demo proposal is stale. Prepare a new proposal.");
+    }
+    await this.assertDemoCurrent({ pin: candidate.demo.pin, manifest: candidate.demo.manifest, rewrite: false }, edition);
+    const story = structuredClone(candidate.story);
+    const cue = story.cues.find((item) => item.id === cueId);
+    const action = cue?.actions.find((item) => item.id === actionId);
+    if (!cue || !action || action.kind === "hold") throw new Error("Choose a targeted action in this proposal.");
+    if (interactionId) {
+      const interaction = candidate.demo.manifest.interactions.find((item) =>
+        item.screenId === cue.prototypeScreenId && item.interactionId === interactionId);
+      if (!interaction || interaction.kind !== action.kind) throw new Error("Choose an interaction available for this action.");
+      if (!demoInputValid(input, interaction.input)) throw new Error("Enter valid input for this interaction.");
+      action.target = interaction.target;
+      action.prototypeInteraction = { interactionId, ...(input !== undefined ? { input } : {}) };
+    } else {
+      delete action.target;
+      delete action.prototypeInteraction;
+    }
+    candidate.story = normalizeDemoProposal(candidate.beforeStory, story, candidate.demo.manifest, true);
+    if (candidate.demo.clarification?.cueId === cueId && interactionId) delete candidate.demo.clarification;
+    if (!interactionId && candidate.originalClarification?.cueId === cueId) candidate.demo.clarification = candidate.originalClarification;
+    candidate.diff = buildStoryDiff(candidate.beforeStory, candidate.story);
+    candidate.diffDigest = digest(candidate.diff);
+    candidate.demo.actions = demoActionReview(candidate.story, candidate.demo.manifest);
     return publicCandidate(candidate);
   }
 
@@ -1632,6 +1712,8 @@ export class ChatService {
       }
     }
     const edition = context.project.editions.find((item) => item.id === candidate.editionId);
+    if (candidate.demo?.pin && edition) await this.assertDemoCurrent({ pin: candidate.demo.pin, manifest: candidate.demo.manifest, rewrite: false }, edition);
+    if (candidate.demo?.clarification) throw new Error("Choose a control for the ambiguous cue before applying.");
     const diff = buildStoryDiff(candidate.beforeStory, candidate.story);
     if (
       !edition ||
@@ -1645,6 +1727,11 @@ export class ChatService {
     if (diff.length === 0) {
       this.candidate = undefined;
       throw new Error("The proposal makes no story changes.");
+    }
+    if (candidate.demo) {
+      const proposed = { ...edition, story: candidate.story };
+      const proposalProblems = demoMappingProblems(proposed, candidate.demo.manifest);
+      if (proposalProblems.length) throw new Error(proposalProblems[0]);
     }
 
     const next = structuredClone(context.project);
@@ -1679,6 +1766,11 @@ export class ChatService {
       throw new Error("The request was stopped. Data already sent cannot be recalled.");
     }
     await this.projectStore.assertCurrentVersion(candidate.projectVersion);
+    if (candidate.demo?.pin) {
+      const currentEdition = this.projectStore.getOpenProjectContext().project.editions.find((item) => item.id === candidate.editionId);
+      if (!currentEdition) throw new Error("The selected edition no longer exists.");
+      await this.assertDemoCurrent({ pin: candidate.demo.pin, manifest: candidate.demo.manifest, rewrite: false }, currentEdition);
+    }
     const result = await this.projectStore.save(next, candidate.projectVersion);
     this.candidate = undefined;
     this.batchUndo = undefined;
@@ -1955,6 +2047,34 @@ export class ChatService {
     }
     return candidate;
   }
+
+  private async demoManifest(pin: PrototypeVersionRef): Promise<DemoManifest> {
+    if (!this.loadDemoApplied) throw new Error("Applied Prototype stage loading is unavailable.");
+    const applied = await this.loadDemoApplied(pin);
+    if (applied.prototypeId !== pin.prototypeId || applied.revision !== pin.revision || applied.contentHash !== pin.contentHash) {
+      throw new Error("The applied Prototype stage does not match this Edition.");
+    }
+    return parseDemoManifest(applied.manifest);
+  }
+
+  private async assertDemoCurrent(demo: { pin: PrototypeVersionRef; manifest: DemoManifest; rewrite: boolean }, edition: import("../shared/model.js").Edition): Promise<void> {
+    if (JSON.stringify(edition.prototypeVersionRef) !== JSON.stringify(demo.pin)) {
+      throw new Error("The Edition Prototype pin changed. Prepare a new demo proposal.");
+    }
+    const manifest = await this.demoManifest(demo.pin);
+    if (JSON.stringify(manifest) !== JSON.stringify(demo.manifest)) {
+      throw new Error("The pinned Prototype interactions changed. Prepare a new demo proposal.");
+    }
+  }
+
+  private assertDemoClarification(clarification: DemoClarification, request: PreparedRequest, story: Story): void {
+    const cue = story.cues.find((item) => item.id === clarification.cueId);
+    if (!cue || !request.demo) throw new Error("The clarification must identify a cue in the proposed Story.");
+    if (!clarification.choices.every((choice) => request.demo!.manifest.interactions.some((item) =>
+      item.screenId === cue.prototypeScreenId && item.interactionId === choice.interactionId && item.target === choice.target))) {
+      throw new Error(`Cue "${cue.id}" has an unsupported clarification choice.`);
+    }
+  }
 }
 
 function withoutSourceStory(request: PreparedRequest): ChatRequestPreview {
@@ -1963,6 +2083,7 @@ function withoutSourceStory(request: PreparedRequest): ChatRequestPreview {
     sourceStory: _sourceStory,
     sourceFilePath: _sourceFilePath,
     descriptionOnly: _descriptionOnly,
+    demo: _demo,
     ...preview
   } = request;
   return preview;
@@ -1998,7 +2119,9 @@ function publicCandidate(candidate: CandidateRecord): ChatCandidate {
     story: structuredClone(candidate.story),
     diff: structuredClone(candidate.diff),
     ...(candidate.a2uiSurface ? { a2uiSurface: structuredClone(candidate.a2uiSurface) } : {}),
-    ...(candidate.a2uiUnavailable ? { a2uiUnavailable: true } : {})
+    ...(candidate.a2uiUnavailable ? { a2uiUnavailable: true } : {}),
+    ...(candidate.demo ? { demo: { manifest: candidate.demo.manifest, actions: candidate.demo.actions,
+      ...(candidate.demo.clarification ? { clarification: candidate.demo.clarification } : {}) } } : {})
   };
 }
 

@@ -11036,3 +11036,6 @@ svg.empty-state-icon {
     padding: var(--size120);
   }
 }
+.demo-proposal-actions { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--colorNeutralStroke1); border-radius: 8px; }
+.demo-proposal-action { display: grid; gap: 6px; padding: 8px 0; border-top: 1px solid var(--colorNeutralStroke1); }
+.demo-proposal-action p { margin: 0; }
