@@ -409,6 +409,8 @@ import {
   type DemoApplied, type DemoManifest,
 } from "./demo-editor.js";
 import { DemoRehearsal, type RehearsalState } from "./demo-rehearsal.js";
+import { captureVideoFrames, demoVideoStage, videoChoices } from "./demo-video-export.js";
+import type { DemoVideoClip, DemoVideoJob } from "../shared/demo-video-export.js";
 import { layoutDemoRehearsalAudience } from "./demo-rehearsal-layout.js";
 import { demoActionReview, prototypeGoalPath } from "../shared/demo-actions.js";
 
@@ -3211,6 +3213,7 @@ let demoRehearsal: {
   editionId: string; controller: DemoRehearsal; section: HTMLElement; audience: HTMLElement;
   frames: HTMLElement; preflight: HTMLElement; status: HTMLElement; start: HTMLButtonElement;
   next: HTMLButtonElement; replay: HTMLButtonElement; audienceButton: HTMLButtonElement; play: HTMLButtonElement;
+  exportVideo: HTMLButtonElement;
   state: RehearsalState; audienceOpen: boolean; nativeAudience: boolean; playPending: boolean; observer: ResizeObserver;
   focus?: HTMLElement | undefined; motionViewport?: { width: number; height: number } | undefined;
 } | undefined;
@@ -25176,6 +25179,7 @@ function updateDemoRehearsalEligibility(edition: Edition): void {
   const busy = current.state.phase === "checking" || current.state.phase === "running";
   current.start.disabled = busy || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty() || !manifest;
   current.play.disabled = current.start.disabled;
+  current.exportVideo.disabled = current.start.disabled || current.state.phase !== "idle" && current.state.phase !== "ready" && current.state.phase !== "finished";
   if (current.state.phase === "idle") {
     current.status.textContent = edition.reviewState !== "reviewed" ? "Mark the plan reviewed before rehearsal." :
       !manifest ? "Loading the applied Prototype stage…" : "";
@@ -25215,6 +25219,10 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
   const audienceButton = button("Audience view · F11", () => toggleDemoAudience(), { disabled: true });
   audienceButton.id = "demo-audience";
   controls.append(start, play, next, replay, audienceButton);
+  const exportVideo = button("Export video", () => void openDemoVideo(edition), { className: "button button-quiet" });
+  exportVideo.id = "demo-export-video";
+  exportVideo.disabled = edition.reviewState !== "reviewed" || isDirty() || !getDemoManifest(edition);
+  controls.append(exportVideo);
   const status = textElement("p", "", "demo-rehearsal-status");
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
@@ -25305,6 +25313,7 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
     const running = next.phase === "checking" || next.phase === "running";
     current.start.disabled = running || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty();
     current.play.disabled = current.start.disabled;
+    current.exportVideo.disabled = current.start.disabled || next.phase !== "idle" && next.phase !== "ready" && next.phase !== "finished";
     current.next.disabled = next.phase !== "ready";
     current.replay.disabled = running || next.phase === "idle";
     current.audienceButton.disabled = next.phase === "idle" || next.phase === "checking" ||
@@ -25320,12 +25329,122 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
     current.section.classList.toggle("audience-open", current.audienceOpen);
   });
   demoRehearsal = { editionId: edition.id, controller, section, audience, frames, preflight, status,
-    start, next, replay, audienceButton, play, state, audienceOpen: false, nativeAudience: false, playPending: false, observer };
+    start, next, replay, audienceButton, play, exportVideo, state, audienceOpen: false, nativeAudience: false, playPending: false, observer };
   start.disabled = edition.reviewState !== "reviewed" || isDirty() || !getDemoManifest(edition);
   play.disabled = start.disabled;
   if (edition.reviewState !== "reviewed") status.textContent = "Mark the plan reviewed before rehearsal.";
   else if (!getDemoManifest(edition)) status.textContent = "Loading the applied Prototype stage…";
   return section;
+}
+
+async function openDemoVideo(edition: Edition): Promise<void> {
+  const section = demoRehearsal?.section;
+  if (!section || section.querySelector(".demo-video-panel")) return;
+  const panel = document.createElement("section");
+  panel.className = "demo-video-panel";
+  panel.setAttribute("aria-label", "Export video");
+  const heading = textElement("h3", "Export video");
+  const mode = document.createElement("select");
+  mode.setAttribute("aria-label", "Video audio");
+  for (const [value, label] of [["silent", "Silent"], ["narration", "Story narration"]]) {
+    const option = document.createElement("option"); option.value = value!; option.textContent = label!; mode.append(option);
+  }
+  const status = textElement("p", "Silent exports do not use Azure Speech.", "demo-video-status");
+  status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
+  const choices = document.createElement("div"); choices.className = "demo-video-choices";
+  const actions = document.createElement("div"); actions.className = "demo-video-actions";
+  const controller = new AbortController();
+  let job: DemoVideoJob | undefined;
+  let clips: DemoVideoClip[] = [];
+  let selected: { cueId: string; actionId: string; wordIndex: number }[] = [];
+  let running = false;
+  const close = () => { controller.abort(); if (job) void window.demoCreator.cancelDemoVideo(job.jobId).catch(() => undefined); panel.remove(); };
+  const cancel = button("Cancel", close, { className: "button button-quiet" });
+  const begin = button("Save MP4", () => void start(), { className: "button button-primary" });
+  const generate = button("Generate narration", () => void synthesize(), { className: "button button-primary" });
+  generate.hidden = true;
+  const encode = button("Export", () => void run(), { className: "button button-primary" }); encode.hidden = true;
+  actions.append(begin, generate, encode, cancel);
+  panel.append(heading, mode, status, choices, actions);
+  section.append(panel);
+  mode.addEventListener("change", () => {
+    if (job) { close(); return; }
+    status.textContent = mode.value === "silent" ? "Silent exports do not use Azure Speech." : "Narration uses Azure Speech. Configure it in Settings > Narration.";
+  });
+  function setBusy(value: boolean): void { running = value; begin.disabled = value; generate.disabled = value; encode.disabled = value; mode.disabled = value; }
+  function renderChoices(): void {
+    choices.replaceChildren();
+    selected = videoChoices(job!, clips);
+    for (const [index, cue] of job!.cues.entries()) {
+      const clip = clips.find((item) => item.cueId === cue.cueId);
+      if (!clip) continue;
+      const group = document.createElement("fieldset");
+      group.append(textElement("legend", `Cue ${index + 1}`));
+      group.append(textElement("p", cue.narration));
+      for (const action of cue.actions) {
+        const row = document.createElement("label"); row.textContent = action.summary;
+        const words = document.createElement("select");
+        const empty = document.createElement("option"); empty.value = ""; empty.textContent = "Choose a spoken word"; words.append(empty);
+        const selectedIndex = selected.find((item) => item.cueId === cue.cueId && item.actionId === action.id)?.wordIndex;
+        for (const [wordIndex, word] of clip.words.entries()) {
+          const option = document.createElement("option"); option.value = String(wordIndex);
+          option.textContent = `${word.text} · ${(word.startMs / 1000).toFixed(3)} s`;
+          option.selected = selectedIndex === wordIndex; words.append(option);
+        }
+        words.value = selectedIndex === undefined ? "" : String(selectedIndex);
+        words.addEventListener("change", () => {
+          selected = selected.filter((item) => item.cueId !== cue.cueId || item.actionId !== action.id);
+          if (words.value !== "") selected.push({ cueId: cue.cueId, actionId: action.id, wordIndex: Number(words.value) });
+        });
+        row.append(words); group.append(row);
+      }
+      choices.append(group);
+    }
+  }
+  async function start(): Promise<void> {
+    setBusy(true);
+    try {
+      job = await window.demoCreator.startDemoVideo({ editionId: edition.id, version, mode: mode.value as "silent" | "narration" }) ?? undefined;
+      if (!job) { close(); return; }
+      begin.hidden = true;
+      if (job.mode === "narration") {
+        status.textContent = `Azure Speech will receive this Story narration and may charge for synthesis. Resource: ${job.speech?.resourceId}. Voice: ${job.speech?.voice}. Region: ${job.speech?.region}.`;
+        generate.hidden = false;
+      } else await run();
+    } catch (error) { status.textContent = rendererErrorText(error); } finally { setBusy(false); }
+  }
+  async function synthesize(): Promise<void> {
+    if (!job) return;
+    setBusy(true);
+    try {
+      clips = await window.demoCreator.generateDemoVideoSpeech(job.jobId); job.clips = clips;
+      generate.hidden = true; encode.hidden = false; renderChoices();
+      status.textContent = "Choose a spoken word for each action. Matching phrases are selected when unique.";
+    } catch (error) { status.textContent = rendererErrorText(error); } finally { setBusy(false); }
+  }
+  async function run(): Promise<void> {
+    if (!job) return;
+    setBusy(true);
+    try {
+      const manifest = getDemoManifest(edition);
+      if (!manifest) throw new Error("The applied Prototype stage is unavailable.");
+      await window.demoCreator.selectDemoVideo({ jobId: job.jobId, choices: selected });
+      const stage = demoVideoStage(window.demoCreator, job.jobId);
+      const result = await captureVideoFrames({ edition, manifest, job, choices: selected, stage,
+        capture: (frame) => window.demoCreator.captureDemoVideoFrame({ jobId: job!.jobId, frame }),
+        progress: (state) => { status.textContent = state.action ? `Cue ${state.cue} · Action ${state.action}` : `Cue ${state.cue ?? 1} · Capturing`; },
+        signal: controller.signal });
+      status.textContent = `Checking ${result.frames} frames…`;
+      const saved = await window.demoCreator.finishDemoVideo(job.jobId);
+      status.textContent = `Saved: ${saved}`;
+      job = undefined; cancel.textContent = "Close";
+    } catch (error) {
+      status.textContent = rendererErrorText(error);
+      if (job && !/overlap|Choose a|increasing word/u.test(status.textContent)) {
+        await window.demoCreator.cancelDemoVideo(job.jobId).catch(() => undefined); job = undefined;
+      }
+    } finally { setBusy(false); if (!running) mode.disabled = Boolean(job); }
+  }
 }
 
 function setDemoAudience(open: boolean, restoreNative = true): void {
