@@ -183,3 +183,15 @@ test("legacy candidates without a manifest still apply as non-playable versions"
   assert.equal(applied.prototypes[0]!.versions[0]!.artifacts, undefined);
   await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /no saved stage/u);
 });
+
+test("an older stage candidate without verified bytes requires fresh review", async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  const state = await f.loadState();
+  delete state.prototypes[0].candidate.compositions;
+  delete state.prototypes[0].candidate.reviewHash;
+  await f.saveState(state);
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /no verified stage bytes/u);
+  assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
+});
