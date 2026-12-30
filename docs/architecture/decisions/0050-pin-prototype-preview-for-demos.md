@@ -37,8 +37,13 @@ Bind Apply approval to the review digest of the candidate, including the
 preview and manifest bytes and exact Pack versions. Main checks the digest
 and commits both artifacts and the version together. The Project owns the
 artifacts; Main resolves and verifies them. The manifest declares an
-initial screen and screen-local targets, action kinds, input schemas, and
-destinations. The Edition stores `prototypeVersionRef:
+initial screen and screen-local controls and interactions, action kinds,
+bounded input rules, and destinations. Each screen's `controls` entries
+declare `target` and `kind`. Interaction IDs are unique within their screen;
+optional `input` declares `type: string|number|boolean`, optional `required`,
+and optional `enum` of values matching that type. The host uses this bounded
+descriptor, not a general schema interpreter; the manifest is independent of
+Project data. The Edition stores `prototypeVersionRef:
 {projectId,prototypeId,revision,contentHash}`; `revision` is the applied
 version revision and `contentHash` is the approved review digest. A cue
 stores `prototypeScreenId`; a targeted action stores `target` and

@@ -1888,7 +1888,7 @@ ordinary Edition Chat behavior stay unchanged.
    confirmation writes nothing.
 2. **Generate a proposal.** The model receives the selected Story or new
    prompt and the pinned manifest's allowed interaction catalog, including
-   screen-local targets, action kinds, input schemas, and destinations.
+   screen-local controls, action kinds, bounded input rules, and destinations.
    The proposal is an ordered sequence of actions, not a new application
    or narration alone. Existing narration stays unchanged unless the
    author asks for a rewrite. Treat old action descriptions as intent, not
@@ -2224,13 +2224,18 @@ records the choice.
 | --- | --- |
 | Prototype-backed `Edition` | Add `prototypeVersionRef: {projectId, prototypeId, revision, contentHash}`. The pin is required and selects the variant. `projectId` and `prototypeId` are non-empty strings; `revision` is a positive integer and `contentHash` is a lowercase 64-character SHA-256 digest. The record contains its own Story and keeps the existing Edition fields. |
 | Prototype `Cue` | `prototypeScreenId` is an optional non-empty screen ID in a draft; omit it when unresolved. It is required before review or rehearsal. `componentRef` is not permitted. The first cue starts at the pinned manifest's `initialScreenId`. A cue does not navigate by naming a screen. |
-| Prototype `PlannedAction` | `target` is the element ID within the cue's current screen. A targeted action requires `prototypeInteraction: {interactionId, input?}` for execution. `interactionId` is a non-empty string. `input` is optional and follows the interaction's input schema; preserve its value when supplied. `hold` has neither `target` nor `prototypeInteraction`. An action without a target must not have `prototypeInteraction`. |
+| Prototype `PlannedAction` | `target` is the control ID within the cue's current screen. A targeted action requires `prototypeInteraction: {interactionId, input?}` for execution. `interactionId` is a non-empty string, unique within that screen. `input` is optional and follows the interaction's bounded input descriptor; preserve its value when supplied. `hold` has neither `target` nor `prototypeInteraction`. An action without a target must not have `prototypeInteraction`. |
 
 The saved pin resolves through the Project's version records, not through
 an Edition path or the current Prototype draft. The `revision` is the
 applied version revision; `contentHash` is the approved review digest.
-Screen IDs are global within one manifest; target IDs are local to a
-screen. Main checks action kind, target, interaction ID, and input against
+Screen IDs are global within one manifest; target IDs and interaction IDs
+are local to a screen. The manifest's `screens[].controls` entries declare
+`target` and `kind`. Its `interactions[].input` is optional and accepts
+`type: string|number|boolean`, optional `required`, and optional `enum` of
+values matching that type. It uses no general schema interpreter and is
+independent of Project data.
+Main checks action kind, target, interaction ID, and input against
 the exact pinned manifest. It rejects mixed legacy and Prototype cue
 targets, and Prototype cue fields in an Edition without a pin. A
 screen-changing action ends its cue; its declared destination is the next
