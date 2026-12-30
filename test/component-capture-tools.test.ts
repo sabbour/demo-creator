@@ -1255,6 +1255,21 @@ test("preview retains every wrapped placement and action beyond 32 repeated cont
   assert.equal(actual.form.actions[32]!.placementId, "placement-32");
 });
 
+test("capture counts logical wrapped placements instead of their descendant controls", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<main id="page">${Array.from({ length: 49 }, (_, index) =>
+      `<div data-pack-placement="placement-${index}" data-pack-component="control" style="height:25px"><div data-component-id="control"><button>Action ${index}</button></div></div>`).join("")}</main>`);
+    const captured = JSON.parse(await captureComponentSnapshot(page, "#page", "layout"));
+    assert.equal(captured.componentPlacements.length, 49);
+    assert.equal(captured.form.actions.length, 49);
+    assert.equal(captured.truncated, false);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("preview structure limits group fields to input owners", async () => {
   const actual = await previewStructure(`<main data-region-role="main">
     <div data-pack-placement="placement-3" data-pack-component="equipment-fields">
