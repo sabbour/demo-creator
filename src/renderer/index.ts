@@ -408,6 +408,7 @@ import {
   type DemoApplied, type DemoManifest,
 } from "./demo-editor.js";
 import { DemoRehearsal, type RehearsalState } from "./demo-rehearsal.js";
+import { layoutDemoRehearsalAudience } from "./demo-rehearsal-layout.js";
 import { demoActionReview, prototypeGoalPath } from "../shared/demo-actions.js";
 
 type View =
@@ -3199,9 +3200,12 @@ let demoAppliedError = "";
 let demoRehearsal: {
   editionId: string; controller: DemoRehearsal; section: HTMLElement; audience: HTMLElement;
   frames: HTMLElement; preflight: HTMLElement; status: HTMLElement; start: HTMLButtonElement;
-  next: HTMLButtonElement; replay: HTMLButtonElement; audienceButton: HTMLButtonElement;
-  state: RehearsalState; audienceOpen: boolean;
+  next: HTMLButtonElement; replay: HTMLButtonElement; audienceButton: HTMLButtonElement; play: HTMLButtonElement;
+  state: RehearsalState; audienceOpen: boolean; nativeAudience: boolean; playPending: boolean; observer: ResizeObserver;
+  focus?: HTMLElement | undefined; motionViewport?: { width: number; height: number } | undefined;
 } | undefined;
+let nativeWindowFullScreen = false;
+let lastDemoFullScreenKey = 0;
 let demoAppliedErrorPin = "";
 const demoUnmappedInputs = new Map<string, import("../shared/model.js").PrototypeInteractionInput>();
 const selectedPrototypeReferenceIds = new Set<string>();
@@ -5205,9 +5209,9 @@ function lockWorkspace(): void {
 function updateWindowMaximized(maximized: boolean): void {
   const control = mustGet<HTMLButtonElement>("#window-maximize");
   updateFluentButton(control, {
-    ariaLabel: maximized ? "Restore window" : "Maximize window",
-    tooltip: maximized ? "Restore" : "Maximize",
-    icon: maximized ? "restore" : "maximize"
+    ariaLabel: nativeWindowFullScreen ? "Exit full screen" : maximized ? "Restore window" : "Maximize window",
+    tooltip: nativeWindowFullScreen ? "Exit full screen" : maximized ? "Restore" : "Maximize",
+    icon: nativeWindowFullScreen || maximized ? "restore" : "maximize"
   });
 }
 
@@ -25122,6 +25126,11 @@ function editionReviewNote(): HTMLElement {
 
 function closeDemoRehearsal(editionId?: string): void {
   if (!demoRehearsal || (editionId && demoRehearsal.editionId !== editionId)) return;
+  if (demoRehearsal.nativeAudience) {
+    demoRehearsal.nativeAudience = false;
+    void window.demoCreator.setAudienceFullScreen(false).catch((error: unknown) => setNotice(rendererErrorText(error), true));
+  }
+  demoRehearsal.observer.disconnect();
   demoRehearsal.controller.close();
   demoRehearsal.audienceOpen = false;
   demoRehearsal.section.classList.remove("audience-open");
@@ -25135,6 +25144,7 @@ function updateDemoRehearsalEligibility(edition: Edition): void {
   const manifest = getDemoManifest(edition);
   const busy = current.state.phase === "checking" || current.state.phase === "running";
   current.start.disabled = busy || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty() || !manifest;
+  current.play.disabled = current.start.disabled;
   if (current.state.phase === "idle") {
     current.status.textContent = edition.reviewState !== "reviewed" ? "Mark the plan reviewed before rehearsal." :
       !manifest ? "Loading the applied Prototype stage…" : "";
@@ -25155,24 +25165,32 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
   section.className = "demo-rehearsal";
   section.setAttribute("aria-label", "Rehearsal");
   const heading = textElement("h2", "Rehearsal");
-  const instructions = textElement("p", "Run a disposable check, then play the reviewed Story. Right Arrow advances. F11 opens or closes the audience view. R replays.", "section-description");
+  const instructions = textElement("p", "Rehearse in this canvas or play full screen. Right Arrow advances. F11 opens or closes the audience view. R replays.", "section-description");
   const controls = document.createElement("div");
   controls.className = "demo-rehearsal-controls";
   const start = button("Rehearse", () => { void demoRehearsal?.controller.start(); }, { className: "button button-primary" });
   start.id = "demo-rehearse";
+  const play = button("Play full screen", () => {
+    const current = demoRehearsal;
+    if (!current || current.play.disabled) return;
+    current.playPending = true;
+    void current.controller.start();
+  }, { className: "button button-primary" });
+  play.id = "demo-play";
   const next = button("Next · Right Arrow", () => { void demoRehearsal?.controller.advance(); }, { disabled: true });
   next.id = "demo-next";
   const replay = button("Replay", () => { void demoRehearsal?.controller.start(); }, { disabled: true });
   replay.id = "demo-replay";
   const audienceButton = button("Audience view · F11", () => toggleDemoAudience(), { disabled: true });
   audienceButton.id = "demo-audience";
-  controls.append(start, next, replay, audienceButton);
+  controls.append(start, play, next, replay, audienceButton);
   const status = textElement("p", "", "demo-rehearsal-status");
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   const audience = document.createElement("div");
   audience.className = "demo-rehearsal-audience";
   audience.setAttribute("aria-label", "Audience stage");
+  audience.tabIndex = -1;
   const frames = document.createElement("div");
   frames.className = "demo-rehearsal-frames";
   const shield = document.createElement("div");
@@ -25183,6 +25201,12 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
   preflight.setAttribute("aria-hidden", "true");
   audience.append(frames, shield);
   section.append(heading, instructions, controls, status, audience, preflight);
+  const observer = new ResizeObserver(() => {
+    const current = demoRehearsal;
+    if (current?.audience === audience) layoutDemoRehearsalAudience(audience, frames, current.audienceOpen,
+      m1dBrowserAgentState.viewport ?? browserViewportPresets[0], current.motionViewport);
+  });
+  observer.observe(audience);
   const state: RehearsalState = { phase: "idle", message: "", cueIndex: 0, actionIndex: 0,
     screenId: getDemoManifest(edition)?.initialScreenId ?? "" };
   const controller = new DemoRehearsal(structuredClone(edition), getDemoManifest(edition) ?? {
@@ -25236,13 +25260,28 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
   }, (next) => {
     const current = demoRehearsal;
     if (!current || current.controller !== controller) return;
+    if (next.phase === "running" && current.state.phase !== "running") {
+      const size = current.frames.getBoundingClientRect();
+      const logical = current.audienceOpen ? { width: size.width, height: size.height } :
+        m1dBrowserAgentState.viewport ?? browserViewportPresets[0];
+      current.motionViewport = { width: logical.width, height: logical.height };
+    } else if (current.motionViewport && next.phase !== "running") {
+      current.motionViewport = undefined;
+      layoutDemoRehearsalAudience(current.audience, current.frames, current.audienceOpen,
+        m1dBrowserAgentState.viewport ?? browserViewportPresets[0]);
+    }
     current.state = next;
     const running = next.phase === "checking" || next.phase === "running";
     current.start.disabled = running || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty();
+    current.play.disabled = current.start.disabled;
     current.next.disabled = next.phase !== "ready";
     current.replay.disabled = running || next.phase === "idle";
     current.audienceButton.disabled = next.phase === "idle" || next.phase === "checking" ||
       (next.phase === "failed" && !current.audienceOpen);
+    if (current.playPending && (next.phase === "ready" || next.phase === "failed")) {
+      current.playPending = false;
+      if (next.phase === "ready") setDemoAudience(true);
+    }
     current.status.textContent = next.message || (next.phase === "checking" ? "Checking the reviewed Story…" :
       next.phase === "running" ? "Running the next action…" : next.phase === "finished" ? "Finished. Replay starts from the initial screen." :
         next.phase === "ready" ? `Ready · ${next.screenId}` : next.phase === "failed" ? "Rehearsal failed." : "");
@@ -25250,30 +25289,84 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
     current.section.classList.toggle("audience-open", current.audienceOpen);
   });
   demoRehearsal = { editionId: edition.id, controller, section, audience, frames, preflight, status,
-    start, next, replay, audienceButton, state, audienceOpen: false };
+    start, next, replay, audienceButton, play, state, audienceOpen: false, nativeAudience: false, playPending: false, observer };
   start.disabled = edition.reviewState !== "reviewed" || isDirty() || !getDemoManifest(edition);
+  play.disabled = start.disabled;
   if (edition.reviewState !== "reviewed") status.textContent = "Mark the plan reviewed before rehearsal.";
   else if (!getDemoManifest(edition)) status.textContent = "Loading the applied Prototype stage…";
   return section;
+}
+
+function setDemoAudience(open: boolean, restoreNative = true): void {
+  const current = demoRehearsal;
+  if (!current) return;
+  if (open && !current.audienceOpen) {
+    current.focus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    if (maximizedPanel === "chat") restorePanelLayout();
+    if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
+    if (m1dBrowserTabActive) { m1dBrowserTabActive = false; renderCanvasHost(); }
+  }
+  current.audienceOpen = open;
+  current.section.classList.toggle("audience-open", current.audienceOpen);
+  current.audienceButton.textContent = current.audienceOpen ? "Exit audience view · F11" : "Audience view · F11";
+  current.audienceButton.disabled = current.state.phase === "idle" || current.state.phase === "checking" ||
+    (current.state.phase === "failed" && !open);
+  layoutDemoRehearsalAudience(current.audience, current.frames, open, m1dBrowserAgentState.viewport ?? browserViewportPresets[0],
+    current.motionViewport);
+  if (open) current.audience.focus({ preventScroll: true });
+  else if (current.focus?.isConnected && current.focus.getClientRects().length) current.focus.focus({ preventScroll: true });
+  else if (!current.audienceButton.disabled) current.audienceButton.focus({ preventScroll: true });
+  if (current.nativeAudience === open) return;
+  current.nativeAudience = open;
+  if (restoreNative) void window.demoCreator.setAudienceFullScreen(open).catch((error: unknown) => {
+    if (demoRehearsal !== current) return;
+    current.nativeAudience = !open;
+    current.audienceOpen = !open;
+    current.section.classList.toggle("audience-open", current.audienceOpen);
+    current.audienceButton.textContent = current.audienceOpen ? "Exit audience view · F11" : "Audience view · F11";
+    layoutDemoRehearsalAudience(current.audience, current.frames, current.audienceOpen, m1dBrowserAgentState.viewport ?? browserViewportPresets[0],
+      current.motionViewport);
+    setNotice(rendererErrorText(error), true);
+  });
 }
 
 function toggleDemoAudience(): void {
   const current = demoRehearsal;
   if (!current || !["ready", "running", "finished", "failed"].includes(current.state.phase) ||
       (current.state.phase === "failed" && !current.audienceOpen)) return;
-  current.audienceOpen = !current.audienceOpen;
-  current.section.classList.toggle("audience-open", current.audienceOpen);
-  current.audienceButton.textContent = current.audienceOpen ? "Exit audience view · F11" : "Audience view · F11";
+  setDemoAudience(!current.audienceOpen);
+}
+
+function handleDemoFullScreenKey(): void {
+  const now = performance.now();
+  if (now - lastDemoFullScreenKey < 30) return;
+  lastDemoFullScreenKey = now;
+  const current = demoRehearsal;
+  if (current?.audienceOpen) {
+    setDemoAudience(false);
+  } else if (current && current.section.isConnected && !current.audienceButton.disabled &&
+      ["ready", "running", "finished"].includes(current.state.phase)) {
+    toggleDemoAudience();
+  } else {
+    void window.demoCreator.toggleWindowFullScreen().catch((error: unknown) => setNotice(rendererErrorText(error), true));
+  }
 }
 
 function handleDemoRehearsalKey(event: KeyboardEvent): void {
   const current = demoRehearsal;
-  if (!current || !current.section.isConnected || event.target instanceof Element &&
-      event.target.closest("input, textarea, select, [contenteditable=true], [role=textbox]")) return;
   if (event.key === "F11") {
-    if (!current.audienceButton.disabled) { event.preventDefault(); toggleDemoAudience(); }
+    if (event.repeat) { event.preventDefault(); return; }
+    event.preventDefault();
+    handleDemoFullScreenKey();
     return;
   }
+  if (!current?.audienceOpen && nativeWindowFullScreen && event.key === "Escape") {
+    event.preventDefault();
+    void window.demoCreator.toggleWindowFullScreen().catch((error: unknown) => setNotice(rendererErrorText(error), true));
+    return;
+  }
+  if (!current || !current.section.isConnected || !current.audienceOpen && event.target instanceof Element &&
+      event.target.closest("input, textarea, select, [contenteditable=true], [role=textbox]")) return;
   if (!["ready", "running", "finished", "failed"].includes(current.state.phase)) return;
   if (["ArrowLeft", "ArrowRight", "z", "Z", "y", "Y", "c", "C", "Escape"].includes(event.key)) {
     if (event.key === "ArrowRight" && event.repeat) { event.preventDefault(); return; }
@@ -28305,13 +28398,18 @@ mustGet<HTMLButtonElement>("#close-preview").addEventListener("click", closePrev
 mustGet<HTMLButtonElement>("#window-minimize").addEventListener("click", () =>
   run(() => window.demoCreator.minimizeWindow()));
 mustGet<HTMLButtonElement>("#window-maximize").addEventListener("click", () =>
-  run(() => window.demoCreator.toggleMaximizeWindow()));
+  run(() => nativeWindowFullScreen ? window.demoCreator.toggleWindowFullScreen() : window.demoCreator.toggleMaximizeWindow()));
 mustGet<HTMLButtonElement>("#window-close").addEventListener("click", () =>
   run(() => window.demoCreator.requestWindowClose()));
-window.demoCreator.onWindowStateChanged(({ maximized }) => updateWindowMaximized(maximized));
+window.demoCreator.onWindowStateChanged(({ maximized, fullScreen, audienceFullScreen }) => {
+  nativeWindowFullScreen = fullScreen;
+  updateWindowMaximized(maximized);
+  if (!fullScreen && !audienceFullScreen && demoRehearsal?.nativeAudience) setDemoAudience(false, false);
+});
+window.demoCreator.onWindowFullScreenKey(handleDemoFullScreenKey);
 window.demoCreator.onWindowCloseRequested(() => void handleWindowCloseRequest());
 void window.demoCreator.getWindowState()
-  .then(({ maximized }) => updateWindowMaximized(maximized))
+  .then(({ maximized, fullScreen }) => { nativeWindowFullScreen = fullScreen; updateWindowMaximized(maximized); })
   .catch((error: unknown) => setNotice(rendererErrorText(error), true));
 
 void initializeRequestDiagnosticsSetting();

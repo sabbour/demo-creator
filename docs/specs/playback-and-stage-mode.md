@@ -171,6 +171,20 @@ It does not require timed choreography, narration, recording, or rewind.
   and field state. The host upgrades old stage bridges without changing the
   applied preview bytes or hash. The author view receives only motion phase,
   target, pointer position and typing progress; it receives no typed text.
+- **PLAY-40 — Direct full-screen launch:** A reviewed Edition exposes a
+  separate Play action. It checks the exact saved Story and applied
+  Prototype pin with the same disposable preflight as Rehearse, then opens
+  a fresh audience at native display bounds without window chrome or author
+  controls. Preflight failure leaves the authoring view available and shows
+  the failure there. Rehearse still opens in the editing canvas. The canvas
+  fits the Browser canvas's viewport and gutter, keeps its logical size, and
+  scales to the available pane width when the window or split changes.
+  F11 opens or closes the audience; closing restores the prior native
+  full-screen and maximized state, including when the author was already
+  full screen. F11 exits an open audience even during Replay or failure.
+  F11 also toggles authoring full screen when no audience is eligible; the
+  window control and Escape provide an exit from authoring full screen.
+  The preview frame cannot request fullscreen privileges.
 
 The rehearsal host upgrades the embedded stage bridge when it serves an
 existing applied preview. The saved preview and its hash remain unchanged.
@@ -366,6 +380,7 @@ rename C or let a preview-annotation shortcut change presenter controls.
 | Prototype preflight and replay use fresh instances. | Run preflight then rehearsal; verify separate instances and initial state. Enter a value, navigate, and replay twice; verify the initial screen and empty field return, then the reviewed value returns when advanced. Repeat after a later Apply and verify the saved pin remains unchanged. | Planned. Focused tests and Electron cover disposable preflight, a fresh audience and repeated Replay; a later Apply remains open. |
 | Prototype failures preserve the last settled screen and expose no audience error. | Reject missing, disabled and ambiguous targets, invalid input, wrong screen, and an action that never settles. Verify expiry at 10 seconds, the cue/action is identified outside the audience view, and no further action dispatches. Force failure mid-run and verify the last settled screen remains; replay starts fresh. | Planned. Focused tests and Electron cover missing targets, a wrong-screen failure, an audience failure and Replay. The remaining failure cases stay open. |
 | Generic motion is visible and bounded in an isolated audience stage. | In Electron, observe intermediate pointer frames, release before one click, partial and final Unicode typing, offscreen and obstructed targets, replay/reset, two sizes, key repeats and late actions. Verify preflight has identical steps and no authored coordinates or timing. | Planned |
+| Direct Play and F11 fill native display bounds, restore prior author state, and keep canvas sizing aligned. | In packaged Windows Electron, check actual display and content bounds, replay and F11 from windowed and already-fullscreen starts; resize the pane, check scaled targets and pointer alignment, and verify iframe fullscreen requests are denied. | Planned |
 | A typed control call validates ID/payload/preconditions and changes only simulation state. | Drive a fixture through the exported contract; reject invalid/unknown controls and assert no source/network mutation. | Planned |
 | Pause/resume, reset/replay, beat jump and checkpoint seek never duplicate committed actions or pre-create future state. | Race pause with a committed click, inject a stale callback after reset, and compare checkpoint state/actual action logs across modes. | Planned |
 | Published runtime inspection returns immutable snapshots and truthful mode-specific readiness. | Mutate returned state/log values; assert unchanged runtime. Test silent-ready with missing audio and narrated-not-ready with a stale manifest. | Planned |

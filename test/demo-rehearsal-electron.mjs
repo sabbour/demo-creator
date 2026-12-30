@@ -10,6 +10,7 @@ import { prototypeStageBridgeSource } from "../src/shared/prototype-stage.ts";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(".");
+const packaged = process.env.DEMO_REHEARSAL_PACKAGED === "1";
 const scratch = await import("node:fs/promises").then((fs) => fs.mkdtemp(path.join(os.tmpdir(), "demo-rehearsal-")));
 const projectDir = path.join(scratch, "project");
 const userData = path.join(scratch, "user-data");
@@ -117,10 +118,16 @@ try {
           createdAt: new Date().toISOString(), packPins: project.packDependencies, files: [], reviewHash,
           artifacts: { previewHtml: missingHtml, previewHash: missingPreviewHash, manifest, manifestJson, manifestHash } }] }] }));
   const projectFile = path.join(projectDir, "demo.yaml");
-  await writeFile(path.join(userData, "recent-projects.json"), JSON.stringify({ schemaVersion: 1,
-    entries: [{ name: project.name, projectFilePath: projectFile }] }));
-  app = await electron.launch({ executablePath: require("electron"), args: [root, `--user-data-dir=${userData}`],
-    env: { ...process.env, TEMP: scratch, TMP: scratch } });
+  const recent = JSON.stringify({ schemaVersion: 1, entries: [{ name: project.name, projectFilePath: projectFile }] });
+  for (const target of packaged ? [userData, path.join(userData, "demo-creator"), path.join(userData, "Demo Creator"),
+    path.join(userData, "AppData", "Roaming", "demo-creator"), path.join(userData, "AppData", "Roaming", "Demo Creator")] : [userData]) {
+    await mkdir(target, { recursive: true });
+    await writeFile(path.join(target, "recent-projects.json"), recent);
+  }
+  app = await electron.launch({ executablePath: packaged ? path.join(root, "release", "win-unpacked", "Demo Creator.exe") : require("electron"),
+    args: [...(packaged ? [] : [root]), `--user-data-dir=${userData}`],
+    env: { ...process.env, ...(packaged ? { USERPROFILE: userData, APPDATA: path.join(userData, "AppData", "Roaming"),
+      LOCALAPPDATA: path.join(userData, "AppData", "Local") } : {}), TEMP: scratch, TMP: scratch } });
   const page = await app.firstWindow();
   page.on("pageerror", (error) => console.error(error.message));
   await page.getByRole("button", { name: `Open ${project.name}` }).click();
@@ -148,6 +155,104 @@ try {
   assert.equal(await frame().locator("h1").textContent(), "Home");
   assert.equal(await frame().locator("input").inputValue(), "");
   assert.equal(await page.locator(".demo-rehearsal-preflight iframe").count(), 0);
+  const windowState = () => app.evaluate(({ BrowserWindow, screen }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    const bounds = window.getBounds();
+    const display = screen.getDisplayMatching(bounds).bounds;
+    return { fullScreen: window.isFullScreen(), maximized: window.isMaximized(), bounds, display };
+  });
+  const canvasFit = async () => {
+    const bounds = await page.locator(".demo-rehearsal-frames").evaluate((element) => {
+    const audience = element.parentElement.getBoundingClientRect();
+    const frame = element.getBoundingClientRect();
+    return { audience: { width: audience.width, height: audience.height }, frame: { width: frame.width, height: frame.height },
+      left: frame.left - audience.left, top: frame.top - audience.top };
+    });
+    return { ...bounds, viewport: await frame().locator("body").evaluate(() => window.innerWidth) };
+  };
+  const fullBounds = async () => {
+    await page.waitForFunction(() => document.querySelector(".demo-rehearsal")?.classList.contains("audience-open"));
+    await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => state.fullScreen));
+    const native = await windowState();
+    const displayed = await page.locator(".demo-rehearsal-frames").evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    });
+    assert.deepEqual(native.bounds, native.display);
+    assert.deepEqual(displayed, { x: 0, y: 0, width: native.display.width, height: native.display.height });
+    return native;
+  };
+  const initialFit = await canvasFit();
+  assert.ok(initialFit.frame.width <= initialFit.audience.width - 38);
+  assert.ok(initialFit.left >= 19 && initialFit.top >= 19);
+  assert.equal(initialFit.viewport, 1280);
+  assert.equal(await frame().locator("body").evaluate(() => document.fullscreenEnabled), false);
+  const initial = await windowState();
+  assert.equal(initial.fullScreen, false);
+  await page.locator("#demo-play").click();
+  await fullBounds();
+  await page.locator(".demo-rehearsal-frames iframe").focus();
+  await frame().locator("body").evaluate(() => window.focus());
+  await page.keyboard.press("F11");
+  try {
+    await page.waitForFunction(() => !document.querySelector(".demo-rehearsal")?.classList.contains("audience-open"), undefined, { timeout: 5_000 });
+  } catch (error) {
+    console.error(await page.evaluate(() => ({ active: document.activeElement?.outerHTML.slice(0, 150),
+      audience: document.querySelector(".demo-rehearsal")?.className })), await windowState());
+    throw error;
+  }
+  await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => !state.fullScreen));
+  assert.deepEqual((await windowState()).bounds, initial.bounds);
+  await page.evaluate(() => window.demoCreator.toggleWindowFullScreen());
+  await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => state.fullScreen));
+  await page.locator("#demo-play").click();
+  await fullBounds();
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
+  assert.equal(await frame().locator("input").inputValue(), "Demo scanner");
+  await page.keyboard.press("r");
+  await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
+  assert.equal(await frame().locator("input").inputValue(), "");
+  await page.keyboard.press("F11");
+  await page.waitForFunction(() => !document.querySelector(".demo-rehearsal")?.classList.contains("audience-open"));
+  assert.equal((await windowState()).fullScreen, true);
+  await page.waitForTimeout(200);
+  await page.evaluate(() => { window.fullscreenKeys = []; document.addEventListener("keydown", (event) => window.fullscreenKeys.push(event.key), true);
+    window.demoCreator.onWindowFullScreenKey(() => window.fullscreenKeys.push("ipc")); });
+  await app.evaluate(({ BrowserWindow }) => { globalThis.fullscreenKeys = []; BrowserWindow.getAllWindows()[0].webContents.on("before-input-event",
+    (_event, input) => globalThis.fullscreenKeys.push([input.key, input.type])); });
+  await page.keyboard.press("F11");
+  try { await fullBounds(); } catch (error) {
+    console.error("fullscreen key trace", await page.evaluate(() => ({ keys: window.fullscreenKeys, active: document.activeElement?.outerHTML.slice(0, 150),
+      status: document.querySelector(".demo-rehearsal-status")?.textContent, disabled: document.querySelector("#demo-audience")?.disabled })),
+      await app.evaluate(() => globalThis.fullscreenKeys));
+    throw error;
+  }
+  await page.waitForTimeout(200);
+  await page.keyboard.press("F11");
+  await page.waitForFunction(() => !document.querySelector(".demo-rehearsal")?.classList.contains("audience-open"));
+  await page.locator("#window-maximize").click();
+  await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => !state.fullScreen));
+  const split = page.locator("#chat-splitter");
+  if (await split.isVisible()) {
+    const before = await canvasFit();
+    await split.focus();
+    await page.keyboard.press("End");
+    await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-audience")?.getBoundingClientRect().width < width, before.audience.width);
+    const after = await canvasFit();
+    assert.ok(after.frame.width < before.frame.width);
+    assert.equal(after.viewport, 1280);
+    await split.focus();
+    await page.keyboard.press("Home");
+  }
+  await page.evaluate(() => window.demoCreator.toggleWindowFullScreen());
+  await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => state.fullScreen));
+  await page.locator("#demo-rehearse").click();
+  await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
+  assert.equal(await frame().locator("h1").textContent(), "Home");
+  assert.equal(await frame().locator("input").inputValue(), "");
+  await page.evaluate(() => window.demoCreator.toggleWindowFullScreen());
+  await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => !state.fullScreen));
   await page.evaluate(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", repeat: true, bubbles: true })));
   assert.equal(await frame().locator("input").inputValue(), "");
   await page.locator("#demo-audience").click();
@@ -260,7 +365,7 @@ try {
   assert.equal(await page.locator(".demo-rehearsal-frames iframe").count(), 0);
   await app.close();
   app = undefined;
-  console.log("PASS: Electron preflight, fresh audience, four Right Arrow screens and values, Replay, and audience controls.");
+  console.log(`PASS: ${packaged ? "Packaged Windows" : "Electron"} preflight, fresh audience, native bounds, F11 restoration, canvas fit, four Right Arrow screens and values, and Replay.`);
 } finally {
   if (app) await app.close();
   await rm(scratch, { recursive: true, force: true });
