@@ -127,7 +127,10 @@ export function createPrototypeStageHost(
       options.onReady?.(state);
       return;
     }
-    if (data.type === "close") { close(); return; }
+    if (data.type === "close") {
+      if (!frame.isConnected || !frame.src) close();
+      return;
+    }
     if (data.type === "snapshot" && !data.requestId) {
       if (state) state = data.snapshot;
       options.onSnapshot?.(data.snapshot);

@@ -399,7 +399,7 @@ import {
   type WelcomeChatState
 } from "../shared/welcome-chat.js";
 import type { PrototypeStateV1 } from "../shared/prototype.js";
-import { prototypeStageUrl } from "../shared/prototype-stage.js";
+import { prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { createPrototypeStageHost } from "./prototype-stage.js";
 
 type View =
@@ -21351,9 +21351,15 @@ function renderProjectPrototypes(): HTMLElement {
             .then((snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ${snapshot.activeScreenId}`; })
             .catch((error: unknown) => { status.textContent = `Interactive review: ${rendererErrorText(error, "The interaction failed.")}`; });
         }, { disabled: true });
+        const displaySnapshot = (snapshot: PrototypeStageSnapshotV1) => {
+          update(snapshot.activeScreenId);
+          if (!status.textContent?.includes("navigation was blocked")) {
+            status.textContent = `Interactive review: ${snapshot.activeScreenId}`;
+          }
+        };
         host = createPrototypeStageHost(frame, manifest, {
           onReady: (snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ready · ${snapshot.activeScreenId}`; },
-          onSnapshot: (snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ${snapshot.activeScreenId}`; },
+          onSnapshot: displaySnapshot,
           onClose: (reason) => { dispatch.disabled = true; status.textContent = `Interactive review: ${reason}`; },
           onNavigationBlocked: () => { status.textContent = "Interactive review: Prototype preview navigation was blocked."; },
         });
