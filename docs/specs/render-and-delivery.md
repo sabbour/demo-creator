@@ -81,6 +81,63 @@ failure:
   can rebuild and redeploy a recorded version from a Git commit the author
   identifies as known-good, through the same deploy sequence.
 
+### Local MP4 export
+
+An author can save a review copy of a Prototype-backed Edition without
+hosting a site. This export produces one local MP4. The production film,
+sidecar and delivery requirements below apply to separate jobs. See
+[ADR 0051](../architecture/decisions/0051-render-the-pinned-stage-with-timed-speech.md).
+
+**DEL-27 — Start from the reviewed demo.** Put **Export video** beside
+the rehearsal controls. Require a saved, reviewed Story and its applied
+Prototype. Explain what to save, review or repair if export is unavailable.
+Offer **Silent** by default and **Story narration** with the tested voice,
+region and a link to [Settings > Narration](./setup-and-connections-wizard.md#narration-in-settings).
+Keep silent export available without Speech. Use a native save dialog for
+a new `.mp4` outside the project. Cancelling it starts no service request.
+
+Main accepts the Edition ID, expected project version and mode from the
+trusted author window. It checks the active project and version, reloads
+the reviewed Story and verifies `prototypeVersionRef`, the applied preview
+and manifest hashes. Block export during edits, review saves or another
+capture. Reject stale inputs. Run local tool checks and disposable Stage
+preflight before any narration request. Capture a fresh Stage at 1280 × 720
+and 30 frames per second. Capture just its content, including pointer motion
+and typing. Keep the editor, playback controls, status and other windows
+out of every frame.
+
+**DEL-28 — Add narration deliberately.** Before **Generate narration**,
+show which Story text goes to Azure Speech, the resource and voice, and
+that Azure can charge for synthesis. Bind approval to the job, project
+version and Speech revision. Send only the cue narration and voice
+selection, never action inputs, screenshots or project files. Reject blank
+narration with the cue number. Use [timed Prototype playback](./playback-and-stage-mode.md#timed-prototype-playback)
+to review the word choices before encoding. Keep the clips with this job
+for timing corrections. A failed request stops narrated export. Silent
+export is a separate choice.
+
+**DEL-29 — Encode and save.** Use `VideoToolsStore.requireReady()` in Main.
+Check the selected pair's guard before each launch and close it on every
+exit. Check H.264 encoding and, for narration, AAC audio support. Link
+missing, changed or incompatible tools to **Settings > Video tools**.
+Launch the verified executables directly with fixed argument lists. Stream
+frames to FFmpeg with bounded buffering. For each cue, start its audio
+at the same frame as its Stage timeline. Count 800 samples per frame
+at 24 kHz and pad to whole frames. Use the cumulative frame count for
+the next cue. Write a temporary MP4 beside the destination. Use FFprobe
+and decoding to verify dimensions, frame count, cadence, duration and
+the requested tracks before committing the file. Silent means no audio
+track. Keep the encoded narration aligned within one frame.
+
+Show progress by phase and cue with an accessible status message and
+**Cancel**. Recheck ownership, source version and selected inputs before
+each external request and final save. On cancellation, a stale job,
+window close or failure, stop outstanding work, close the Stage, release
+the tools and remove temporary files. Report the failed step, cue and
+action when known, with a recovery action. Publish the checked file
+locally without overwriting an existing file, even if one appeared during
+export. Show the saved path after success. Leave project files untouched.
+
 ### Films
 
 - **DEL-6:** A quick draft records record-mode playback in real time and
@@ -276,6 +333,9 @@ final acceptance evidence.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| Silent export shows the reviewed Stage and works offline (DEL-27). | Apply a newer version after pinning. Export the older reviewed Story with Speech absent. Decode the MP4 and compare initial, intermediate pointer, partial typing and destination frames to the pinned Stage. Check for no controls, no audio track, no network requests and no project changes. | Planned |
+| Narrated export follows each measured clip (DEL-28–29). | Use synthetic speech with known pulses at selected words in two cues of fractional duration. Compare decoded audio and motion onset to the selected times within one frame. Check the last word, track lengths and frame count. Cancel the picker and decline generation separately; expect zero Speech calls. | Planned |
+| A failed job preserves existing files (DEL-27–29). | Inject a stale pin, changed tools, an unsupported encoder, a failed action, cancellation, a corrupt MP4 and a destination race. Verify safe errors, no further dispatch, closed handles, no partial output, unchanged project and destination, and a successful fresh retry. | Planned |
 | A deploy of one edition leaves every other edition's files byte-identical. | Integration test that compares hashes of other editions before and after deploy. | Planned |
 | A live-site drift report identifies a mismatch with the expected manifest for the currently published Git commit and does not block the deploy. | Integration test with a mismatched live manifest. | Planned |
 | The app never deploys to a preview environment. | Unit test of the deploy command arguments. | Planned |

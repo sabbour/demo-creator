@@ -446,6 +446,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0047](./decisions/0047-add-custom-models-to-copilot-sessions.md) | Register the selected custom model as an additive provider without replacing Copilot sign-in. | Proposed; acceptance Planned |
 | [ADR 0048](./decisions/0048-use-decision-model-in-pack-browser-tool.md) | Use Foundry Decision-1 inside a bounded Pack Browser tool. Keep the main agent and deterministic checks in charge. | Proposed; acceptance Planned |
 | [ADR 0050](./decisions/0050-pin-prototype-preview-for-demos.md) | Pin each Prototype-backed Edition to one applied version and use its offline preview as the demo stage. | Proposed; acceptance Planned |
+| [ADR 0051](./decisions/0051-render-the-pinned-stage-with-timed-speech.md) | Export the reviewed Stage as a local MP4, with optional actions timed to Azure Speech audio. | Proposed; acceptance Planned |
 
 ## 10. Quality Requirements
 

@@ -191,6 +191,51 @@ existing applied preview. The saved preview and its hash remain unchanged.
 The upgrade lets older previews report same-screen changes, including field
 values, SVG updates, and scroll positions.
 
+### Timed Prototype playback
+
+[Local MP4 export](./render-and-delivery.md#local-mp4-export) runs the same
+reviewed actions as rehearsal. Only the export host supplies a clock.
+Right Arrow, Replay, Play and full-screen audience view keep their existing
+behavior. See [ADR 0051](../architecture/decisions/0051-render-the-pinned-stage-with-timed-speech.md).
+
+**PLAY-EXPORT-1 — Reuse the Stage.** Run PLAY-35 preflight, then start a
+fresh, isolated capture instance at the same size. Use the saved screens,
+targets, interactions, inputs and destinations in Story order. Dispatch
+each non-hold action exactly once, including actions after the last visible
+change. Preserve PLAY-38 motion and settlement checks. Drive motion waits,
+pointer positions and typing increments from the output frame clock rather
+than the speed of the encoder. Wait for each frame to paint before capture.
+Keep a separate 10-second deadline for an unresponsive Stage. A hold leaves
+the current screen intact and dispatches nothing.
+
+**PLAY-EXPORT-2 — Match words to actions.** For narration, show the
+[measured words](./demo-authoring-pipeline.md#speech-audio-for-local-export)
+beside each cue's action summaries. Let the author choose the word that
+starts each non-hold action. Identify repeated words by position and time.
+Preselect a phrase when the complete action summary matches one unique
+sequence of spoken words, ignoring case and punctuation. Otherwise require
+a choice. Bind each choice to the job, cue ID, action ID and word index.
+Main validates the indices and increasing times against its own clip.
+Never guess from text length, divide the cue into equal slots or start all
+actions when the cue opens.
+
+Start the pointer approach (or the first interaction phase) on the first
+frame at or after the chosen word starts. For example, if the author
+chooses **search** at 0.8 s and **open** at 3.2 s, those actions start
+at frames 24 and 96 of a 30-frame-per-second cue. A longer pause before
+**open** moves the second action with the word. Complete each action before
+the next starts. If they overlap, name both actions and let the author
+choose another word without another Speech call. A hold occupies the gap
+to the next action or the end of the cue. A cue with no interactions keeps
+its screen for the clip. Finish the last motion and play the whole padded
+clip before advancing. Extend the shorter track with the settled screen
+or silence, never by changing voice speed.
+
+**PLAY-EXPORT-3 — Silent pacing.** Show the initial screen for one second.
+Run each interaction through settlement, then show its result for one
+second. Give each explicit hold and each empty cue one second. Keep the
+last settled frame visible through the end. Use no Speech service.
+
 ### Rules for all modes
 
 - **PLAY-22:** A cursor glide always starts from the cursor's current position.
@@ -381,6 +426,8 @@ rename C or let a preview-annotation shortcut change presenter controls.
 | Prototype failures preserve the last settled screen and expose no audience error. | Reject missing, disabled and ambiguous targets, invalid input, wrong screen, and an action that never settles. Verify expiry at 10 seconds, the cue/action is identified outside the audience view, and no further action dispatches. Force failure mid-run and verify the last settled screen remains; replay starts fresh. | Planned. Focused tests and Electron cover missing targets, a wrong-screen failure, an audience failure and Replay. The remaining failure cases stay open. |
 | Generic motion is visible and bounded in an isolated audience stage. | In Electron, observe intermediate pointer frames, release before one click, partial and final Unicode typing, offscreen and obstructed targets, replay/reset, two sizes, key repeats and late actions. Verify preflight has identical steps and no authored coordinates or timing. | Planned |
 | Direct Play and F11 fill native display bounds, restore prior author state, and keep canvas sizing aligned. | In packaged Windows Electron, check actual display and content bounds, replay and F11 from windowed and already-fullscreen starts; resize the pane, check scaled targets and pointer alignment, and verify iframe fullscreen requests are denied. | Planned |
+| Timed actions follow their words, not the cue start. | Use two actions in one cue and select the second occurrence of a word. Move that word by 600 ms in the fake audio and events. At 30 frames per second, check that only the second start moves by 18 frames. Reject stale, reversed, missing and overlapping choices. Check a hold-only cue and a long final action. | Planned |
+| Capture keeps manual playback intact. | Compare a manual run with a silent export of the same pin: ordered dispatches, typed values, destinations and visible state. Slow the encoder and inspect intermediate motion frames. Run Right Arrow and Replay again after cancellation. | Planned |
 | A typed control call validates ID/payload/preconditions and changes only simulation state. | Drive a fixture through the exported contract; reject invalid/unknown controls and assert no source/network mutation. | Planned |
 | Pause/resume, reset/replay, beat jump and checkpoint seek never duplicate committed actions or pre-create future state. | Race pause with a committed click, inject a stale callback after reset, and compare checkpoint state/actual action logs across modes. | Planned |
 | Published runtime inspection returns immutable snapshots and truthful mode-specific readiness. | Mutate returned state/log values; assert unchanged runtime. Test silent-ready with missing audio and narrated-not-ready with a stale manifest. | Planned |
