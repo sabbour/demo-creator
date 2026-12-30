@@ -22,6 +22,9 @@ Performance targets are Proposed. Acceptance checks are Planned.
 See [Component Pack usability](#component-pack-usability--proposed).
 Acceptance checks are Planned.
 
+**Status of the per-Pack visual option (PACK-59):** Proposed. Acceptance
+checks are Planned.
+
 ## Simplified Pack flow
 
 **Status:** Proposed. **Acceptance criteria:** Planned. See
@@ -471,7 +474,8 @@ collection follows PACK-43 instead of requiring screens or controls.
 - **PACK-13:** Image diff tests render the surface with the reference's
   fixture values at the reference's viewport and DPR, then produce an overlay
   diff and a side-by-side image. The test fails when the differing-pixel ratio
-  exceeds the pack's threshold.
+  exceeds the Pack's threshold under PACK-59's strict default. With that
+  option disabled, the measurement remains visible as a warning.
 - **PACK-14:** Fidelity tests run in the pack's continuous integration and in
   the pack builder's grading step.
 
@@ -538,14 +542,14 @@ end-to-end build defaults. A short request, such as `@IconPack build the
 Product Pack`, applies the complete workflow; the author does not need to
 repeat it in the message. For builds under the proposed
 [fidelity policy](#pack-59--use-a-shared-fidelity-tolerance), use that policy's
-limits and repair order instead of the 1% instruction below. The agent
+limits and repair order. The agent
 captures every required viewport and UI
 scale case in the Pack's profile matrix, using the
 [proposed default in PACK-11](#reference-captures-and-fidelity-tests) when no
 matrix is configured. Main automatically masks dynamic or sensitive
 content in each capture. The agent builds the Pack, compares every case,
-and repairs each fidelity difference until its reported pixel difference is
-below 1%. It reports a percentage result for every state and profile.
+and repairs blocking fidelity failures. It reports a percentage result for
+every state and profile. A visual warning alone does not trigger repair.
 
 When the request contains an exact selected or referenced Icon Pack, the
 agent uses that Pack automatically for icon reuse. It does not ask the
@@ -879,7 +883,7 @@ the reuse and profile contracts in PACK-29 through PACK-31.
 #### PACK-51 — Fidelity checks
 
 The proposed [fidelity policy](#pack-59--use-a-shared-fidelity-tolerance)
-changes the limits and repair order for new Component Pack builds.
+sets the limits and repair order for existing and new Component Pack builds.
 
 For each requested component, declare its state and render-profile test
 matrix before capture. Include the default and applicable requested
@@ -891,12 +895,14 @@ viewport, scroll position, and DPR in the source and the isolated render.
 Check after fonts and layout settle. For motion, compare matching stable
 states, then check the recorded motion settings separately.
 
-- **Pixels:** The pixel check passes when at most **1%** of counted
-  pixels differ. A pixel differs when its perceptual YIQ color difference is
+- **Pixels:** The strict default passes when at most **5%** of counted
+  pixels differ; the inclusive boundary passes. Apply PACK-59's per-Pack
+  option and keep a result above the limit as a warning when disabled.
+  A pixel differs when its perceptual YIQ color difference is
   above **0.1** and neither image shows it as edge anti-aliasing (the
   pixelmatch method). Use lossless captures on the same pixel grid; do not
   resize to force a match. Check the component's position and size
-  separately within **1 CSS pixel**. Use the same reviewed masks on both
+  separately within **4 CSS pixels**, inclusive. Use the same reviewed masks on both
   images. Exclude masked pixels, the **3-pixel** band around each mask,
   and the text run boxes from the source capture's text scan. Report the
   share of pixels counted after these exclusions and the unmasked share
@@ -908,7 +914,7 @@ states, then check the recorded motion settings separately.
 - **Text:** Render the captured text and icons through the component's
   capture fixture. For each visible, unmasked text run, require the same
   text and exact matches for computed font family, size, weight, color,
-  and line height. Check each text box position within **1 CSS pixel** of
+  and line height. Check each text box position within **4 CSS pixels** of
   the source using the existing structure comparison. Report missing or
   extra replay runs and mismatches separately from the pixel score.
   Apply the existing mask and redaction rules to text under a mask.
@@ -926,8 +932,11 @@ Build and compare the full matrix in one batch. Apply one repair batch and,
 if needed, run one final comparison. Main reports deterministic results:
 **Matched** for a component when every required case passes, **Differences
 found** when all cases have evidence and a measured value fails, and
-**Evidence missing** for incomplete coverage. Show individual mismatches
-even when coverage is incomplete. A model cannot override the checks.
+**Evidence missing** for incomplete coverage. A visual warning is never
+**Matched** and is never a passing pixel result. The overall fidelity
+gate passes when no blocking finding remains, even when visual warnings
+remain. Show individual mismatches even when coverage is incomplete.
+A model cannot override the checks.
 Changes to evidence, component inputs, or profile invalidate the affected
 results. **Ready** reports build and safety status. **Matched** reports
 fidelity. The author does not approve the comparison as a separate step.
@@ -1007,6 +1016,11 @@ component placement and order, and form groups, markers, actions, and
 step navigation separately from the pixel score. Use PACK-51's result and
 invalidation rules for patterns:
 a pattern is **Matched** when every required case passes all checks.
+The source and preview readers share the same extraction rules for groups,
+field ownership, wizard steps, and primary versus secondary actions.
+Compare the actual generated markup before changing either reader: a real
+missing field, group, step, or action is a structure failure, not a reason
+to weaken expected structure. Keep these rules site-independent.
 
 #### PACK-53 — Coverage and completion
 
@@ -1072,7 +1086,7 @@ pattern example that has matching accepted evidence and no result for the
 current build, and returns the results to the agent. That preview does not
 complete the Pack. For an element capture, the preview renders the component
 in a frame of the element's CSS size at the source pixel ratio; for a page
-capture, it renders at the page's CSS viewport. The 1% pixel limit applies
+capture, it renders at the page's CSS viewport. The PACK-59 pixel policy applies
 to the pixels counted under PACK-51. Each failed result gives the unmasked
 share, the largest differing areas, any text mismatches, and, for a page
 pattern, each missing, misordered, or misplaced region and component with
@@ -1289,20 +1303,39 @@ template ID and the field, import, or region to fix.
 
 ##### PACK-59 — Use a shared fidelity tolerance
 
-For these builds, the proposed host defaults are **at most 5%** differing
-counted pixels and **at most 4 CSS pixels** of position or size difference.
-Apply the limits to each required component or pattern case. Keep
-PACK-51's comparison inputs, perceptual color threshold, mask rules,
-and separate text checks. Use the position tolerance for text boxes as
-well. Text content, measured token values, icon identity, region and
-component order, and local control behavior still have their own checks.
-Passing the pixel limit does not excuse a failure in these checks.
+For each existing and new Component Pack, the strict visual option is on by
+default. The author alone can disable it for that Pack in the editor; an
+agent, a model grade, and a different Pack's setting cannot disable it.
+Icon Packs and other Pack kinds keep their current rules. The option is
+stored on the individual Pack as `strictVisualFidelity`, survives reopen,
+and binds to the reviewed version and its validation result. Changing it
+re-evaluates that version
+and invalidates affected completion decisions. Reuse measurements for
+identical inputs; rerun ambiguous or stale cases. A pixel-only failure must
+come from structured comparison data, never from message text.
 
-Record the policy version, limits, and measured results. Missing evidence
-for a required comparison blocks completion. After the first comparison,
-repair failures in one batch and run one confirmation pass. Stop when the
-case passes. Keep remaining failures visible in Coverage. Do not spend
-another pass reducing differences that already pass the limits.
+Apply **at most 5%** differing counted pixels and **at most 4 CSS pixels**
+of position or size difference to each required component or pattern case.
+The boundaries pass. Keep PACK-51's comparison inputs, perceptual color
+threshold, mask rules, and separate text checks; use the same position limit
+for text boxes. In strict mode an over-limit pixel or position/size result
+blocks completion. With the option off, an otherwise valid over-limit visual
+result is a warning, never a match; show the measured percentage and
+difference. Missing evidence, invalid dimensions or placement, text or
+structure errors, failed controls, broken dependencies, isolation failures,
+and failed consumer checks still block acceptance. Keep text content,
+measured token values, icon identity, region and component order, and
+local control behavior as separate checks. No passing pixel result excuses
+their failure.
+
+Record the policy version, option, limits, and measured results in validation.
+Use one shared policy in component coverage, candidate validation and repair,
+the Pack workspace, package validation, Pack storage, agent instructions,
+and the editor. The editor shows the same setting and distinct warning and
+blocking results. Missing evidence for a required comparison blocks
+completion. After the first comparison, repair blocking failures in one
+batch and run one confirmation pass. Stop when the case passes. Keep
+remaining blockers visible in Coverage. A warning alone starts no repair.
 
 ##### PACK-60 — Require a fresh Project agent smoke test
 
@@ -1382,7 +1415,9 @@ workflow governs Component Pack acceptance in the simplified Pack flow.
    hash. Require both to match the tested candidate. Main guards the library
    write against edits and cancellation between this check and the commit.
    The library requires all six passing checks and a current smoke pass for
-   the exact saved package before it writes an immutable version.
+   the exact saved package before it writes an immutable version. Under
+   PACK-59, fidelity passes when no blocking finding remains; visual
+   warnings alone do not block the gate or change to **Matched**.
 
 Put **Validate candidate** next to **Review Pack acceptance** on the Pack
 screen. The action runs preparation through the smoke test and shows specific
@@ -1605,9 +1640,11 @@ in **Sources and evidence**. The rebuild runs in the existing isolated Pack prev
 under [ADR 0030](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md).
 Use Pack-owned assets and local fixture state, not the live site. **Pixel
 overlay** highlights changed pixels on the rebuild. Show the differing-pixel
-percentage and the inclusive **1% limit** from PACK-51 and PACK-52. Keep
+percentage and the inclusive **5% limit** from PACK-51, PACK-52, and PACK-59.
+Show the active per-Pack option and display an over-limit visual result as a
+warning when disabled; never label it **Matched**. Keep
 the full case result separate: a component measurement or a page structure
-check can fail below 1%. Missing or stale evidence shows no current score.
+check can fail below 5%. Missing or stale evidence shows no current score.
 Display a quiet, accessible **Sample value** marker beside replaced fields
 and messages flagged by `valueReplaced`. The marker explains the replacement
 without exposing the original value. Render inspector labels, markers, and
@@ -3380,7 +3417,10 @@ late result after Stop, owner replacement, or window close.
 | PACK-57 applies one checklist to different sites. | Build from a controlled application and a smaller site. Verify stable mappings in the existing Coverage view. Check that reviewed absence passes, a blocked or missing entry does not, and one page can provide evidence for several parts. | Planned |
 | PACK-58 accepts reusable APIs and rejects positional content and invalid composition. | Pass an interchangeable string list, an array of named row records, and a composite wrapper that renders reusable Pack parts. Render each with two synthetic datasets. Reject fixed-index and destructured positional labels, a one-off whole-page component, a missing required region, and bad region order. Verify each failure names the affected ID. | Planned |
 | PACK-58 checks author-selected dependencies and measured tokens. | Tag an Icon Pack and a Component Pack. Verify that tags alone save no pins. Pin both exact versions and build a template that renders an exported component and a named icon and resolves a matching dependency token and a locally measured token. Build a local component where no pinned part fits. Reject an unpinned import, a changed hash, a missing token, a missing icon name, and an embedded SVG path. | Planned |
-| PACK-59 checks tolerance separately from structure and behavior. | Compare controlled fixtures at and above both limits. Verify that a case above 1% but within the proposed limits passes when its other checks pass. Break region order with the same pixel score and verify failure. Omit a required reference and verify a completion gap. | Planned |
+| PACK-59 checks tolerance separately from structure and behavior. | Compare controlled fixtures at and above 5% and 4 CSS pixels. Verify that the exact boundaries pass and an over-limit case blocks by default. Disable the option and verify an otherwise valid over-limit case is a warning, never a match, and triggers no repair. Break region order at the same pixel score and verify failure in both modes. Omit a required reference and verify a completion gap. | Planned |
+| PACK-59 keeps strict mode and author choice scoped to one Pack. | Reopen an existing Pack and a new Pack; verify strict mode defaults on for both. Disable it only through the author editor, reopen and verify it persists for that Pack and not a second strict Pack. Switch back on and verify the warning becomes blocking. Try an agent change and verify rejection. | Planned |
+| PACK-59 applies one policy to validation and acceptance. | Combine a pixel warning and a structure failure; test missing evidence, bad dimensions or placement, text failure, failed controls, broken dependencies, isolation failure, and consumer failure separately. Verify each blocks acceptance with the option off. Compare identical evidence twice and stale evidence once; verify reuse and rerun respectively. | Planned |
+| PACK-59 lets an otherwise valid Pack be accepted with visual warnings. | Disable strict visual fidelity, keep every other check and the consumer smoke passing, and verify that the fidelity gate and library acceptance pass. Verify warnings stay visible, are not **Matched**, and the saved version retains the option and measured results. | Planned |
 | PACK-60 verifies actual Pack instances in interactive and static recipes. | Complete a list-to-create flow through the selected template and its Pack controls. Import the kit without rendering it and substitute hand-built controls that produce the same result; verify failure. For static coverage, verify that two datasets change visible content in the same Pack template and parts without any action. Reject an unresolved interaction presented as static coverage. | Planned |
 | PACK-60 bounds each run and reuses an exact pass. | Stop a hung run at the deadline and stop attempts that exceed either call budget. Verify no completion or acceptance, resource cleanup, ignored late results, and available preview. Change the draft revision while keeping the package and tested inputs unchanged. Verify the saved recipe, seed, and pass are reused with no agent call. Change the saved package hash, a tested input, or the checker version. Verify that a new pass is required. | Planned |
 | PACK-60 keeps the attempt isolated and rejects stale results. | Request a forbidden input, stop a run, and edit the kit during a run. Verify that forbidden input is unavailable, late output never clears the gate, and retry starts with the current kit. A prose-only reply never passes. | Planned |
@@ -3417,7 +3457,7 @@ late result after Stop, owner replacement, or window close.
 | The Pack list shows Building, Ready, or Failed. | Follow an in-progress build, a completed build, and a failed build. Reopen the app and use the ready Pack. Use the delete command from the Pack list. | Planned |
 | Component and icon setup require connected Copilot under CHAT-73 without making local checks or packaging model-dependent. | Disconnect before setup, during intake, and with a saved draft; assert blocked setup advancement, the connection-required message, preserved answers/references, and no host-authored offline fallback. Reconnect and require deliberate continuation with current readiness and approval bindings. Keep local draft editing/saving, deterministic validation, and icon packaging available under their existing guards, with no artificial model call or replayed creation/acceptance. | Planned |
 | PACK-48 selects the Component Pack profile and keeps the current Pack conversation. | Start each Pack type in shared intake. Confirm that component generation gets its three specialist skills and icon generation retains its existing profile. Verify that handoff and reopen preserve the same Chat, Canvas scope, unsent text, and site approval. | Offline agent-runtime tests verify the `pack-component` profile, its three specialist skills, capture-only tool list, unchanged icon tools, and task-text/tool consistency. Live handoff, reopen, and approval preservation remain Planned. |
-| PACK-48 applies the complete Component Pack workflow from a short request. | Send a short request that references an Icon Pack. Verify that the assembled profile and task prompt require all captures in the Pack's profile matrix, automatic masking, build and repair below 1%, percentage reports, automatic Icon Pack reuse, and no protected action without the author. | Planned |
+| PACK-48 applies the complete Component Pack workflow from a short request. | Send a short request that references an Icon Pack. Verify that the assembled profile and task prompt require all captures in the Pack's profile matrix, automatic masking, blocking repairs under PACK-59, percentage reports, automatic Icon Pack reuse, and no protected action without the author. | Planned |
 | PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Local Chromium fixture tests cover bounded values, fonts, filtered structure, hover/focus/open restoration, responsive widths, viewport restoration, and redaction of form values. Unapproved-site, stale-share, Stop, live privacy, and over-limit integration cases remain Planned. |
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
 | PACK-49 limits active and waiting captures per Pack. | Hold one capture open and submit three more requests for the same Pack across multiple tabs. Verify one active operation, two waiting requests, and a busy message for the rejected request. Release the active operation and verify the waiting requests run without overlap and the rejected request never runs. | Planned |
@@ -3428,12 +3468,12 @@ late result after Stop, owner replacement, or window close.
 | Pack Chat brings forward scope review for explicitly named capture targets. | Start with accepted and auto-masked Home evidence. Twice request Kubernetes Center, Azure Kubernetes Service (AKS) create-cluster pages, and a cluster blade outside the saved scope. In Interactive and Autopilot, check that Chat shows the requested additions in the existing proposal, reuses it on repeat, and starts no out-of-scope capture before approval. Reject or invalidate the proposal and verify the scope and Home evidence remain unchanged. Approve a current proposal, then check that capture waits for required access and fills only the missing approved targets without submitting forms or changing Azure resources. | Planned |
 | PACK-49 preserves completed captures without weakening acceptance. | Race **Stop** against the draft commit in both orders and withhold the save acknowledgement. Reopen the draft and explicitly resume. Verify committed captures and review states persist, only unfinished work runs, and missing required evidence still blocks acceptance. | Planned |
 | PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
-| PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixture tests verify the 1% inclusive boundary and an over-limit difference, with a difference overlay. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
-| PACK-51 excludes text boxes from pixel scoring and checks the text separately. | Use a text-heavy menu fixture. Change letter-shape pixels within captured text boxes without changing text or style; verify the score and unmasked share stay the same. Change the text and each required style property in turn; verify that the case fails even when the pixel score passes. Shift a box by exactly 1 CSS pixel and by more than 1; verify that the position check accepts the boundary and rejects the larger shift. Change pixels outside the excluded regions and verify the 1% limit uses the remaining pixel count. Check that a mask hiding the state still causes an evidence gap. | Planned |
+| PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixtures previously verified the historical 1% boundary and an over-limit difference with an overlay; the 5% contract and strict/warning modes remain Planned. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
+| PACK-51 excludes text boxes from pixel scoring and checks the text separately. | Use a text-heavy menu fixture. Change letter-shape pixels within captured text boxes without changing text or style; verify the score and unmasked share stay the same. Change the text and each required style property in turn; verify that the case fails even when the pixel score passes. Shift a box by exactly 4 CSS pixels and by more than 4; verify that the position check accepts the boundary and reports the larger shift under the active policy. Change pixels outside the excluded regions and verify the 5% limit uses the remaining pixel count. Check that a mask hiding the state still causes an evidence gap. | Planned |
 | PACK-52 captures named page patterns. | On controlled local fixture pages, capture a resource list with its command bar and grid, an overview page, and a settings page. Check region order, component placement, spacing tokens, and responsive and scroll behavior. | Local Chromium fixtures in `component-capture-tools.test.ts` cover list, overview, settings, region order, grid columns, placement, spacing, scroll, and sticky behavior. Live Azure portal evidence remains Planned. |
 | PACK-52 preserves form fields while replacing real or sensitive values. | Observe a controlled two-step create wizard fixture in empty, filled, invalid, and disabled states. Verify groups, labels, required markers, field widths and spacing, help and validation positions, step navigation, and action order. Confirm `valueReplaced` marks a same-shape replacement and no original value leaves capture, including values echoed in messages. Verify no live input, clicks, or submissions. | Local Chromium fixtures cover retained field structure and styles, same-shape replacement, echoed validation redaction, groups, labels, markers, actions, and steps. Live Azure portal form evidence remains Planned. |
 | PACK-52 keeps layout reads within the approved capture scope. | Reject an unapproved origin, stale document, and out-of-scope page or overlay. Verify that a probe returns bounded layout facts without a page tree or raw markup. Report over-limit and incomplete reads as evidence gaps. | The host-owned layout probe uses existing browser bindings and bounded region, placement, and field limits. Live unapproved-origin and stale-document integration cases remain Planned. |
-| PACK-52 reuses and checks patterns offline. | Reopen a saved Pack and rebuild its patterns from `design/patterns.json`, linked components, and tokens. Match the **Page and form patterns** summary to the same records. Reject broken references. Verify a case at 1% passes when structure matches, and a case above 1% fails. Reorder a region or move a component and verify the structural check fails even below 1%. Mark uncaptured states as **Evidence missing**. | Pack store tests round-trip `design/patterns.json` and linked `DESIGN.md`, inventory, tokens, and fidelity results. Pixel-boundary and structural-order tests cover the 1% pass, above-limit failure, and structure failure below 1%. Live isolated preview cases remain Planned. |
+| PACK-52 reuses and checks patterns offline. | Reopen a saved Pack and rebuild its patterns from `design/patterns.json`, linked components, and tokens. Match the **Page and form patterns** summary to the same records. Reject broken references. Verify a case at 5% passes when structure matches and above 5% blocks in strict mode. Reorder a region or move a component and verify the structural check fails even below 5%. Mark uncaptured states as **Evidence missing**. | Pack store tests round-trip `design/patterns.json` and linked `DESIGN.md`, inventory, tokens, and fidelity results. Historical pixel-boundary and structural-order tests cover 1% pass, above-limit failure, and structure failure below 1%. The 5% contract and live isolated preview cases remain Planned. |
 | PACK-53 blocks incomplete Packs without requiring exhaustive breadth. | Exercise a usable minimum, an omitted page type and building block, an included page type without evidence, an undeclared component state, and a missing fidelity result. Verify optional breadth stays visible, incomplete included evidence blocks completion, and an isolated preview remains distinct from completion. | Unit and workspace fixture evidence records the gate and checklist. Live acceptance remains Planned. |
 | PACK-53 carries out a complete live capture. | Use the Azure portal on an approved controlled account. Follow the saved inventory without asking whether to continue, write measurements before image review, capture all applicable states, and run the two bounded verification passes. | Planned |
 | PACK-54 exposes a complete public kit for one exact Pack version. | Resolve the manifest, examples, tokens, and pattern links from a saved Pack. Type-check each example. Reject a missing export or a reference to another version. Change a fixture and verify that the component shows the new content without changing the Pack source. | `test/pack-consumer.test.ts` proves the generated artifact graph and builds every linked example with the real pinned offline compiler. |
@@ -3448,7 +3488,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-55 improves icon fidelity across the Azure portal Pack's captured page patterns. | Compare the same icon regions before and after reuse for every captured page pattern, at the same profile and pixel size. Report differing and compared pixels per icon and per pattern, then report the aggregate. Record captured patterns with no icon regions. Require verified use of Azure and Fluent icons and a lower aggregate differing-pixel ratio. Keep PACK-51's full comparison gate unchanged. | Planned |
 | The Component Pack editor opens in Overview and links to review work. | Open a saved fixture Pack. Verify the breadcrumb, Editor and Browser tabs, and all Browse Pack sections. Verify counts, review queue actions, linked page thumbnails, and design swatches. Use **View comparison** and verify it opens the affected case. | Planned |
 | The Component Pack editor shows measured design values and rendered component states. | Inspect every design category and play a motion sample with and without reduced motion. Use the full state grid, change variants and profiles, and check that the selected state opens its comparison below the grid. Inspect named parts and sample-value markers. | Planned |
-| Authors can compare pages and forms and distinguish pixel and structural differences. | Compare a list, an overlay, and a two-step form at desktop and narrow widths. Toggle regions and the pixel overlay. At narrow width, verify that the switch shows one preview at a time and preserves zoom and scroll. Use a case at exactly 1% and one below 1% with reordered fields. Verify that the text explains both outcomes. | Planned |
+| Authors can compare pages and forms and distinguish pixel and structural differences. | Compare a list, an overlay, and a two-step form at desktop and narrow widths. Toggle regions and the pixel overlay. At narrow width, verify that the switch shows one preview at a time and preserves zoom and scroll. Use a case at exactly 5% and one below 5% with reordered fields. Verify that the text explains both outcomes. | Planned |
 | Coverage counts and actions reflect the completeness gate. | Open a fixture with a blocking gap, a remaining mismatch, and reviewed absence evidence. Confirm that recapture drafts a request in the current Pack Chat without starting capture. Return from Browser and verify the selected case and updated counts. | Planned |
 | The editor remains usable with hundreds of indexed items and an unavailable preview. | Search a 500-item fixture for an offscreen item. Use only the keyboard to select it, compare cases, and return from preview at desktop and narrow widths. Inspect focus, contrast, and screen-reader output. Simulate empty, delayed, failed, and stale results. Verify that visible-row rendering and on-demand previews keep work bounded. | Planned |
 | Portal and Foundry computed styles match measurements from captured references at 100% UI scale (current examples: 14 px body text, 32 px standard controls, and 24 px blade titles at weight 600). | Computed-style test per surface. | Planned |
@@ -3575,9 +3615,10 @@ pipeline.
 
 ## Open questions and decisions
 
-1. **Resolved — 2026-11-25:** Use one 1% differing-pixel limit for all
-   Component Pack comparison cases under PACK-51. Review the limit after
-   the first Azure portal results.
+1. **Resolved — 2026-11-25:** The historical 1% differing-pixel limit was
+   superseded by the proposed PACK-59 policy: 5% strict by default, with
+   an author-only per-Pack visual option. The 1% evidence in the acceptance
+   table describes the historical implementation, not this proposal.
 2. Which Microsoft Foundry screens does the first Foundry pack include?
 3. **Resolved — 2026-11-16, Ahmed Sabbour:** Approved
    "Option 1: full standalone local v1 scope (Recommended)" in
