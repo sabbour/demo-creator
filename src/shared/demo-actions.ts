@@ -119,20 +119,40 @@ export function prototypeGoalCoverageProblem(story: Story, manifest: DemoManifes
 
 const goalGenericWords = new Set([
   "a", "an", "the", "and", "or", "of", "for", "to", "from", "on", "in", "at", "into", "onto", "by", "with", "as",
-  "via", "is", "are", "be", "this", "that", "these", "those", "then", "next", "previous", "current", "screen", "page",
-  "view", "panel", "section", "button", "control", "interaction", "action", "click", "clicks", "clicking", "press",
-  "presses", "pressing", "open", "opens", "opening", "go", "goes", "going", "goto", "return", "returns", "returning",
-  "back", "navigate", "navigates", "navigating", "navigation", "show", "shows", "showing", "display", "displays",
-  "displaying", "visit", "visits", "visiting", "switch", "switches", "switching", "move", "moves", "moving", "proceed",
-  "proceeds", "proceeding", "head", "heads", "heading", "please", "user", "select", "selects", "selecting", "choose",
-  "chooses", "choosing", "pick", "picks", "picking", "type", "types", "typing", "enter", "enters", "entering", "fill",
+  "via", "is", "are", "be", "this", "that", "these", "those", "then", "current", "screen", "page",
+  "view", "panel", "section", "button", "control", "interaction", "action", "click", "clicks", "clicked", "clicking",
+  "press", "presses", "pressed", "pressing", "open", "opens", "opened", "opening", "go", "goes", "going", "went", "gone",
+  "goto", "return", "returns", "returned", "returning", "navigate", "navigates", "navigated", "navigating", "navigation",
+  "show", "shows", "showing", "display", "displays", "displaying", "visit", "visits", "visited", "visiting", "switch",
+  "switches", "switched", "switching", "move", "moves", "moved", "moving", "proceed", "proceeds", "proceeded", "proceeding",
+  "head", "heads", "headed", "heading", "please", "select", "selects", "selected", "selecting", "choose",
+  "chooses", "choosing", "pick", "picks", "picked", "picking", "type", "types", "typing", "enter", "enters", "entering", "fill",
   "fills", "filling", "write", "writes", "writing", "input", "edit", "edits", "editing", "change", "changes", "changing",
 ]);
 
+function goalNavigation(text: string): boolean {
+  return /\b(?:open(?:s|ed|ing)?|go(?:es|ing)?\s+(?:to|back)|return(?:s|ed|ing)?(?:\s+(?:back\s+)?to)?|back\s+to|navigat(?:e|es|ed|ing|ion)|visit(?:s|ed|ing)?|switch(?:es|ed|ing)?\s+to|mov(?:e|es|ed|ing)\s+to|proceed(?:s|ed|ing)?\s+to|head(?:s|ed|ing)?\s+to)\b/iu.test(text);
+}
+
+function goalIntent(text: string): "type" | "select" | "click" | undefined {
+  if (/\b(?:typ(?:e|es|ing)|enter(?:s|ing)?|fill(?:s|ing)?|writ(?:e|es|ing)|input|edit(?:s|ing)?|chang(?:e|es|ing) (?:the )?(?:name|text|value))\b/iu.test(text)) return "type";
+  if (/\b(?:select(?:s|ing)?|choos(?:e|es|ing)|pick(?:s|ing)?)\b/iu.test(text)) return "select";
+  if (/\b(?:click(?:s|ed|ing)?|press(?:es|ed|ing)?)\b/iu.test(text) || goalNavigation(text)) return "click";
+  return undefined;
+}
+
 function goalTokens(text: string): string[] {
-  const words = text.replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2")
+  const words = text.replace(/\bback\s+to\b/giu, "to")
+    .replace(/\b(?:next|previous)\s+(?:screen|page|view|panel|section)\b/giu, "")
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2")
     .replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   return [...new Set(words.filter((word) => !goalGenericWords.has(word)))];
+}
+
+function goalDestinationTokens(texts: readonly string[]): string[] {
+  return goalTokens(texts.map((text) => text.replace(
+    /\b(?:click(?:s|ed|ing)?|press(?:es|ed|ing)?|select(?:s|ed|ing)?|choos(?:e|es|ing)|pick(?:s|ed|ing)?)\s+[^.!?;,]*?\b(?:button|control|link)\b/giu, " ",
+  )).join(" "));
 }
 
 function goalMatch(tokens: readonly string[], id: string): number {
@@ -155,33 +175,39 @@ function goalTarget<T extends { target: string }>(choices: readonly T[], tokens:
   return selected;
 }
 
+function goalDirectedTarget<T extends { target: string; destinationScreenId?: string | undefined }>(
+  choices: readonly T[], tokens: readonly string[], target?: string,
+): T | undefined {
+  const matching = goalTarget(choices, tokens, target);
+  if (!matching) return undefined;
+  const exact = matching.target === target;
+  const score = goalMatch(tokens, matching.target);
+  if (choices.some((item) => item.destinationScreenId !== matching.destinationScreenId &&
+    (exact ? item.target === target : goalMatch(tokens, item.target) === score))) return undefined;
+  return matching;
+}
+
 export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefined): {
   interactions: DemoManifest["interactions"]; problem?: string;
 } {
   if (!manifest) return { interactions: [], problem: "The Prototype goal needs a playable stage manifest." };
-  const required = (text: string): "type" | "select" | "click" | undefined => {
-    if (/\b(?:typ(?:e|es|ing)|enter(?:s|ing)?|fill(?:s|ing)?|writ(?:e|es|ing)|input|edit(?:s|ing)?|chang(?:e|es|ing) (?:the )?(?:name|text|value))\b/iu.test(text)) return "type";
-    if (/\b(?:select(?:s|ing)?|choos(?:e|es|ing)|pick(?:s|ing)?)\b/iu.test(text)) return "select";
-    if (/\b(?:click(?:s|ing)?|press(?:es|ing)?|open(?:s|ing)?|navigat(?:e|es|ing)|go to|return to|back to)\b/iu.test(text)) return "click";
-    return undefined;
-  };
-  const navigation = (text: string): boolean =>
-    /\b(?:open(?:s|ing)?|go(?:\s+to|\s+back)|return(?:\s+to)?|back(?:\s+to)?|navigat(?:e|es|ing|ion)|visit(?:s|ing)?|switch(?:es|ing)?\s+to|mov(?:e|es|ing)\s+to|proceed(?:s|ing)?\s+to|head(?:s|ing)?\s+to)\b/iu.test(text);
   const path: DemoManifest["interactions"][number][] = [];
   let position = manifest.initialScreenId;
   let navigated = false;
   for (const [index, cue] of story.cues.entries()) {
     const kinds = new Set<PlannedAction["kind"]>();
-    const text = [cue.narration, ...cue.actions.map((action) => action.summary)].join(" ");
+    const texts = [cue.narration, ...cue.actions.map((action) => action.summary)];
+    const text = texts.join(" ");
     const tokens = goalTokens(text);
-    const directed = navigation(text);
+    const destinationTokens = goalDestinationTokens(texts);
+    const directed = goalNavigation(text);
     for (const action of cue.actions) {
-      const intent = required(action.summary);
+      const intent = action.prototypeInteraction ? undefined : goalIntent(action.summary);
       if (intent) kinds.add(intent);
       else if (action.kind !== "hold") kinds.add(action.kind);
     }
-    const cueIntent = required(cue.narration);
-    if (cueIntent) kinds.add(cueIntent);
+    const cueIntent = goalIntent(cue.narration);
+    if (cueIntent && !cue.actions.some((action) => action.prototypeInteraction)) kinds.add(cueIntent);
     if (cue.prototypeScreenId && cue.prototypeScreenId !== position) {
       const transitions = manifest.interactions.filter((item) =>
         item.screenId === position && item.destinationScreenId === cue.prototypeScreenId);
@@ -199,7 +225,8 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
         (kind !== "select" || Boolean(interaction.input));
       let candidates = manifest.interactions.filter((interaction) => interaction.screenId === position && available(interaction));
       const actions = cue.actions.filter((action) => action.kind === kind);
-      if (!candidates.length && !navigated && !cue.prototypeScreenId && kind !== "click") {
+      const mappings = actions.filter((action) => action.prototypeInteraction);
+      if (!candidates.length && !navigated && !cue.prototypeScreenId && kind !== "click" && !mappings.length) {
         const queue = [{ screen: position, route: [] as DemoManifest["interactions"][number][] }];
         const seen = new Set([position]);
         for (let index = 0; index < queue.length; index++) {
@@ -220,43 +247,42 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
           if (candidates.length) break;
         }
       }
-      const explicit = actions.flatMap((action) => action.prototypeInteraction ?
+      const explicit = mappings.flatMap((action) =>
         candidates.filter((item) => item.interactionId === action.prototypeInteraction?.interactionId &&
-          (action.target === undefined || item.target === action.target)) : [])[0];
+          (action.target === undefined || item.target === action.target)))[0];
+      if (mappings.length && !explicit) {
+        return { interactions: path, problem: kind === "click" && directed
+          ? `Cue ${index + 1} needs a reachable transition.`
+          : `Cue ${index + 1} needs a reachable ${kind} interaction on the selected Story path.` };
+      }
       let destination: string | undefined;
       let selected = explicit;
       if (!selected) {
         const target = actions.find((action) => action.target !== undefined)?.target;
         if (kind === "click" && directed) {
+          const transitions = candidates.filter((item) => item.destinationScreenId && item.destinationScreenId !== position);
           let destinations: string[] = [];
           let best = 0;
           for (const screen of manifest.screens) {
             if (screen.screenId === position) continue;
             const words = goalTokens(screen.screenId);
-            if (!words.length || !words.every((word) => tokens.includes(word))) continue;
-            const score = goalMatch(tokens, screen.screenId);
+            if (!words.length || !words.every((word) => destinationTokens.includes(word))) continue;
+            const score = goalMatch(destinationTokens, screen.screenId);
             if (score > best) { destinations = [screen.screenId]; best = score; }
             else if (score && score === best) destinations.push(screen.screenId);
           }
-          const transitions = candidates.filter((item) => item.destinationScreenId);
-          const choices = candidates.filter((item) => item.destinationScreenId || goalMatch(tokens, item.target) ||
-            item.target === target);
-          const matching = goalTarget(choices, tokens, target);
           if (destinations.length === 1) destination = destinations[0];
           if (destination) {
-            const choices = candidates.filter((item) => item.destinationScreenId === destination);
+            const choices = transitions.filter((item) => item.destinationScreenId === destination);
             selected = goalTarget(choices, tokens, target) ?? choices[0];
           } else if (destinations.length > 1) {
-            const choices = candidates.filter((item) => item.destinationScreenId && destinations.includes(item.destinationScreenId));
-            const matching = goalTarget(choices, tokens, target);
-            if (matching && !choices.some((item) => item.destinationScreenId !== matching.destinationScreenId &&
-              (matching.target === target ? item.target === target : goalMatch(tokens, item.target) === goalMatch(tokens, matching.target)))) {
-              selected = matching;
-            }
+            const choices = transitions.filter((item) => item.destinationScreenId && destinations.includes(item.destinationScreenId));
+            selected = goalDirectedTarget(choices, tokens, target);
           } else {
-            selected = matching;
-            if (!selected && !tokens.length && transitions.length === 1 &&
-              target === undefined && !actions.some((action) => action.prototypeInteraction)) selected = transitions[0];
+            selected = goalDirectedTarget(transitions, tokens, target);
+            if (!selected && !destinationTokens.length && transitions.length === 1 && target === undefined) {
+              selected = transitions[0];
+            }
           }
         } else {
           selected = goalTarget(candidates, tokens, target) ?? candidates[0];
