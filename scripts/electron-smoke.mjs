@@ -15,6 +15,7 @@ const c2VisualOnly = process.argv.includes("--c2-visual-only") || projectStorybo
 const c4LifecycleOnly = process.argv.includes("--c4-lifecycle-only");
 const autosaveOnly = process.argv.includes("--autosave-only");
 const projectCreationOnly = process.argv.includes("--project-creation-only");
+const demoEditorOnly = process.argv.includes("--demo-editor-only");
 const packagedArgumentIndex = process.argv.indexOf("--packaged");
 const packagedExecutable = packagedArgumentIndex < 0
   ? undefined
@@ -24,8 +25,11 @@ const packagedExecutable = packagedArgumentIndex < 0
 if (packagedExecutable) {
   await access(packagedExecutable);
 }
-const workspace = path.join(tmpdir(), `.electron-smoke-workspace-${smokeRunId}`);
-const artifactsDirectory = path.join(tmpdir(), `demo-creator-smoke-artifacts-${smokeRunId}`);
+const baseline = demoEditorOnly && process.env.DEMO_CREATOR_SMOKE_BASELINE
+  ? path.resolve(process.env.DEMO_CREATOR_SMOKE_BASELINE)
+  : tmpdir();
+const workspace = path.join(baseline, `.electron-smoke-workspace-${smokeRunId}`);
+const artifactsDirectory = path.join(baseline, `demo-creator-smoke-artifacts-${smokeRunId}`);
 if (c2VisualOnly) {
   console.log(`[electron-smoke] C2 screenshots: ${artifactsDirectory}`);
 }
@@ -172,6 +176,31 @@ await writeFile(recentListPath, `${JSON.stringify({
     { name: "Recent B", projectFilePath: recentProjectBPath }
   ].filter((entry) => !themeOnly || entry.projectFilePath !== recentMissingPath)
 }, null, 2)}\n`);
+if (demoEditorOnly) {
+  const { prototypeStageBridgeSource } = await import("../src/shared/prototype-stage.ts");
+  const hash = (value) => createHash("sha256").update(value).digest("hex");
+  const manifest = { schemaVersion: 1, initialScreenId: "home",
+    screens: [{ screenId: "home", controls: [{ target: "name", kind: "type" }] }],
+    interactions: [{ interactionId: "name", screenId: "home", target: "name", kind: "type", input: { type: "string", required: true } }] };
+  const preview = `<!doctype html><html><body><main data-prototype-screen="home"><h1>Home</h1><input data-prototype-target="name" data-prototype-interaction="name"></main><script>${prototypeStageBridgeSource(manifest)}</script></body></html>`;
+  const manifestJson = JSON.stringify(manifest);
+  const reviewHash = hash("review");
+  const contentHash = hash(JSON.stringify({ reviewHash, previewHash: hash(preview), manifestHash: hash(manifestJson) }));
+  const pin = { packId: "sample", version: "1.0.0", contentHash: hash("pack") };
+  await writeFile(recentProjectAPath, stringifyYaml({
+    schemaVersion: 3, id: "smoke-recent-a", name: "D2 fixture", description: "D2 stage fixture.",
+    packDependencies: [pin], references: [], editions: [{ schemaVersion: 1, id: "source", name: "Source",
+      referenceIds: [], reviewState: "draft", story: { cues: [{ id: "cue", narration: "Original narration.",
+        actions: [{ id: "action", kind: "type", summary: "Enter a name." }] }] } }],
+  }));
+  await mkdir(path.join(recentProjectADirectory, ".demo-creator"), { recursive: true });
+  await writeFile(path.join(recentProjectADirectory, ".demo-creator", "prototypes.json"), JSON.stringify({
+    schemaVersion: 1, projectId: "smoke-recent-a", prototypes: [{ id: "stage", name: "Stage", scenario: "D2 stage",
+      revision: 2, packPins: [pin], referenceIds: [], files: [], versions: [{ id: "stage-v1", revision: 1,
+        contentHash, createdAt: new Date().toISOString(), packPins: [pin], files: [], reviewHash,
+        artifacts: { previewHtml: preview, previewHash: hash(preview), manifest, manifestJson, manifestHash: hash(manifestJson) } }] }],
+  }));
+}
 if (c2VisualOnly) {
   await writeFile(
     c2VisualProjectPath,
@@ -254,12 +283,14 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_C4_ONLY: c4LifecycleOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY: autosaveOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_PROJECT_CREATION_ONLY: projectCreationOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_DEMO_EDITOR_ONLY: demoEditorOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,
   DEMO_CREATOR_SMOKE_RECENT_B: recentProjectBPath,
   DEMO_CREATOR_SMOKE_RECENT_MISSING: recentMissingPath,
   DEMO_CREATOR_SMOKE_RECENT_ERROR_PROJECT_DIR: recentErrorProjectDirectory,
   DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(projectCreationOnly
     ? []
+    : demoEditorOnly ? [recentProjectAPath]
     : autosaveOnly
     ? [c2VisualProjectPath, c2VisualProjectPath, c2VisualProjectPath]
     : c2VisualOnly

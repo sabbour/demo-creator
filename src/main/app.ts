@@ -231,6 +231,7 @@ import {
   runElectronDiscardSmoke,
   runElectronRecentErrorSmoke,
   runElectronProjectCreationSmoke,
+  runDemoEditorSmoke,
   runElectronSmoke,
   runPackagedPhysicalReopenSmoke,
   runElectronThemeSmoke,
@@ -246,6 +247,8 @@ const electronSmokeC4Only = electronSmoke && process.env.DEMO_CREATOR_SMOKE_C4_O
 const electronAutosaveOnly = electronSmoke && process.env.DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY === "true";
 const electronProjectCreationOnly =
   electronSmoke && process.env.DEMO_CREATOR_SMOKE_PROJECT_CREATION_ONLY === "true";
+const electronDemoEditorOnly =
+  electronSmoke && process.env.DEMO_CREATOR_SMOKE_DEMO_EDITOR_ONLY === "true";
 const smokeProjectDirectory = electronSmoke
   ? requiredString(process.env.DEMO_CREATOR_SMOKE_PROJECT_DIR, "Smoke project folder")
   : undefined;
@@ -2322,7 +2325,14 @@ function createWindow(): void {
       console.log(`[electron-smoke renderer] ${details.message}`);
     });
     window.webContents.once("did-finish-load", () => {
-      if (electronProjectCreationOnly) {
+      if (electronDemoEditorOnly) {
+        void runDemoEditorSmoke(window, path.dirname(smokeRecentProjects!.first))
+          .then(() => { smokeFinished = true; app.quit(); })
+          .catch((error: unknown) => {
+            console.error("[electron-smoke] demo editor failed:", error);
+            app.exit(1);
+          });
+      } else if (electronProjectCreationOnly) {
         void runElectronProjectCreationSmoke(window, smokeProjectDirectory!)
           .then(() => {
             smokeFinished = true;

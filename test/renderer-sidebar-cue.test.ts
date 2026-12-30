@@ -11,6 +11,7 @@ import { comparePackVersionPrecedence } from "../src/shared/pack-validation.js";
 import { showHomeOnboarding } from "../src/renderer/conversation-model.js";
 import { validateReviewedPlan } from "../src/shared/validation.js";
 import { workspaceStartupStatus } from "../src/renderer/director-home.js";
+import { demoInputText } from "../src/renderer/demo-editor.js";
 
 type Listener = (event: Record<string, unknown>) => void;
 
@@ -654,6 +655,8 @@ function createHarness(): {
       return row;
     },
     resetReviewState,
+    demoInputText,
+    renderProjectPrototypes: () => new FixtureElement("section", document),
     queueProjectEdit() { queuedEdits += 1; },
     updateHeader() {},
     refreshEditorProposalDisplay() {},

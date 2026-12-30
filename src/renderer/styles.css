@@ -6879,6 +6879,35 @@ p {
   margin-top: 0;
 }
 
+.demo-creation,
+.demo-pin {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: 8px;
+}
+
+.demo-creation .field,
+.demo-creation-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.demo-creation select,
+.demo-creation input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.demo-stage-preview {
+  width: 100%;
+  min-height: 320px;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: 8px;
+}
+
 h1 {
   margin-bottom: var(--size80);
   color: var(--ink);

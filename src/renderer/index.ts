@@ -401,6 +401,12 @@ import {
 import type { PrototypeStateV1 } from "../shared/prototype.js";
 import { prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { createPrototypeStageHost } from "./prototype-stage.js";
+import type { PrototypeVersionRef } from "../shared/model.js";
+import {
+  demoActionMapping, demoInputText, demoManifestForEdition,
+  demoMappingProblems, loadDemoApplied, newDemoEdition, parseDemoInput, sameDemoPin, unmapDemoCue,
+  type DemoApplied, type DemoManifest,
+} from "./demo-editor.js";
 
 type View =
   | { kind: "project" }
@@ -3181,6 +3187,15 @@ let prototypeState: PrototypeStateV1 | null = null;
 let prototypeLoading = false;
 let prototypeError = "";
 let prototypeBusy = false;
+let demoCreation: {
+  projectId: string; version: string; prototypeId: string; revision: string; name: string; sourceId: string;
+  error: string; busy: boolean;
+} | null = null;
+let demoApplied: DemoApplied | undefined;
+let demoAppliedLoading = "";
+let demoAppliedError = "";
+let demoAppliedErrorPin = "";
+const demoUnmappedInputs = new Map<string, import("../shared/model.js").PrototypeInteractionInput>();
 const selectedPrototypeReferenceIds = new Set<string>();
 let savedProject: DemoProject | null = null;
 let activeProjectFilePath: string | null = null;
@@ -5409,6 +5424,11 @@ function planReviewBlockers(edition: Edition): PlanReviewBlocker[] {
   }
 
   const blockers: PlanReviewBlocker[] = [];
+  if (edition.prototypeVersionRef) {
+    for (const message of demoMappingProblems(edition, getDemoManifest(edition))) {
+      blockers.push({ message });
+    }
+  }
   if (!edition.story.cues.length) {
     blockers.push({
       message: "Add at least one cue before you review the plan.",
@@ -5562,6 +5582,12 @@ function applySnapshot(
       projectPathIdentity(projectFilePath) !== projectPathIdentity(activeProjectFilePath));
   if (projectChanged || projectPathChanged) {
     prototypeState = null;
+    demoCreation = null;
+    demoApplied = undefined;
+    demoAppliedLoading = "";
+    demoAppliedError = "";
+    demoAppliedErrorPin = "";
+    demoUnmappedInputs.clear();
     prototypeLoading = false;
     prototypeError = "";
     prototypeBusy = false;
@@ -5644,6 +5670,33 @@ function applySnapshot(
   renderCopilotUsage();
   render();
   if (projectChanged || projectPathChanged) void loadPrototypeState();
+}
+
+function getDemoManifest(edition: Edition): DemoManifest | undefined {
+  return demoManifestForEdition(edition, demoApplied);
+}
+
+async function ensureDemoManifest(edition: Edition): Promise<void> {
+  const pin = edition.prototypeVersionRef;
+  if (!pin || demoManifestForEdition(edition, demoApplied)) return;
+  const key = JSON.stringify(pin);
+  if (demoAppliedLoading === key || demoAppliedErrorPin === key) return;
+  demoAppliedLoading = key;
+  demoAppliedError = "";
+  demoAppliedErrorPin = "";
+  try {
+    const applied = await loadDemoApplied(window.demoCreator, pin);
+    if (project?.id === pin.projectId && project.editions.some((item) => item.id === edition.id &&
+        sameDemoPin(item.prototypeVersionRef, pin))) demoApplied = applied;
+  } catch (error) {
+    if (project?.id === pin.projectId) {
+      demoAppliedErrorPin = key;
+      demoAppliedError = rendererErrorText(error);
+    }
+  } finally {
+    if (demoAppliedLoading === key) demoAppliedLoading = "";
+    if (view.kind === "edition" && view.id === edition.id) render();
+  }
 }
 
 function saveWhileLocked<T>(action: () => Promise<T>): Promise<T> {
@@ -11708,6 +11761,14 @@ function renderChatHistory(): void {
     displayedProjectSessionId() && message.sessionId === displayedProjectSessionId()
   ) ?? [];
   const nodes: HTMLElement[] = [];
+  if (typeof demoCreation !== "undefined" && demoCreation && project?.id === demoCreation.projectId && !packScreen) {
+    nodes.push(renderDemoCreation("chat"));
+  } else if (typeof prototypeState !== "undefined" && prototypeState?.prototypes.some((item) => item.versions.length) &&
+      project && !packScreen) {
+    nodes.push(button("Create demo", () => openDemoCreation(), {
+      className: "button button-primary", disabled: isDirty(),
+    }));
+  }
   const parentTaskList = renderParentChatTaskList();
   if (parentTaskList) nodes.push(parentTaskList);
   if (!entries.length && !chatStream?.text && !chatBusy && !generating) {
@@ -21101,6 +21162,7 @@ function renderProject(): void {
   }
   next.append(references);
   page.append(renderProjectPrototypes());
+  if (typeof demoCreation !== "undefined" && demoCreation && project.id === demoCreation.projectId) page.append(renderDemoCreation("canvas"));
   page.append(heading);
   if (edition && cues.length > 0) {
     const storyboard = makeSection("Storyboard",
@@ -21195,6 +21257,160 @@ async function loadPrototypeState(): Promise<void> {
   }
 }
 
+function openDemoCreation(prototypeId?: string): void {
+  if (!project || isDirty() || demoCreation) return;
+  if (!project.packDependencies?.length) {
+    setNotice("Link a Pack to this Project before creating a demo.", true);
+    return;
+  }
+  const prototype = prototypeState?.prototypes.find((item) => item.id === prototypeId && item.versions.length) ??
+    prototypeState?.prototypes.find((item) => item.versions.length);
+  if (!prototype) {
+    setNotice("Apply a Prototype version before creating a demo.", true);
+    return;
+  }
+  demoCreation = {
+    projectId: project.id, version, prototypeId: prototype.id,
+    revision: String(prototype.versions.at(-1)!.revision),
+    name: `Demo ${project.editions.length + 1}`, sourceId: "", error: "", busy: false,
+  };
+  if (view.kind !== "project") openCanvas("project");
+  render();
+}
+
+function renderDemoCreation(surface: "chat" | "canvas"): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "demo-creation";
+  section.dataset.surface = surface;
+  const creation = demoCreation;
+  if (!creation || !project) return section;
+  section.append(textElement("h3", "Create demo"), textElement("p",
+    "Confirm the applied Prototype, Edition name, and source Story. The source remains unchanged.", "section-description"));
+  const prototype = document.createElement("select");
+  prototype.setAttribute("aria-label", "Applied Prototype");
+  for (const item of prototypeState?.prototypes.filter((item) => item.versions.length) ?? []) {
+    const option = document.createElement("option");
+    option.value = item.id;
+    option.textContent = item.name;
+    option.selected = item.id === creation.prototypeId;
+    prototype.append(option);
+  }
+  prototype.addEventListener("change", () => {
+    creation.prototypeId = prototype.value;
+    const selected = prototypeState?.prototypes.find((item) => item.id === prototype.value);
+    creation.revision = String(selected?.versions.at(-1)?.revision ?? "");
+    render();
+  });
+  const applied = document.createElement("select");
+  applied.setAttribute("aria-label", "Applied revision");
+  const selectedPrototype = prototypeState?.prototypes.find((item) => item.id === creation.prototypeId);
+  for (const item of selectedPrototype?.versions ?? []) {
+    const option = document.createElement("option");
+    option.value = String(item.revision);
+    option.textContent = `Revision ${item.revision} · ${item.contentHash.slice(0, 12)}`;
+    option.selected = String(item.revision) === creation.revision;
+    applied.append(option);
+  }
+  applied.addEventListener("change", () => { creation.revision = applied.value; render(); });
+  const name = document.createElement("input");
+  name.value = creation.name;
+  name.maxLength = 120;
+  name.setAttribute("aria-label", "New Edition name");
+  name.addEventListener("input", () => {
+    creation.name = name.value;
+    for (const other of Array.from(document.querySelectorAll<HTMLInputElement>('.demo-creation input[aria-label="New Edition name"]'))) {
+      if (other !== name) other.value = name.value;
+    }
+  });
+  const source = document.createElement("select");
+  source.setAttribute("aria-label", "Source Story");
+  for (const item of [{ id: "", name: "Blank Story — start in Chat" }, ...project.editions]) {
+    const option = document.createElement("option");
+    option.value = item.id;
+    option.textContent = item.name;
+    option.selected = item.id === creation.sourceId;
+    source.append(option);
+  }
+  source.addEventListener("change", () => {
+    creation.sourceId = source.value;
+    for (const other of Array.from(document.querySelectorAll<HTMLSelectElement>('.demo-creation select[aria-label="Source Story"]'))) {
+      if (other !== source) other.value = source.value;
+    }
+  });
+  const error = textElement("p", creation.error, "director-load-error");
+  error.setAttribute("role", "alert");
+  const actions = document.createElement("div");
+  actions.className = "demo-creation-actions";
+  actions.append(button("Create demo", () => { void run(confirmDemoCreation); }, {
+    className: "button button-primary", disabled: creation.busy || isDirty(),
+  }), button("Cancel", () => { demoCreation = null; render(); }, {
+    className: "button button-quiet", disabled: creation.busy,
+  }));
+  section.append(labelFor("Applied Prototype", prototype), labelFor("Applied revision", applied),
+    labelFor("New Edition name", name), labelFor("Source Story", source), error, actions);
+  return section;
+}
+
+async function confirmDemoCreation(): Promise<void> {
+  const creation = demoCreation;
+  const active = project;
+  if (!creation || !active || creation.projectId !== active.id || creation.busy) return;
+  if (!active.packDependencies?.length) {
+    creation.error = "Link a Pack to this Project before creating a demo.";
+    render();
+    return;
+  }
+  const prototype = prototypeState?.prototypes.find((item) => item.id === creation.prototypeId);
+  const applied = prototype?.versions.find((item) => String(item.revision) === creation.revision);
+  if (!applied) { creation.error = "Choose an applied Prototype revision."; render(); return; }
+  if (isDirty() || version !== creation.version) {
+    creation.error = "The Project changed. Cancel and reopen Create demo before saving.";
+    render();
+    return;
+  }
+  const pin: PrototypeVersionRef = { projectId: active.id, prototypeId: prototype!.id,
+    revision: applied.revision, contentHash: applied.contentHash };
+  creation.busy = true;
+  creation.error = "";
+  render();
+  try {
+    const edition = newDemoEdition(active, pin, creation.name, creation.sourceId, newId());
+    const artifacts = await loadDemoApplied(window.demoCreator, pin);
+    if (demoCreation !== creation || project?.id !== active.id || version !== creation.version || isDirty()) {
+      creation.error = "The Project changed. Cancel and reopen Create demo before saving.";
+      return;
+    }
+    const next = structuredClone(active);
+    next.editions.push(edition);
+    const baseline = JSON.stringify(active);
+    const saved = await saveWhileLocked(async () => {
+      if (project?.id !== active.id || JSON.stringify(project) !== baseline || version !== creation.version || isDirty()) {
+        throw new Error("The Project changed. Cancel and reopen Create demo before saving.");
+      }
+      return window.demoCreator.saveProject(next, creation.version);
+    });
+    if (demoCreation !== creation || project?.id !== active.id) return;
+    demoApplied = artifacts;
+    demoCreation = null;
+    if (JSON.stringify(project) === baseline) {
+      applySnapshot({ project: next, version: saved.version });
+    } else {
+      project.editions.push(edition);
+      savedProject = structuredClone(next);
+      savedFingerprint = JSON.stringify(next);
+      version = saved.version;
+      changed();
+    }
+    openCanvas("edition", edition.id);
+    setNotice(saved.warnings.join(" ") || "Demo created. The source Story is unchanged.");
+  } catch (error) {
+    creation.error = rendererErrorText(error);
+  } finally {
+    creation.busy = false;
+    render();
+  }
+}
+
 async function runPrototypeAction(action: () => Promise<PrototypeStateV1>): Promise<void> {
   prototypeBusy = true;
   prototypeError = "";
@@ -21212,6 +21428,7 @@ async function runPrototypeAction(action: () => Promise<PrototypeStateV1>): Prom
 function renderProjectPrototypes(): HTMLElement {
   const section = makeSection("Prototypes", "Build local, editable simulations from the Project's exact Pack pins.");
   section.classList.add("project-prototypes");
+  const prototypes = prototypeState?.prototypes ?? [];
   if (project?.references.length) {
     const referenceSelection = document.createElement("fieldset");
     referenceSelection.className = "project-prototype-reference-selection";
@@ -21258,7 +21475,11 @@ function renderProjectPrototypes(): HTMLElement {
     error.setAttribute("role", "alert");
     section.append(error);
   }
-  const prototypes = prototypeState?.prototypes ?? [];
+  if (prototypes.some((prototype) => prototype.versions.length)) {
+    section.append(button("Create demo", () => openDemoCreation(), {
+      className: "button button-primary", disabled: isDirty() || Boolean(demoCreation),
+    }));
+  }
   if (!prototypes.length && !prototypeLoading) {
     section.append(textElement("p", "Create a Prototype to build a scenario from this Project's Packs.", "director-plain-empty"));
     return section;
@@ -21279,6 +21500,11 @@ function renderProjectPrototypes(): HTMLElement {
       "state-badge",
     ));
     card.append(header, textElement("p", prototype.scenario, "section-description"));
+    if (prototype.versions.length) {
+      card.append(button("Create demo from this Prototype", () => openDemoCreation(prototype.id), {
+        className: "button button-quiet", disabled: isDirty() || Boolean(demoCreation),
+      }));
+    }
     const controls = document.createElement("div");
     controls.className = "project-prototype-controls";
     if (!prototype.task || ["failed", "interrupted"].includes(prototype.task.status)) {
@@ -24510,6 +24736,7 @@ function renderEdition(edition: Edition): void {
   if (!project) {
     return;
   }
+  if (edition.prototypeVersionRef) void ensureDemoManifest(edition);
   const page = document.createElement("div");
   page.className = "page edition-document";
   const heading = document.createElement("div");
@@ -24580,6 +24807,29 @@ function renderEdition(edition: Edition): void {
   headingActions.append(reviewButton, copyButton, badge, editionMenu, copyStatus);
   heading.append(titleArea, headingActions);
   page.append(heading);
+  if (edition.prototypeVersionRef) {
+    const pin = edition.prototypeVersionRef;
+    const status = document.createElement("section");
+    status.className = "demo-pin";
+    status.append(textElement("p", `Applied Prototype: ${pin.prototypeId} · revision ${pin.revision} · ${pin.contentHash.slice(0, 12)}`));
+    if (demoAppliedError && !getDemoManifest(edition)) {
+      const error = textElement("p", demoAppliedError, "director-load-error");
+      error.setAttribute("role", "alert");
+      status.append(error, button("Retry stage", () => {
+        demoAppliedErrorPin = "";
+        demoAppliedError = "";
+        void ensureDemoManifest(edition);
+      }, { className: "button button-quiet" }));
+    } else if (demoApplied && getDemoManifest(edition)) {
+      const frame = document.createElement("iframe");
+      frame.className = "demo-stage-preview";
+      frame.title = "Applied Prototype stage";
+      frame.sandbox.add("allow-scripts");
+      frame.src = prototypeStageUrl(demoApplied.stageId);
+      status.append(frame);
+    }
+    page.append(status);
+  }
   const readiness = document.createElement("div");
   readiness.id = "plan-review-readiness";
   readiness.className = "plan-review-readiness";
@@ -24589,7 +24839,8 @@ function renderEdition(edition: Edition): void {
 
   const storySection = makeSection(
     "Story plan",
-    "Cues are planning notes, not demo actions."
+    edition.prototypeVersionRef ? "Map each cue to a screen and each action to a control in the applied Prototype." :
+      "Cues are planning notes, not demo actions."
   );
   storySection.classList.add("edition-story-section");
   const cueList = document.createElement("div");
@@ -24742,6 +24993,9 @@ function insertActionAt(edition: Edition, cue: Cue, index: number): void {
     kind: "click",
     summary: "",
     target: "",
+    interactionId: "",
+    inputText: "",
+    inputProvided: false,
     error: ""
   };
   render();
@@ -24753,6 +25007,7 @@ function beginActionEdit(edition: Edition, cue: Cue, action: PlannedAction, inde
     setNotice("Save or cancel the open action first.", true);
     return;
   }
+  const unmapped = edition.prototypeVersionRef ? demoUnmappedInputs.get(`${edition.id}:${cue.id}:${action.id}`) : undefined;
   actionFormDraft = {
     projectId: project?.id ?? "",
     editionId: edition.id,
@@ -24763,6 +25018,9 @@ function beginActionEdit(edition: Edition, cue: Cue, action: PlannedAction, inde
     kind: action.kind,
     summary: action.summary,
     target: action.target ?? "",
+    interactionId: action.prototypeInteraction?.interactionId ?? "",
+    inputText: demoInputText(action.prototypeInteraction?.input ?? unmapped),
+    inputProvided: action.prototypeInteraction?.input !== undefined || unmapped !== undefined,
     baseAction: structuredClone(action),
     error: ""
   };
@@ -24815,6 +25073,33 @@ function saveActionForm(): void {
     summary: draft.summary,
     ...(draft.target.trim() ? { target: draft.target.trim() } : {})
   };
+  if (edition.prototypeVersionRef && draft.kind !== "hold") {
+    const manifest = getDemoManifest(edition);
+    const selected = manifest?.interactions.find((item) => item.screenId === cue.prototypeScreenId &&
+      item.interactionId === draft.interactionId && item.target === draft.target && item.kind === draft.kind);
+    if (draft.interactionId && manifest && !selected) {
+      draft.error = "Choose an interaction available on this screen.";
+      render();
+      return;
+    }
+    if (selected) {
+      const input = draft.inputProvided || selected.input?.required
+        ? parseDemoInput(draft.inputText, selected.input, draft.inputProvided) : { value: undefined };
+      if (input.error) { draft.error = input.error; render(); return; }
+      if (input.value !== undefined) action.prototypeInteraction = { interactionId: selected.interactionId, input: input.value };
+      else action.prototypeInteraction = { interactionId: selected.interactionId };
+      demoUnmappedInputs.delete(`${edition.id}:${cue.id}:${action.id}`);
+    } else if (draft.baseAction?.prototypeInteraction && draft.interactionId === draft.baseAction.prototypeInteraction.interactionId &&
+        draft.target === draft.baseAction.target) {
+      action.prototypeInteraction = structuredClone(draft.baseAction.prototypeInteraction);
+    } else if (draft.inputText !== "") {
+      draft.error = "Choose an interaction before saving input.";
+      render();
+      return;
+    }
+  } else if (edition.prototypeVersionRef && draft.kind === "hold") {
+    delete action.target;
+  }
   if (draft.isNew) {
     if (cue.actions.some((item) => item.id === action.id)) {
       draft.error = "This action ID is already in use. Cancel and try again.";
@@ -24850,6 +25135,16 @@ function renderActionForm(edition: Edition, cue: Cue, index: number): HTMLElemen
     (value) => {
       draft.kind = value as PlannedAction["kind"];
       draft.error = "";
+      if (edition.prototypeVersionRef) {
+        const selected = getDemoManifest(edition)?.interactions.find((item) =>
+          item.screenId === cue.prototypeScreenId && item.interactionId === draft.interactionId);
+        if (selected?.kind !== draft.kind || draft.kind === "hold") {
+          draft.interactionId = "";
+          draft.target = "";
+          if (draft.kind === "hold") { draft.inputText = ""; draft.inputProvided = false; }
+        }
+        render();
+      }
     }
   );
   kind.setAttribute("aria-label", `Action type for action ${index + 1} in cue ${cueNumber}`);
@@ -24878,9 +25173,74 @@ function renderActionForm(edition: Edition, cue: Cue, index: number): HTMLElemen
   fields.append(
     labelFor(`Action type for cue ${cueNumber}`, kind),
     labelFor(`Action summary for cue ${cueNumber}`, summary),
-    labelFor(`Optional target for cue ${cueNumber}`, target),
-    error
   );
+  if (edition.prototypeVersionRef) {
+    const manifest = getDemoManifest(edition);
+    const options = document.createElement("select");
+    options.setAttribute("aria-label", `Interaction for action ${index + 1} in cue ${cueNumber}`);
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "Unmapped — choose an interaction";
+    empty.selected = !draft.interactionId;
+    options.append(empty);
+    for (const item of manifest?.interactions.filter((item) =>
+      item.screenId === cue.prototypeScreenId && item.kind === draft.kind) ?? []) {
+      const option = document.createElement("option");
+      option.value = item.interactionId;
+      option.textContent = `${item.target} · ${item.kind}${item.destinationScreenId ? ` → ${item.destinationScreenId}` : ""}`;
+      option.selected = item.interactionId === draft.interactionId;
+      options.append(option);
+    }
+    options.disabled = draft.kind === "hold";
+    options.addEventListener("change", () => {
+      const previous = manifest?.interactions.find((item) => item.screenId === cue.prototypeScreenId &&
+        item.interactionId === draft.interactionId);
+      draft.interactionId = options.value;
+      const item = manifest?.interactions.find((item) => item.screenId === cue.prototypeScreenId &&
+        item.interactionId === options.value);
+      draft.target = item?.target ?? "";
+      if (!item) {
+        if (draft.inputProvided) {
+          const parsed = parseDemoInput(draft.inputText, previous?.input, true);
+          if (parsed.value !== undefined) demoUnmappedInputs.set(`${edition.id}:${cue.id}:${draft.actionId}`, parsed.value);
+        }
+        draft.inputText = "";
+        draft.inputProvided = false;
+      } else if (!draft.inputProvided) draft.inputProvided = Boolean(item.input?.required);
+      draft.error = "";
+      render();
+    });
+    fields.append(labelFor("Interaction", options));
+    const item = manifest?.interactions.find((item) => item.screenId === cue.prototypeScreenId &&
+      item.interactionId === draft.interactionId);
+    if (item?.input) {
+      const input = document.createElement("input");
+      input.value = draft.inputText;
+      input.placeholder = item.input.type;
+      input.setAttribute("aria-label", `Interaction input for action ${index + 1} in cue ${cueNumber}`);
+      input.addEventListener("input", () => { draft.inputText = input.value; draft.inputProvided = true; draft.error = ""; });
+      if (!item.input.required) {
+        const include = document.createElement("input");
+        include.type = "checkbox";
+        include.checked = draft.inputProvided;
+        include.setAttribute("aria-label", `Include input for action ${index + 1} in cue ${cueNumber}`);
+        include.addEventListener("change", () => { draft.inputProvided = include.checked; });
+        fields.append(labelFor("Include input", include));
+      }
+      if (item.input.enum) {
+        const list = document.createElement("datalist");
+        list.id = `demo-input-${draft.actionId}`;
+        for (const value of item.input.enum) {
+          const option = document.createElement("option");
+          option.value = String(value);
+          list.append(option);
+        }
+        input.setAttribute("list", list.id);
+        fields.append(labelFor(`Input (${item.input.type})`, input), list);
+      } else fields.append(labelFor(`Input (${item.input.type})`, input));
+    }
+  } else fields.append(labelFor(`Optional target for cue ${cueNumber}`, target));
+  fields.append(error);
   const controls = document.createElement("div");
   controls.className = "action-form-controls";
   controls.append(
@@ -24924,6 +25284,9 @@ type ActionFormDraft = {
   kind: PlannedAction["kind"];
   summary: string;
   target: string;
+  interactionId: string;
+  inputText: string;
+  inputProvided: boolean;
   baseAction?: PlannedAction;
   error: string;
 };
@@ -25199,6 +25562,35 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   narrationSection.setAttribute("aria-labelledby", narrationHeading.id);
   narrationSection.append(narrationHeading, narrationField);
   body.append(narrationSection, renderCueInsertMenu(edition, cue, index, narration));
+  if (edition.prototypeVersionRef) {
+    const screens = document.createElement("select");
+    screens.setAttribute("aria-label", `Screen for cue ${index + 1}`);
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "Unmapped — choose a screen";
+    empty.selected = !cue.prototypeScreenId;
+    screens.append(empty);
+    for (const screen of getDemoManifest(edition)?.screens ?? []) {
+      const option = document.createElement("option");
+      option.value = screen.screenId;
+      option.textContent = screen.screenId;
+      option.selected = screen.screenId === cue.prototypeScreenId;
+      screens.append(option);
+    }
+    screens.disabled = Boolean(actionFormDraft);
+    screens.addEventListener("change", () => {
+      if (screens.value !== (cue.prototypeScreenId ?? "")) {
+        for (const [actionId, input] of unmapDemoCue(cue)) {
+          demoUnmappedInputs.set(`${edition.id}:${cue.id}:${actionId}`, input);
+        }
+      }
+      if (screens.value) cue.prototypeScreenId = screens.value;
+      else delete cue.prototypeScreenId;
+      changed(edition, true);
+      render();
+    });
+    body.append(labelFor("Screen", screens));
+  }
 
   const actionsSection = document.createElement("section");
   actionsSection.className = "cue-actions-section";
@@ -25282,6 +25674,13 @@ function renderAction(
   const targetDisplay = action.target?.trim()
     ? textElement("span", `Target: ${action.target}`, "action-target")
     : null;
+  if (edition.prototypeVersionRef && action.kind !== "hold") {
+    const mapping = demoActionMapping(cue, action, getDemoManifest(edition));
+    const state = textElement("span", mapping
+      ? `Interaction: ${mapping.interactionId}${mapping.destinationScreenId ? ` → ${mapping.destinationScreenId}` : ""}`
+      : "Unmapped — choose a target and interaction", "action-target");
+    row.append(state);
+  }
   const activeCanvas = chatState?.canvases.find((canvas) =>
     canvas.instanceId === chatState?.activeCanvasInstanceId
   );
@@ -25392,6 +25791,9 @@ function renderAction(
   content.className = "action-row-main";
   content.append(kind, summaryDisplay);
   if (targetDisplay) content.append(targetDisplay);
+  if (edition.prototypeVersionRef && action.prototypeInteraction?.input !== undefined) {
+    content.append(textElement("span", `Input: ${demoInputText(action.prototypeInteraction.input)}`, "action-target"));
+  }
   content.append(edit, controls);
   row.append(content);
   return row;
