@@ -234,6 +234,7 @@ import {
   runElectronProjectCreationSmoke,
   runDemoEditorSmoke,
   runElectronSmoke,
+  runElectronStartupSmoke,
   runPackagedPhysicalReopenSmoke,
   runElectronThemeSmoke,
   createElectronSmokeDraftClientFactory
@@ -244,6 +245,7 @@ registerPackPreviewScheme(protocol, [prototypeStageScheme]);
 
 const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");
+const electronStartupOnly = electronSmoke && process.env.DEMO_CREATOR_SMOKE_STARTUP_ONLY === "true";
 const electronSmokeC4Only = electronSmoke && process.env.DEMO_CREATOR_SMOKE_C4_ONLY === "true";
 const electronAutosaveOnly = electronSmoke && process.env.DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY === "true";
 const electronProjectCreationOnly =
@@ -2052,6 +2054,12 @@ function createWindow(): void {
   });
   const windowContents = window.webContents;
   restrictPrototypeStageNavigation(windowContents);
+  if (electronStartupOnly) {
+    windowContents.on("preload-error", (_event, preloadPath, error) => {
+      console.error("[electron-smoke] startup preload failed:", preloadPath, error);
+      app.exit(1);
+    });
+  }
   if (mainWindow && mainWindow !== window) {
     sdkCanvasNavigationBroker.cancelWindow(mainWindow.webContents);
   }
@@ -2330,7 +2338,17 @@ function createWindow(): void {
       console.log(`[electron-smoke renderer] ${details.message}`);
     });
     window.webContents.once("did-finish-load", () => {
-      if (electronDemoEditorOnly) {
+      if (electronStartupOnly) {
+        void runElectronStartupSmoke(window, smokeRecentProjects!.first)
+          .then(() => {
+            smokeFinished = true;
+            app.quit();
+          })
+          .catch((error: unknown) => {
+            console.error("[electron-smoke] startup-only failed:", error);
+            app.exit(1);
+          });
+      } else if (electronDemoEditorOnly) {
         void runDemoEditorSmoke(window, path.dirname(smokeRecentProjects!.first))
           .then(() => { smokeFinished = true; app.quit(); })
           .catch((error: unknown) => {

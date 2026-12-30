@@ -410,6 +410,56 @@ class ElectronSmokeDraftClient implements DraftClient {
   }
 }
 
+export async function runElectronStartupSmoke(window: BrowserWindow, projectFilePath: string): Promise<void> {
+  const project = await readProject(projectFilePath);
+  const preloadErrors: string[] = [];
+  const recordPreloadError = (_event: Electron.Event, preloadPath: string, error: Error): void => {
+    preloadErrors.push(`${preloadPath}: ${error.message}`);
+  };
+  window.webContents.on("preload-error", recordPreloadError);
+  try {
+    await waitFor(window, 'typeof window.demoCreator?.listCustomModelEndpoints === "function"', "the preload API");
+    const endpoints = await evaluate<unknown>(window, "return window.demoCreator.listCustomModelEndpoints();");
+    assert.ok(Array.isArray(endpoints), "The preload must return an array of custom model endpoints.");
+    assert.deepEqual(endpoints, [], "The isolated startup profile must have no custom model endpoints.");
+    await waitFor(window, 'document.querySelector("#project-label")?.textContent === "No project open"',
+      "the initial project label");
+    assert.equal(await evaluate(window, 'return document.querySelector("#project-label")?.textContent;'),
+      "No project open");
+    const recentSelector = ".sidebar-project-list .recent-project-tree [aria-label^=\"Open \"][aria-label$=\" chat and Canvas\"]";
+    await waitFor(window, `document.querySelectorAll(${JSON.stringify(recentSelector)}).length === 1`,
+      "the single recent project");
+    assert.equal(await evaluate(window, `return document.querySelector(${JSON.stringify(recentSelector)})
+      .getAttribute("aria-label");`), `Open ${project.name} chat and Canvas`);
+    assert.deepEqual(preloadErrors, [], "The preload must not report an error.");
+
+    await clickSelector(window, "#window-maximize");
+    await waitFor(window, 'document.querySelector("#window-maximize")?.getAttribute("aria-label") === "Restore window"',
+      "the maximized window control");
+    await waitForNative(() => window.isMaximized(), "the maximized BrowserWindow");
+    assert.equal(window.isMaximized(), true);
+    assert.equal(await evaluate(window, "return window.demoCreator.getWindowState().then((state) => state.maximized);"), true);
+
+    await clickSelector(window, recentSelector);
+    await waitFor(window, `document.querySelector("#project-label")?.textContent === ${JSON.stringify(project.name)}`,
+      `project ${project.name}`);
+    await waitFor(window, 'document.querySelector("#project-overview-title")?.textContent === ' +
+      JSON.stringify(project.name), `the ${project.name} Canvas`);
+    assert.equal(await evaluate(window, 'return document.querySelector("#project-label")?.textContent;'), project.name);
+    assert.equal(await evaluate(window, 'return document.querySelector("#project-overview-title")?.textContent;'), project.name);
+    if (project.editions.length) {
+      const edition = project.editions.find((item) => item.id === project.defaultEditionId) ?? project.editions[0]!;
+      await waitFor(window, `document.querySelector(${JSON.stringify(`#nav-edition-${edition.id}`)})?.textContent === ${JSON.stringify(edition.name)}`,
+        `the ${edition.name} edition`);
+    }
+    assert.deepEqual(preloadErrors, [], "The preload must not report an error.");
+    await captureSmokeScreenshot(window, "packaged-startup.png");
+    console.log(`[electron-smoke] startup project: ${project.name}; maximized: ${window.isMaximized()}`);
+  } finally {
+    window.webContents.removeListener("preload-error", recordPreloadError);
+  }
+}
+
 export async function runElectronSmoke(
   window: BrowserWindow,
   projectDirectory: string,
