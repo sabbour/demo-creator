@@ -242,6 +242,17 @@ substitute a click. It declares that field and its input in the manifest.
 Use `kind: "type"` for a typing action; `input.type` is `string`, `number`,
 or `boolean`. Start mapping from `initialScreenId`, then check all reachable
 screens, interactions and destinations as one continuous path in Story order.
+For an explicit action mapping, use that exact reachable interaction. For
+an unmapped navigation cue, use both narration and action summaries. Match
+whole words in screen IDs and control targets, ignoring articles and
+punctuation; prefer the most specific named destination, then a matching
+control when no destination is named. If several controls share the selected
+destination, prefer the control that matches the cue most closely and retain
+manifest order for ties. A named destination must be reachable from the
+current screen; a weaker match or a later typing cue cannot replace it.
+Ordinary clicks retain their existing fallback, and the existing search for
+an implicit writable control remains limited to cases where no navigation
+has already selected a path.
 Before review, enter distinct values in writable controls through the public
 Pack interface and check that each survives rerender. Authors supply meaning, not IDs,
 selectors, coordinates, gestures, or site-specific directions.
@@ -453,6 +464,7 @@ Apply slice. The full acceptance matrix remains **Planned**.
 | Preview isolation holds with the network connected. | With a reachable test server, attempt a request, navigation, and new window from review, preflight, and rehearsal previews. Verify that no request reaches the server, no preview navigates, and no new window opens. Verify the app bridge is absent and the host rejects a message from a different or closed preview instance. Verify that a valid interaction still works. | Planned |
 | Create a demo from an exact applied version. | Apply two versions. Choose the first and confirm. Reopen the Project and verify all four pin fields and an empty draft Story. Repeat after changing the Project revision without changing the selected Prototype. Verify that the stale confirmation writes nothing and asks for fresh review. Repeat with a cancelled review and a removed version; verify neither creates an Edition. | Planned |
 | Written cues generate ordered, typed actions from the pinned catalog. | Use an existing Story and a new Chat prompt in separate runs. Verify review shows cue, screen, target, input and resulting screen; preserve narration and IDs for existing cues. Edit an input and verify it survives Apply, save and reopen. Try an ambiguous cue, stale result and unsupported target; verify a choice or error and no saved change. | Planned |
+| A Prototype goal follows the intended navigation and typing path. | Use a Story whose narration and action summary describe the same destination differently. Reverse competing interactions, add two controls sharing a destination, and remove the intended route while keeping a weaker alternative. Verify the ordered controls, explicit mapping precedence, and rejection of unreachable destinations or typing. | Planned |
 | Replay starts fresh without changing the pin. | Enter a value, navigate, then replay twice; verify the initial screen and empty form return and the reviewed value returns when advanced. Apply a later Prototype revision and verify the Edition still uses the original pin and replay state. | Planned |
 | Rehearsal starts fresh and advances in Story order. | Play a two-screen Story with a shared element ID and an action that changes local state. Verify preflight finishes in a separate instance. Check that rehearsal starts on the initial screen with untouched state. Press Right Arrow through the Story and verify ordered dispatch and correct targets. Press Left Arrow and verify the current step and settled state remain the same. | Planned |
 | An invalid target or input blocks rehearsal. | Try a missing screen, a missing or duplicate target, and a disallowed interaction input. Verify preflight reports the cue and action, does not dispatch the invalid action, and never starts rehearsal. Force a target failure during a rehearsal step and verify the last settled stage remains visible with no audience error. | Planned |
