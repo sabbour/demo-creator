@@ -106,6 +106,7 @@ export function boundedPrototypeStageInput(value: unknown): value is PrototypeSt
 export const prototypeStageDispatchSchemaV1 = z.strictObject({
   interactionId: identifier,
   input: z.custom<PrototypeStageInputV1>(boundedPrototypeStageInput, "Interaction input exceeds the 16 KiB JSON limit.").optional(),
+  preserve: z.boolean().optional(),
 });
 export type PrototypeStageDispatchV1 = z.infer<typeof prototypeStageDispatchSchemaV1>;
 
@@ -118,6 +119,7 @@ const observed = z.strictObject({
 export const prototypeStageSnapshotSchemaV1 = z.strictObject({
   activeScreenId: identifier,
   settled: z.boolean(),
+  visualState: z.string().max(64).optional(),
   observedInteraction: observed.optional(),
   controls: z.array(z.strictObject({
     target: identifier, kind: prototypeInteractionKindSchemaV1, available: z.boolean(),
@@ -160,11 +162,20 @@ export function prototypeStageBridgeSource(manifest: PrototypeInteractionManifes
   return `(()=>{const __name=(target)=>target;(${prototypeStageBridge.toString()})(${JSON.stringify(manifest).replaceAll("<", "\\u003c")});})();`;
 }
 
+export function upgradePrototypeStageBridge(html: string, manifest: Parameters<typeof prototypeStageBridgeSource>[0]): string {
+  return html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (script, attributes: string, source: string) => {
+    if (source.includes("demo-creator:prototype-stage") && source.includes("data-prototype-screen") && source.includes("postMessage")) {
+      return `<script${attributes}>${prototypeStageBridgeSource(manifest)}</script>`;
+    }
+    return script;
+  });
+}
+
 function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSource>[0]): void {
-  type Action = { interactionId: string; input?: unknown };
+  type Action = { interactionId: string; input?: unknown; preserve?: boolean };
   type Snapshot = { activeScreenId: string; settled: boolean; observedInteraction?: {
     interactionId: string; screenId: string; target: string; kind: PrototypeInteractionKindV1;
-  }; controls?: { target: string; kind: PrototypeInteractionKindV1; available: boolean }[] };
+  }; visualState?: string; controls?: { target: string; kind: PrototypeInteractionKindV1; available: boolean }[] };
   let port: MessagePort | undefined;
   let instanceId = "";
   let closed = false;
@@ -179,11 +190,12 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   const fail = (requestId: string | undefined, error: unknown) =>
     send({ type: "error", ...(requestId ? { requestId } : {}), error: error instanceof Error ? error.message : String(error) });
   const marked = (name: string): HTMLElement[] =>
-    Array.from(document.querySelectorAll<HTMLElement>(name === "screen" ? "[data-prototype-screen],[data-screen-id]" : `[data-prototype-${name}]`));
+    Array.from(document.querySelectorAll<HTMLElement>(name === "screen" ? "[data-prototype-screen],[data-screen-id]" : `[data-prototype-${name}]`))
+      .filter((element) => !element.closest("[data-prototype-transaction]"));
   const attr = (element: HTMLElement, name: string): string | null =>
     element.getAttribute(`data-prototype-${name}`) ??
       (name === "screen" ? element.getAttribute("data-screen-id") : null);
-  const visible = (element: HTMLElement): boolean => Boolean(element.getClientRects().length);
+  const visible = (element: Element): boolean => Boolean(element.getClientRects().length);
   const current = (): string => {
     const elements = marked("screen").filter(visible);
     const matches = elements.filter((element) => manifest.screens.some((screen) => screen.screenId === attr(element, "screen")));
@@ -198,11 +210,38 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     if (elements.length) throw new Error("The preview has an unknown active screen.");
     throw new Error("The preview has no marked active screen.");
   };
+  const visualState = (screenId: string): string => {
+    const root = marked("screen").filter(visible).find((element) => attr(element, "screen") === screenId);
+    if (!root) return "";
+    const entries: string[] = [];
+    const visit = (element: Element) => {
+      if (!visible(element)) return;
+      const style = getComputedStyle(element);
+      if (style.visibility === "hidden" || style.display === "none") return;
+      const field = element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+      const ownText = Array.from(element.childNodes).filter((item) => item.nodeType === Node.TEXT_NODE)
+        .map((item) => item.textContent?.trim()).filter(Boolean).join(" ");
+      const rect = element.getBoundingClientRect();
+      entries.push(JSON.stringify([ownText,
+        "value" in field ? field.value : "", field instanceof HTMLInputElement ? field.checked : false,
+        element.getAttribute("aria-expanded"), element.getAttribute("aria-selected"), element.getAttribute("aria-hidden"),
+        style.opacity, style.transform, style.color, style.backgroundColor, style.fill, style.stroke,
+        element.getAttribute("d"), element.getAttribute("points"), element.getAttribute("width"), element.getAttribute("height"),
+        element.scrollTop, element.scrollLeft, rect.x, rect.y, rect.width, rect.height]));
+      for (const child of Array.from(element.children)) visit(child);
+    };
+    visit(root);
+    let hash = 2166136261;
+    const text = entries.join("|");
+    for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
+    return `${(hash >>> 0).toString(16)}:${text.length}`;
+  };
   const snapshot = (): Snapshot => {
     const activeScreenId = current();
     const controls = manifest.screens.find((screen) => screen.screenId === activeScreenId)?.controls ?? [];
     return {
-      activeScreenId, settled: true, ...(observed ? { observedInteraction: observed } : {}),
+      activeScreenId, settled: true, visualState: visualState(activeScreenId),
+      ...(observed ? { observedInteraction: observed } : {}),
       controls: controls.map((control) => {
         try {
           const element = target(activeScreenId, control.target, control.kind);
@@ -224,11 +263,11 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     return `${current()}|${root?.innerHTML ?? ""}|${JSON.stringify(fields)}`;
   };
   const wait = async (destination?: string): Promise<void> => {
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + 9000;
     let previous = "";
     let stable = 0;
     while (Date.now() < deadline) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40))));
+      await new Promise<void>((resolve) => setTimeout(resolve, 40));
       if (destination && current() !== destination) { stable = 0; continue; }
       const next = stableState();
       stable = next === previous ? stable + 1 : 0;
@@ -321,6 +360,57 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   const note = (interaction: ReturnType<typeof validate>) => {
     observed = { interactionId: interaction.interactionId, screenId: interaction.screenId, target: interaction.target, kind: interaction.kind };
   };
+  const capture = (preserve: boolean) => {
+    const root = document.getElementById("root");
+    if (!root) return { show: () => undefined, restore: () => undefined, remove: () => undefined };
+    const html = root.innerHTML;
+    const children = Array.from(root.childNodes);
+    const fields = Array.from(root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select"))
+      .map((field) => ({ value: field.value, checked: field instanceof HTMLInputElement ? field.checked : false }));
+    const scroll = Array.from(root.querySelectorAll("*")).map((element) => ({ element, top: element.scrollTop, left: element.scrollLeft }));
+    let overlay: HTMLElement | undefined;
+    const copyFields = (source: Element, target: Element) => {
+      const from = Array.from(source.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select"));
+      const to = Array.from(target.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select"));
+      for (const [index, field] of from.entries()) {
+        const element = to[index];
+        if (element) { element.value = field.value; if (element instanceof HTMLInputElement && field instanceof HTMLInputElement) element.checked = field.checked; }
+      }
+      const oldScroll = Array.from(source.querySelectorAll("*"));
+      const newScroll = Array.from(target.querySelectorAll("*"));
+      for (const [index, element] of oldScroll.entries()) {
+        const item = newScroll[index];
+        if (item) { item.scrollTop = element.scrollTop; item.scrollLeft = element.scrollLeft; }
+      }
+    };
+    return {
+      show: () => {
+        if (!preserve) return;
+        overlay = root.cloneNode(true) as HTMLElement;
+        overlay.removeAttribute("id");
+        overlay.setAttribute("data-prototype-transaction", "");
+        overlay.setAttribute("aria-hidden", "true");
+        overlay.style.position = "fixed"; overlay.style.inset = "0"; overlay.style.zIndex = "2147483647";
+        overlay.style.pointerEvents = "none"; overlay.style.overflow = "hidden";
+        overlay.style.background = getComputedStyle(document.body).backgroundColor;
+        root.after(overlay);
+        copyFields(root, overlay);
+      },
+      restore: () => {
+        if (root.innerHTML !== html) root.replaceChildren(...children);
+        const next = Array.from(root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select"));
+        for (const [index, field] of fields.entries()) {
+          const element = next[index];
+          if (element) {
+            element.value = field.value;
+            if (element instanceof HTMLInputElement) element.checked = field.checked;
+          }
+        }
+        for (const item of scroll) { if (item.element.isConnected) { item.element.scrollTop = item.top; item.element.scrollLeft = item.left; } }
+      },
+      remove: () => overlay?.remove(),
+    };
+  };
   const observe = (event: Event) => {
     if (dispatching) return;
     const element = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-prototype-target]") : null;
@@ -341,8 +431,10 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   const dispatch = async (action: Action) => {
     const interaction = validate(action);
     const element = target(interaction.screenId, interaction.target, interaction.kind);
+    const transaction = capture(Boolean(action.preserve));
     dispatching = true;
     try {
+      transaction.show();
       perform(element, interaction.kind, action.input);
       if (interaction.kind === "hold") await new Promise((resolve) => setTimeout(resolve, 160));
       await wait(interaction.destinationScreenId);
@@ -350,9 +442,16 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
       if (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) {
         throw new Error(`Interaction did not reach screen "${interaction.destinationScreenId}".`);
       }
+      if (!interaction.destinationScreenId && result.activeScreenId !== interaction.screenId) {
+        throw new Error(`The action unexpectedly changed screen to "${result.activeScreenId}".`);
+      }
       note(interaction);
       return snapshot();
+    } catch (error) {
+      transaction.restore();
+      throw error;
     } finally {
+      transaction.remove();
       dispatching = false;
     }
   };
@@ -393,8 +492,9 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
       } else if (data.type === "dispatch" && validId(data.requestId) &&
           Object.keys(data).every((key) => ["type", "instanceId", "requestId", "action"].includes(key)) &&
           data.action && typeof data.action === "object" && !Array.isArray(data.action) &&
-          Object.keys(data.action).every((key) => ["interactionId", "input"].includes(key)) &&
+          Object.keys(data.action).every((key) => ["interactionId", "input", "preserve"].includes(key)) &&
           validId(data.action.interactionId) &&
+          (!("preserve" in data.action) || typeof data.action.preserve === "boolean") &&
           (!("input" in data.action) || data.action.input === undefined || boundedInput(data.action.input))) {
         void dispatch(data.action).then((snapshot) => send({ type: "result", requestId: data.requestId, snapshot }))
           .catch((error) => fail(data.requestId, error));
