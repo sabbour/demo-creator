@@ -729,7 +729,7 @@ function renderOverview(
   if (items.length) page.append(element("h3", "", "Review queue"), queue);
 
   const captures = model.snapshot.selectedEvidence.filter((receipt) =>
-    receipt.representation === "screenshot" && (receipt.autoMask !== undefined || receipt.review === "pending"));
+    receipt.representation === "screenshot");
   if (captures.length) {
     const capturesHeading = element("div", "component-pack-section-heading");
     capturesHeading.append(element("h3", "", "Agent captures"));

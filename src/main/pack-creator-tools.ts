@@ -17,6 +17,7 @@ export interface PackEvidenceContentV1 {
 
 export interface PackCreatorEvidenceReader {
   read(receipt: PackEvidenceReceiptV1, signal?: AbortSignal): Promise<PackEvidenceContentV1>;
+  peek?(receipt: PackEvidenceReceiptV1): PackEvidenceContentV1 | undefined;
 }
 
 export interface PreparedPackEvidenceV1 {
