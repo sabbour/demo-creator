@@ -3876,6 +3876,59 @@ export async function runElectronRecentErrorSmoke(
     "Create must not overwrite malformed recent-list bytes.");
 }
 
+export async function runDemoEditorSmoke(window: BrowserWindow, directory: string): Promise<void> {
+  await waitFor(window, 'document.querySelector(".sidebar-project-list")', "Project sidebar");
+  await clickSelector(window, '[aria-label="Open Recent A chat and Canvas"]');
+  await waitFor(window, 'document.querySelector("#project-label")?.textContent === "D2 fixture"', "D2 Project");
+  await clickSelector(window, ".project-prototype-card button");
+  await waitFor(window, 'document.querySelector(".demo-creation[data-surface=canvas]")', "Create demo confirmation");
+  await waitFor(window, 'document.querySelector(".demo-creation[data-surface=chat]")', "Project Chat confirmation");
+  await evaluate(window, `
+    const name = document.querySelector('.demo-creation[data-surface=canvas] input[aria-label="New Edition name"]');
+    name.value = "D2 created"; name.dispatchEvent(new Event("input", { bubbles: true }));
+    const source = document.querySelector('.demo-creation[data-surface=canvas] select[aria-label="Source Story"]');
+    source.value = "source"; source.dispatchEvent(new Event("change", { bubbles: true })); return true;
+  `);
+  assert.equal(await evaluate(window, `
+    return document.querySelector('.demo-creation[data-surface=chat] input[aria-label="New Edition name"]').value;
+  `), "D2 created");
+  await evaluate(window, `
+    [...document.querySelectorAll('.demo-creation[data-surface=canvas] button')]
+      .find((item) => item.textContent.trim() === "Create demo").click(); return true;
+  `);
+  await waitFor(window, 'document.querySelector("#edition-title")?.value === "D2 created"', "created Edition");
+  await waitFor(window, 'document.querySelector(".demo-stage-preview")?.src.startsWith("prototype-stage://preview/")', "applied stage URL");
+  const deadline = Date.now() + 10_000;
+  let title = "";
+  while (Date.now() < deadline && title !== "Home") {
+    const frame = window.webContents.mainFrame.frames.find((item) => item.url.startsWith("prototype-stage://preview/"));
+    if (frame) title = String(await frame.executeJavaScript('document.querySelector("h1")?.textContent ?? ""'));
+    if (title !== "Home") await delay(50);
+  }
+  assert.equal(title, "Home", "The applied preview must use the real S1/S2 stage protocol.");
+  const saved = await readProject(path.join(directory, "demo.yaml"));
+  assert.equal(saved.editions.find((edition) => edition.id === "source")?.story.cues[0]?.narration, "Original narration.");
+  assert.equal(saved.editions.find((edition) => edition.name === "D2 created")?.story.cues[0]?.id, "cue");
+  await evaluate(window, `
+    const screen = document.querySelector('select[aria-label="Screen for cue 1"]');
+    screen.value = "home"; screen.dispatchEvent(new Event("change", { bubbles: true })); return true;
+  `);
+  await clickSelector(window, '[aria-label="Edit action 1 in cue 1"]');
+  await evaluate(window, `
+    const select = document.querySelector('select[aria-label="Interaction for action 1 in cue 1"]');
+    select.value = "name"; select.dispatchEvent(new Event("change", { bubbles: true })); return true;
+  `);
+  await evaluate(window, `
+    const input = document.querySelector('input[aria-label="Interaction input for action 1 in cue 1"]');
+    input.value = "Authored"; input.dispatchEvent(new Event("input", { bubbles: true })); return true;
+  `);
+  await evaluate(window, `
+    [...document.querySelectorAll("button")].find((item) => item.textContent.trim() === "Save action").click(); return true;
+  `);
+  await waitFor(window, '[...document.querySelectorAll(".action-target")].some((item) => item.textContent.includes("Authored"))', "saved action input");
+  console.log("[electron-smoke] D2 creation, source preservation, and real applied stage passed");
+}
+
 async function evaluate<T>(window: BrowserWindow, body: string): Promise<T> {
   try {
     return await window.webContents.executeJavaScript(`(() => { ${body} })()`, true) as T;
