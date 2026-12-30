@@ -328,3 +328,76 @@ test("goal path treats punctuation and camel case as boundaries without matching
   partial.interactions = partial.interactions.map((item) => item.screenId === "entryForm" ? { ...item, screenId: "entry-formal" } : item);
   assert.match(prototypeGoalPath(story, partial).problem!, /Cue 4.*reachable transition/u);
 });
+
+test("directed goal clicks ignore local controls and recognize navigation inflections", () => {
+  const manifest: DemoManifest = { schemaVersion: 1, initialScreenId: "home", screens: [
+    { screenId: "home", controls: [{ target: "open-list", kind: "click" }, { target: "return-to-list", kind: "click" }] },
+    { screenId: "catalog", controls: [] },
+  ], interactions: [
+    { interactionId: "local", screenId: "home", target: "open-list", kind: "click" },
+    { interactionId: "return", screenId: "home", target: "return-to-list", kind: "click", destinationScreenId: "catalog" },
+  ] };
+  const story: Story = { cues: [{ id: "1", narration: "Return to the list.", actions: [] }] };
+  assert.equal(prototypeGoalPath(story, manifest).interactions[0]?.interactionId, "return");
+  const visit: Story = { cues: [{ id: "1", narration: "Visit catalog.", actions: [] }] };
+  assert.equal(prototypeGoalPath(visit, manifest).interactions[0]?.interactionId, "return");
+  const disconnected = { ...manifest, interactions: manifest.interactions.filter((item) => item.interactionId !== "return") };
+  assert.match(prototypeGoalPath(visit, disconnected).problem!, /Cue 1.*reachable transition.*catalog/u);
+  const inflected: Story = { cues: [{ id: "1", narration: "Continue.", actions: [
+    { id: "action", kind: "click", summary: "The user returns to catalog." },
+  ] }] };
+  assert.equal(prototypeGoalPath(inflected, manifest).interactions[0]?.interactionId, "return");
+});
+
+test("goal matching preserves distinguishing destination words and control names", () => {
+  const manifest: DemoManifest = { schemaVersion: 1, initialScreenId: "home", screens: [
+    { screenId: "home", controls: [{ target: "open-settings", kind: "click" }, { target: "next", kind: "click" },
+      { target: "cancel", kind: "click" }, { target: "back", kind: "click" }] },
+    { screenId: "settings", controls: [] }, { screenId: "user-settings", controls: [] },
+  ], interactions: [
+    { interactionId: "settings", screenId: "home", target: "open-settings", kind: "click", destinationScreenId: "settings" },
+    { interactionId: "cancel", screenId: "home", target: "cancel", kind: "click" },
+    { interactionId: "next", screenId: "home", target: "next", kind: "click" },
+    { interactionId: "back", screenId: "home", target: "back", kind: "click", destinationScreenId: "settings" },
+  ] };
+  const cue = (narration: string): Story => ({ cues: [{ id: "1", narration, actions: [] }] });
+  assert.match(prototypeGoalPath(cue("Open user settings."), manifest).problem!, /Cue 1.*reachable transition.*user-settings/u);
+  assert.equal(prototypeGoalPath(cue("Click Next."), manifest).interactions[0]?.interactionId, "next");
+  assert.equal(prototypeGoalPath(cue("Click Back."), manifest).interactions[0]?.interactionId, "back");
+});
+
+test("explicit goal mappings retain their declared kind and invalid mappings do not fall back", () => {
+  const manifest: DemoManifest = { schemaVersion: 1, initialScreenId: "home", screens: [
+    { screenId: "home", controls: [{ target: "open-list", kind: "click" }, { target: "other", kind: "click" }] },
+    { screenId: "list", controls: [] },
+  ], interactions: [
+    { interactionId: "other", screenId: "home", target: "other", kind: "click", destinationScreenId: "list" },
+    { interactionId: "open-list", screenId: "home", target: "open-list", kind: "click", destinationScreenId: "list" },
+  ] };
+  const story: Story = { cues: [{ id: "1", narration: "Continue.", actions: [
+    { id: "action", kind: "click", summary: "Select the list.", target: "open-list",
+      prototypeInteraction: { interactionId: "open-list" } },
+  ] }] };
+  assert.equal(prototypeGoalPath(story, manifest).interactions[0]?.interactionId, "open-list");
+  story.cues[0]!.narration = "Select the list.";
+  assert.equal(prototypeGoalPath(story, manifest).interactions[0]?.interactionId, "open-list");
+  const invalid = structuredClone(story);
+  invalid.cues[0]!.actions[0]!.prototypeInteraction = { interactionId: "missing" };
+  assert.match(prototypeGoalPath(invalid, manifest).problem!, /Cue 1.*reachable/u);
+});
+
+test("a control named in a click summary does not override the destination named in navigation", () => {
+  const manifest: DemoManifest = { schemaVersion: 1, initialScreenId: "home", screens: [
+    { screenId: "home", controls: [{ target: "advanced", kind: "click" }, { target: "billing-settings", kind: "click" }] },
+    { screenId: "billing", controls: [] }, { screenId: "billing-settings", controls: [] },
+  ], interactions: [
+    { interactionId: "advanced", screenId: "home", target: "advanced", kind: "click", destinationScreenId: "billing-settings" },
+    { interactionId: "billing-settings", screenId: "home", target: "billing-settings", kind: "click", destinationScreenId: "billing" },
+  ] };
+  const story: Story = { cues: [{ id: "1", narration: "Open billing.", actions: [
+    { id: "action", kind: "click", summary: "Click the Billing Settings button." },
+  ] }] };
+  assert.equal(prototypeGoalPath(story, manifest).interactions[0]?.interactionId, "billing-settings");
+  story.cues[0]!.actions[0]!.summary = "Open the billing button.";
+  assert.equal(prototypeGoalPath(story, manifest).interactions[0]?.interactionId, "billing-settings");
+});
