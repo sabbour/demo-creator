@@ -116,17 +116,20 @@ Story and controls the order of its actions. See
 [ADR 0050](../architecture/decisions/0050-pin-prototype-preview-for-demos.md).
 
 **Save and pin the preview.** The offline preview includes a versioned
-manifest of its initial screen, stable screen and element IDs, and declared
+manifest of its initial screen, stable screen and control IDs, and declared
 interactions. Use `schemaVersion: 1`, `initialScreenId`, ordered `screens`,
-and `interactions`. Each screen has a unique `screenId` and `elements`;
-each element has a `target` ID unique within that screen. Each interaction
-has a unique `interactionId`, `screenId`, `target`, `kind` (an existing
-`PlannedAction` kind), optional `inputSchema`, and optional
-`destinationScreenId`. Use JSON Schema to declare accepted input values;
-omit `inputSchema` when the interaction accepts no input. The target and
-destination must exist on their declared screens. A screen-changing
+and `interactions`. Each screen has a unique `screenId` and `controls`;
+each control has `target` (unique within that screen) and `kind`.
+Each interaction has `interactionId` (unique within its `screenId`),
+`screenId`, `target`, `kind` (an existing `PlannedAction` kind), optional
+`input`, and optional `destinationScreenId`. The optional `input` declares
+`type` (`string`, `number`, or `boolean`), optional `required`, and optional
+`enum` of values of that type. Omit `input` when the interaction accepts no
+input. Use this bounded descriptor; do not add a general schema interpreter.
+The target and destination must exist on their declared screens. A screen-changing
 interaction declares its destination; an interaction that keeps the current
-screen omits it. Main checks the manifest and the preview's
+screen omits it. The manifest is independent of Project data. Main checks
+the manifest and the preview's
 control interface before review. Main computes the candidate review digest
 after the build. Include the existing candidate inputs and SHA-256 hashes
 of the exact preview and manifest bytes in that digest; include the exact
@@ -177,18 +180,18 @@ instances. Close the channel with the instance.
 the screen that must be visible when the cue starts. A copied or new draft
 cue can omit it while unresolved; every cue needs a valid screen before
 review or rehearsal. A targeted planned action uses `target` for the
-element ID within that screen and
+control ID within that screen and
 `prototypeInteraction` for the declared interaction ID and any
 schema-checked input. A `hold` needs neither an element nor an interaction.
 The action stores `prototypeInteraction: {interactionId, input?}`; an
 action without a target must not store it, and a targeted action requires
 it for execution. `input` is preserved as supplied when allowed by the
-schema, including `0`, `false`, and an allowed empty string. A missing
+descriptor, including `0`, `false`, and an allowed empty string. A missing
 required input or an invalid value is rejected. Use IDs from the pinned
 manifest for authoring choices. Main checks the cue's
-screen, the action kind, the element, and the interaction and its input
-against that manifest. The same element ID on two screens refers to two
-different targets. A screen-changing interaction ends its cue; the next cue
+screen, the action kind, the control, and the interaction and its input
+against that manifest. The same control ID or interaction ID on two
+screens refers to two different controls or interactions. A screen-changing interaction ends its cue; the next cue
 starts on the resulting screen. Start the first cue at the preview's initial
 screen. A cue does not navigate by naming a screen.
 
@@ -196,7 +199,7 @@ screen. A cue does not navigate by naming a screen.
 the selected Story's cues or a new prompt. The author reviews a proposed
 ordered action sequence: each row shows cue, starting screen, target,
 input, and resulting screen. The model receives the exact pinned manifest's
-allowed catalog and typed input rules, not the live page or arbitrary
+allowed catalog and bounded input rules, not the live page or arbitrary
 selectors. For an existing Story, preserve narration, cue order, and cue
 IDs within that Story; preserve existing action IDs when an intent maps
 to an action. Old action descriptions are intent, not executable commands.
