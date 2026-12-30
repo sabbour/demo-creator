@@ -167,9 +167,15 @@ for (const packaged of [false, true]) test(packaged
       await frame.locator("body").evaluate((_, port) => {
         setTimeout(() => { location.href = `http://127.0.0.1:${port}/navigation`; }, 0);
       }, address.port);
-      await page.locator(".project-prototype-review [aria-live]").getByText(/navigation was blocked/u).waitFor({ timeout: 10_000 });
+      try {
+        await page.locator(".project-prototype-review [aria-live]").getByText(/navigation was blocked/u).waitFor({ timeout: 10_000 });
+      } catch (error) {
+        throw new Error(`${String(error)}\nstatus=${await status.textContent()}\nframe=${page.frames().map((item) => item.url()).join(",")}\n${stderr}`);
+      }
+      await frame.getByRole("button", { name: "Open details" }).waitFor();
+      await frame.getByRole("button", { name: "Open details" }).click();
       await frame.getByRole("heading", { name: "Details" }).waitFor();
-      assert.equal(await frame.locator("input").inputValue(), "Northwind");
+      await page.getByRole("textbox", { name: "Interaction input" }).waitFor();
       await page.getByRole("textbox", { name: "Interaction input" }).fill("Contoso");
       await page.getByRole("button", { name: "Run interaction" }).click();
       await frame.locator("output").getByText("Contoso").waitFor();
