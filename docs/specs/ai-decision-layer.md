@@ -4,8 +4,8 @@
 
 This specification is for contributors who design Demo Creator's AI layer. It
 defines which model does which job, how confidence controls autonomy, the
-decision catalog, author preference memory, and citations. Nothing in this
-document is implemented. The choice of this split is recorded in
+decision catalog, author preference memory, and citations. The split is
+recorded in
 [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),
 and the rule that deterministic checks win is recorded in
 [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md).
@@ -22,9 +22,11 @@ Asking the author for every call is too slow.
 Goals:
 
 1. LLMs generate open-ended content.
-2. Microsoft-Decision-1 makes every closed-ended call and returns a
-   probability per option.
-3. Confidence decides whether the app acts, asks the author, or blocks.
+2. Microsoft-Decision-1 is the native provider for closed-ended calls and
+   returns a probability per option.
+3. Decision-1 confidence guides whether the app acts, asks the author, or
+   blocks. Pack Browser custom scores rank suggestions under the existing
+   permission rules.
 4. Deterministic checks always decide measurable facts. Models explain
    results and propose fixes.
 5. Every factual claim in a demo links its source or is flagged.
@@ -48,9 +50,19 @@ Requirement IDs use the prefix `AI`.
   components (through the [pack builder](./product-packs.md#pack-builder)),
   explanations of gate failures, fix proposals, and the chat agent's replies
   and change sets (see [Chat and agent UI](./chat-and-agent-ui.md)).
-- **AI-2:** Microsoft-Decision-1 makes every closed-ended call listed in the
-  [decision catalog](#decision-catalog). No other model makes these calls in
-  normal operation.
+- **AI-2:** Microsoft-Decision-1 is the native provider for closed-ended
+  calls in the [decision catalog](#decision-catalog). For Pack Browser
+  work, the author can explicitly select an OpenAI-compatible Decision
+  provider instead. The
+  [Pack Browser driver contract](./chat-and-agent-ui.md#custom-models-and-the-pack-browser-driver--proposed)
+  defines that override, including the adapter and approval rules. The
+  custom provider's scores rank the known options. A unique top score
+  selects a suggestion. A top-score tie, malformed reply, or endpoint error
+  stops the step and returns the reason and latest authorized evidence to
+  the main model. Custom scores grant no permission. With **Allow all** off,
+  the existing host prompt requires the author's explicit approval before
+  model-selected Browser input. The deterministic checks apply in both
+  modes. Other catalog calls retain the native provider.
 - **AI-3:** Microsoft-Decision-1 is a Microsoft decision model available in
   Microsoft Foundry. Microsoft describes it as
   post-trained from Qwen3.5-9B for single-pass decision scoring. Given a fixed
@@ -175,18 +187,22 @@ performance. It is not a permanent allowlist or a tier mapping.
 
 ### Decision request contract
 
-- **AI-6:** Each decision sends a `state` and one or more typed questions to
-  the deployment's decision endpoint, as described on
+AI-6 through AI-13 apply to Microsoft-Decision-1: its native protocol,
+decision records, and confidence bands. For OpenAI-compatible
+Pack Browser decisions, use the [custom adapter contract](./chat-and-agent-ui.md#custom-models-and-the-pack-browser-driver--proposed).
+
+- **AI-6:** Each Decision-1 call sends a `state` and one or more typed
+  questions to the deployment's decision endpoint, as described on
   [Microsoft Learn](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision).
   Each question has a name, a type, instructions, and criteria that describe
   every option.
 - **AI-7:** The app redacts state before sending it, using the same rules as
   the [live capture browser](./live-capture-browser.md#safety). State never
   contains tokens or keys.
-- **AI-8:** The app stores a decision record for every call: catalog entry ID,
-  hash of the state, questions, returned probabilities, confidence band,
-  outcome, and who acted (app or author). The author can view the record from
-  the item it affected.
+- **AI-8:** The app stores a decision record for every Decision-1 call:
+  catalog entry ID, hash of the state, questions, returned probabilities,
+  confidence band, outcome, and who acted (app or author). The author can
+  view the record from the item it affected.
 
 ### Confidence-based autonomy
 
@@ -206,7 +222,7 @@ performance. It is not a permanent allowlist or a tier mapping.
     Nothing changes until the author picks an option.
   - **Low** (confidence < `ask`): the app blocks the dependent step and applies
     the entry's fallback.
-- **AI-12:** If the decision endpoint fails or times out, the app treats the
+- **AI-12:** If the Decision-1 endpoint fails or times out, the app treats the
   call as low confidence and applies the fallback. It never treats a failed
   call as approval.
 - **AI-13:** Before a catalog entry can auto-act, its thresholds must be
@@ -292,7 +308,9 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 
 - An unavailable LLM blocks only generation. The author can still edit, run
   deterministic checks, and render.
-- An unavailable decision endpoint sends every decision to its fallback.
+- An unavailable Decision-1 endpoint sends each native decision to its
+  catalog fallback. The [Pack Browser driver contract](./chat-and-agent-ui.md#custom-models-and-the-pack-browser-driver--proposed)
+  defines recovery for custom connections.
 - If a decision's option set changes while the decision waits in the inbox,
   the app discards the decision and asks again.
 - If the author rejects an auto-acted decision, the app reverts the change and
@@ -302,8 +320,9 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| A decision at or above `autoAct` acts without the inbox; one between `ask` and `autoAct` appears in the inbox with two or three options; one below `ask` applies the fallback. | Unit test with stubbed probabilities at each boundary. | Planned |
-| A timeout or HTTP error applies the fallback and never approves an action. | Unit test with a failing stub endpoint. | Planned |
+| A Decision-1 result at or above `autoAct` acts without the inbox; one from `ask` up to but below `autoAct` appears in the inbox with two or three options; one below `ask` applies the fallback. | Unit test with stubbed probabilities at each boundary. | Planned |
+| A Decision-1 timeout or HTTP error applies the fallback and never approves an action. | Unit test with a failing stub endpoint. | Planned |
+| Custom scores stay out of Decision-1 records and confidence bands (AI-2, AI-6 through AI-13). | Return a custom score of `1` with **Allow all** off. Expect the existing host approval and no Decision-1 record, confidence band, or auto-act decision. See the [Pack Browser acceptance criteria](./chat-and-agent-ui.md#custom-models-and-browser-driver-acceptance). | Planned |
 | DEC-11 returns mutate, or a confidence below `autoAct`, and the action doesn't run without approval. | Integration test against a recorded capture session. | Planned |
 | Shuffling and paraphrasing options doesn't change the outcome on the labeled set. | Evaluation run on labeled Demo Creator decisions, comparing outcomes before and after perturbation. | Planned |
 | A deterministic gate failure overrides a "ready" release decision. | Unit test with a failing timing gate and a stubbed ready decision. | Planned |
@@ -315,10 +334,10 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 
 ## Rollout and compatibility
 
-All catalog entries start with auto-act disabled (AI-13). The team enables
-auto-act per entry after validating thresholds on labeled examples. Changing a
-threshold applies only to new decisions; existing decision records keep the
-thresholds used at the time.
+All Decision-1 catalog entries start with auto-act disabled (AI-13). The
+team enables auto-act per entry after validating thresholds on labeled
+examples. Changing a threshold applies to new Decision-1 calls. Existing
+Decision-1 records keep the thresholds used at the time.
 
 ## Open questions and decisions
 

@@ -12,10 +12,11 @@ account quota must still work. Each session needs only the selected destination.
 
 [Interview Coach](https://github.com/sabbour/interview-coach) separates
 endpoint and deployment settings from saved keys. It shows key status and
-tests the connection with synthetic data. Reuse that interaction. Store
-metadata in Demo Creator's main-process settings store instead of the renderer,
-and use Electron `safeStorage` instead of Interview Coach's Windows Credential
-Manager helper.
+tests the connection with synthetic data. Maintain the existing host-owned
+Settings controls for those operations. Chat and Canvas guide the workflow
+under [CHAT-69](../../specs/chat-and-agent-ui.md#product-wide-interaction-contract--accepted).
+Keep secret input outside model context. Store metadata in Demo Creator's
+main-process settings store and keep Electron `safeStorage` for secrets.
 
 ## Options considered
 
@@ -38,10 +39,33 @@ Map stable endpoint and model IDs to `providerName/id`. Pass the selected
 endpoint and model entry, not the rest of the catalog. Set `wireModel` to the
 service model or deployment ID. The SDK provider types are `openai`, `azure`,
 and `anthropic`. Set `wireApi` to `responses` or `completions` where supported.
-Main supplies the saved API key or an Entra token through `bearerTokenProvider`
-for a supported endpoint. Child tasks that share the session do not add
+Main supplies the upstream API key or Entra token for supported hosted
+providers. An OpenAI-compatible endpoint receives a bearer API key when
+configured. Child tasks that share the session do not add
 unselected endpoints. A resumed session checks its original destination and
 model before it sends work.
+
+### OpenAI-compatible transport
+
+Remove the trailing slash from the normalized base URL. Append
+`/chat/completions` for Chat Completions or `/responses` for Responses.
+Preserve saved Azure endpoints' effective routes and authentication,
+including routes from non-root base URLs. For a new Azure Responses
+configuration, resolve a resource-root URL to `/openai/v1/responses`.
+Resolve saved `openai` and `azure` entries with no `wireApi` as
+`completions`, the bundled runtime default. Test and live dispatch use the
+same route resolver and selected service model or deployment ID.
+
+For a bounded, non-streaming Test or custom Decision call, send
+`model`, `messages`, `max_tokens`, and `stream: false` for Chat Completions.
+For Responses, send `model`, `instructions`, `input`,
+`max_output_tokens`, and `store: false`. For a custom Decision call, ask
+for JSON. For Chat Completions, set the JSON response format.
+Require a text answer with a normal stop for Chat Completions or a
+completed response with output text for Responses. Reject truncated
+output, provider error envelopes, and replies larger than 1 MiB for
+these bounded calls. Chat and generation retain SDK session behaviors
+such as streaming and tool calls.
 
 ### SDK model mapping
 
@@ -83,6 +107,30 @@ certificate, and sends credentials only over that connection. Revoke the
 local credential at session end. Never expose a general-purpose proxy or
 permit the SDK to fall back to a direct connection.
 
+Use the existing authenticated Main relay for SDK calls to OpenAI-compatible
+endpoints, including connections without upstream authentication. Main adds
+the upstream key and custom header values when the credential binding
+matches the role, stable endpoint ID, normalized base destination, provider
+type, authentication method, API format, and effective request route. Main
+never forwards the relay credential upstream. The direct Decision client
+uses the same destination validation and secret lookup.
+
+The legacy save committed metadata before resetting the key. After an
+interruption, an endpoint ID and its current metadata can match while the
+key still belongs to the old destination. Require key re-entry when a
+legacy key lacks a durable destination binding. Preserve endpoint metadata
+and selections under the
+[migration rules](../../specs/chat-and-agent-ui.md#custom-models-and-browser-driver-rollout).
+
+Validate custom headers in Main before Save, Test, or dispatch. Accept up
+to 16 headers, with names up to 64 bytes, values up to 4 KiB, and a total
+of 16 KiB for names and values. Use HTTP token syntax for names and reject
+control characters in values. Compare names case-insensitively. Reject
+duplicates and headers owned by the transport or provider adapter,
+including host and forwarding headers, authorization and provider key
+headers, content type and length, transfer encoding, connection and
+upgrade headers, and cookies. The transport supplies these fields.
+
 ## Consequences
 
 - One picker and one agent runtime serve both sources. Main owns destination
@@ -94,8 +142,9 @@ permit the SDK to fall back to a direct connection.
   outbound request uses `wireModel`. Test a changing DNS answer at initial
   connection and reconnect; the private destination receives no secrets or
   request data. Keep the existing Copilot path if compatibility fails.
-- Decision-1 uses a different protocol and stays out of the generative model
-  catalog.
+- The native Decision-1 protocol stays out of the generative model catalog.
+  Custom Decision connections reuse the compatible transport with separate
+  credentials and the [bounded Decision adapter](./0048-use-decision-model-in-pack-browser-tool.md).
 
 ## Related decisions
 
