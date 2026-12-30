@@ -119,6 +119,7 @@ Each guardrail turns a lesson from earlier hand-built demos into a gate.
 | GATE-G-14 | Reference operations do not write the story | Importing, enriching, linking, refreshing, or removing a reference does not change the story/action hash. Only the explicitly requested, disclosed and author-applied candidate path in PIPE-RESOURCE-9 and PIPE-REF-1 through PIPE-REF-5 may add reference-grounded content, with evidence links. A reference is never an executable cue or action. | Deterministic | Preflight, final, publish |
 | GATE-G-15 | One capture at a time | A capture starts only after it acquires the machine-wide capture slot. | Deterministic | Draft, final |
 | GATE-G-17 | Separate editions | A build reads and writes only its own edition's files, its film names contain its edition ID, and a deploy carries other editions over byte-identical. | Deterministic | Final, publish |
+| GATE-G-18 | Isolated rehearsal motion | Audience dispatch has a real, stable, unobstructed target; one click follows a visible press and release; progressive typing settles to the reviewed value. Pointer motion alone cannot advance a step. Preflight and audience use the same target checks, and deadline cancellation prevents further activation. | Deterministic | Preflight, final, publish |
 
 ### Production evidence and output profiles (Proposed)
 
@@ -189,6 +190,7 @@ per-action approval boundaries still apply.
 | The 4K 16:9 50 fps example has 1500 native frames for 30.000 s and current layout/audio/timing evidence. | Probe and decode a profile fixture, inspect capture indices/PTS/asset hashes and seed a missing frame, shifted audio, unsupported viewport and stale fidelity result. Each fails. | Planned |
 | An object visible before its creation step or a reordered actual transition fails cross-mode continuity. | Mutate the real compiled fixture/reducer, drive play/record/stage and compare checkpoint state/actual traces. Comparing planned arrays alone is insufficient. | Planned |
 | An altered Pack/reference/cache artifact or stale approval/gate binding fails production lock validation. | Mutate each input/output hash after acceptance, then preflight/final/publish; assert named failures and preserved last-good outputs. | Planned |
+| An obstructed or late target cannot activate, and typing cannot exceed the action deadline. | Exercise isolated Electron playback with target movement, obstruction, long Unicode input and cancellation; inspect rendered frames and activation counts. | Planned |
 
 ## Rollout and compatibility
 

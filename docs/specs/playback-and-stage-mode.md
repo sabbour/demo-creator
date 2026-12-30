@@ -151,6 +151,26 @@ It does not require timed choreography, narration, recording, or rewind.
   action keeps the last settled screen visible; report the cue and action
   only in the authoring view. No error overlay or author controls appear
   in the audience view. Replay remains available after a failure.
+- **PLAY-38 — Visible generic interactions:** Audience playback resolves a
+  marked control on the active screen, reveals it when needed, and checks
+  that it is enabled, stable and unobstructed before activation. The virtual
+  pointer glides from its last position: 560–1150 ms by distance, 160 ms to
+  settle and 120 ms to press. Release is visible before one real click.
+  Typing focuses the field and writes reviewed text progressively through
+  native input events; the final value must match. Unicode graphemes stay
+  whole and long values are batched within the action deadline. A select
+  shows its options and activates one choice. The host owns presenter keys
+  even while a sandbox field has focus. The pointer, focus styling and
+  automatic target reveal do not count as content changes; an authored scroll
+  does. No coordinates or timing come from the Story.
+- **PLAY-39 — Motion compatibility and cancellation:** The audience enables
+  motion on dispatch; preflight runs the same target checks and interactions
+  without animation. The existing dispatch remains valid without motion.
+  The 10-second action deadline covers approach, typing and settlement;
+  cancellation stops further motion and activation. Replay resets the pointer
+  and field state. The host upgrades old stage bridges without changing the
+  applied preview bytes or hash. The author view receives only motion phase,
+  target, pointer position and typing progress; it receives no typed text.
 
 The rehearsal host upgrades the embedded stage bridge when it serves an
 existing applied preview. The saved preview and its hash remain unchanged.
@@ -345,6 +365,7 @@ rename C or let a preview-annotation shortcut change presenter controls.
 | Prototype rehearsal advances only to visible settled changes and ignores extra input. | Use a two-screen Pack with a field edit and navigation. Verify Right Arrow advances in order, key repeats and presses during transitions do nothing, holds need no timer, and pointer clicks/hover do not reach the preview. Verify Left Arrow, Z, C, and Esc do nothing. | Planned. Focused controller tests cover ordered visible steps, holds and skipped no-ops. Electron covers field edits, four screens, ignored repeat/rapid presses and the pointer shield. |
 | Prototype preflight and replay use fresh instances. | Run preflight then rehearsal; verify separate instances and initial state. Enter a value, navigate, and replay twice; verify the initial screen and empty field return, then the reviewed value returns when advanced. Repeat after a later Apply and verify the saved pin remains unchanged. | Planned. Focused tests and Electron cover disposable preflight, a fresh audience and repeated Replay; a later Apply remains open. |
 | Prototype failures preserve the last settled screen and expose no audience error. | Reject missing, disabled and ambiguous targets, invalid input, wrong screen, and an action that never settles. Verify expiry at 10 seconds, the cue/action is identified outside the audience view, and no further action dispatches. Force failure mid-run and verify the last settled screen remains; replay starts fresh. | Planned. Focused tests and Electron cover missing targets, a wrong-screen failure, an audience failure and Replay. The remaining failure cases stay open. |
+| Generic motion is visible and bounded in an isolated audience stage. | In Electron, observe intermediate pointer frames, release before one click, partial and final Unicode typing, offscreen and obstructed targets, replay/reset, two sizes, key repeats and late actions. Verify preflight has identical steps and no authored coordinates or timing. | Planned |
 | A typed control call validates ID/payload/preconditions and changes only simulation state. | Drive a fixture through the exported contract; reject invalid/unknown controls and assert no source/network mutation. | Planned |
 | Pause/resume, reset/replay, beat jump and checkpoint seek never duplicate committed actions or pre-create future state. | Race pause with a committed click, inject a stale callback after reset, and compare checkpoint state/actual action logs across modes. | Planned |
 | Published runtime inspection returns immutable snapshots and truthful mode-specific readiness. | Mutate returned state/log values; assert unchanged runtime. Test silent-ready with missing audio and narrated-not-ready with a stale manifest. | Planned |

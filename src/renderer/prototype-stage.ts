@@ -15,6 +15,8 @@ interface PrototypeStageHostOptions {
   onClose?: (reason: string) => void;
   onSnapshot?: (snapshot: PrototypeStageSnapshotV1) => void;
   onNavigationBlocked?: () => void;
+  onMotion?: (event: import("../shared/prototype-motion.js").PrototypeMotionEvent) => void;
+  onKey?: (event: KeyboardEvent) => void;
 }
 
 const frames = new WeakMap<HTMLIFrameElement, PrototypeStageHost>();
@@ -36,6 +38,7 @@ export function createPrototypeStageHost(
   }
   const timeout = options.timeoutMs ?? 10_000;
   const requests = new Map<string, { resolve: (snapshot: PrototypeStageSnapshotV1) => void; reject: (error: Error) => void; timer: number }>();
+  let activeRequest: string | undefined;
   let channel = new MessageChannel();
   let closed = false;
   let sent = false;
@@ -88,9 +91,11 @@ export function createPrototypeStageHost(
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         requests.delete(requestId);
+        if (message === "dispatch") channel.port1.postMessage({ type: "cancel", instanceId, requestId });
         reject(new Error("The Prototype interaction timed out."));
       }, timeout);
       requests.set(requestId, { resolve, reject, timer });
+      if (message === "dispatch") activeRequest = requestId;
       channel.port1.postMessage(message === "dispatch"
         ? { type: message, instanceId, requestId, action }
         : { type: message, instanceId, requestId });
@@ -113,7 +118,7 @@ export function createPrototypeStageHost(
     if (closed) return;
     const parsed = prototypeStageMessageSchemaV1.safeParse(event.data);
     if (!parsed.success || parsed.data.instanceId !== instanceId || parsed.data.type === "hello" ||
-        parsed.data.type === "getSnapshot" || parsed.data.type === "dispatch") return;
+        parsed.data.type === "getSnapshot" || parsed.data.type === "dispatch" || parsed.data.type === "cancel") return;
     const data = parsed.data;
     if (data.type === "ready") {
       if (state) {
@@ -131,6 +136,8 @@ export function createPrototypeStageHost(
       if (!frame.isConnected || !frame.src) close();
       return;
     }
+    if (data.type === "motion" && data.requestId === activeRequest) { options.onMotion?.(data.event); return; }
+    if (data.type === "key") { options.onKey?.(new KeyboardEvent("keydown", data)); return; }
     if (data.type === "snapshot" && !data.requestId) {
       if (state) state = data.snapshot;
       options.onSnapshot?.(data.snapshot);
@@ -141,6 +148,7 @@ export function createPrototypeStageHost(
       if (!data.requestId) return;
       const pending = requests.get(data.requestId);
       if (!pending) return;
+      if (activeRequest === data.requestId) activeRequest = undefined;
       clearTimeout(pending.timer);
       requests.delete(data.requestId);
       if (data.type === "error") pending.reject(new Error(data.error));
@@ -151,7 +159,9 @@ export function createPrototypeStageHost(
     }
   }; channel.port1.start(); };
   listen();
-  const host: PrototypeStageHost = { instanceId, ready, getSnapshot: () => request("getSnapshot"), dispatch: (action) => request("dispatch", action), close: () => close() };
+  const host: PrototypeStageHost = { instanceId, ready, getSnapshot: () => request("getSnapshot"),
+    dispatch: (action) => request("dispatch", action),
+    cancel: () => { if (activeRequest) channel.port1.postMessage({ type: "cancel", instanceId, requestId: activeRequest }); }, close: () => close() };
   frames.set(frame, host);
   instances.set(instanceId, host);
   window.addEventListener("pagehide", pagehide);

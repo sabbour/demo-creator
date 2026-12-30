@@ -37,7 +37,7 @@ const manifest = {
 const legacyBridge = prototypeStageBridgeSource(manifest).replace(/visualState:\s*visualState\(activeScreenId\),?/u, "");
 assert.notEqual(legacyBridge, prototypeStageBridgeSource(manifest));
 const html = `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script>${legacyBridge}</script><script>
-const root=document.getElementById('root'); let screen='home'; let name=''; let clicks=0;
+const root=document.getElementById('root'); let screen='home'; let name=''; let clicks=0; window.fixtureKeys=0; document.addEventListener('keydown',()=>window.fixtureKeys++);
 function show(){root.innerHTML=screen==='home'?'<main data-prototype-screen="home"><h1>Home</h1><input data-prototype-target="name" data-prototype-interaction="name" value=""><button data-prototype-target="next" data-prototype-interaction="next">Details</button><button data-prototype-target="visual" data-prototype-interaction="visual">Visual</button><svg width="20" height="20"><rect width="20" height="20" fill="red"></rect></svg><div data-prototype-target="scroll" data-prototype-interaction="scroll" style="height:50px;overflow:auto"><div style="height:300px">Scrollable</div></div></main>':screen==='details'?'<main data-prototype-screen="details"><h1>Details</h1><button data-prototype-target="form" data-prototype-interaction="form">Form</button></main>':screen==='wrong'?'<main data-prototype-screen="wrong"><h1>Wrong</h1></main>':'<main data-prototype-screen="form"><h1>Form</h1><input data-prototype-target="name" data-prototype-interaction="name" value=""></main>';
 const field=root.querySelector('input');if(field){field.value=name;field.addEventListener('input',()=>{name=field.value;if(window.fixtureUnexpected){screen='wrong';show();}});}
 const button=root.querySelector('[data-prototype-target="next"],[data-prototype-target="form"]');if(button)button.addEventListener('click',()=>{clicks++;if(screen==='home')screen='details';else screen=window.fixtureFail?'wrong':'form';name='';show();});
@@ -88,6 +88,7 @@ try {
   project.editionIds.push("failure-edition");
   project.editionIds.push("draft-edition");
   project.editionIds.push("visual-edition");
+  project.editionIds.push("noop-edition");
   project.defaultEditionId = "rehearsal-edition";
   await writeFile(path.join(projectDir, "demo.yaml"), stringify(project));
   await mkdir(path.join(projectDir, "editions", "rehearsal-edition"), { recursive: true });
@@ -101,6 +102,10 @@ try {
   await writeFile(path.join(projectDir, "editions", "visual-edition", "edition.yaml"), stringify({ ...edition("visual-edition", pin),
     story: { cues: [{ id: "visual-cue", narration: "Scroll and change the chart.", prototypeScreenId: "home",
       actions: [action("scroll", "scroll", "scroll", 40), action("visual", "click", "visual")] }] } }));
+  await mkdir(path.join(projectDir, "editions", "noop-edition"), { recursive: true });
+  await writeFile(path.join(projectDir, "editions", "noop-edition", "edition.yaml"), stringify({ ...edition("noop-edition", pin),
+    story: { cues: [{ id: "noop-cue", narration: "Keep the current position.", prototypeScreenId: "home",
+      actions: [action("scroll", "scroll", "scroll", 0)] }] } }));
   await mkdir(path.join(projectDir, ".demo-creator"), { recursive: true });
   await writeFile(path.join(projectDir, ".demo-creator", "prototypes.json"), JSON.stringify({ schemaVersion: 1, projectId: project.id,
     prototypes: [{ id: pin.prototypeId, name: "Rehearsal stage", scenario: "Local rehearsal fixture.", revision: 2,
@@ -147,10 +152,18 @@ try {
   assert.equal(await frame().locator("input").inputValue(), "");
   await page.locator("#demo-audience").click();
   assert.equal(await page.locator(".demo-rehearsal").evaluate((element) => element.classList.contains("audience-open")), true);
+  await page.locator(".demo-rehearsal-frames iframe").evaluate((element) => {
+    window.motionEvents = [];
+    element.addEventListener("prototype-stage-motion", (event) => window.motionEvents.push(event.detail));
+  });
   await page.evaluate(() => {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
   });
+  await frame().locator("[data-demo-motion-pointer]").waitFor();
+  await page.waitForTimeout(170);
+  assert.ok(await page.evaluate(() => window.motionEvents.filter((event) => event.phase === "approach").length > 2));
+  assert.equal(await frame().locator("input").inputValue(), "");
   try {
     await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"), { timeout: 5_000 });
   } catch (error) {
@@ -160,10 +173,14 @@ try {
   }
   assert.equal(await frame().locator("input").inputValue(), "Demo scanner");
   assert.equal(await frame().locator("h1").textContent(), "Home");
+  assert.ok(await page.evaluate(() => window.motionEvents.some((event) => event.phase === "type" && event.progress > 0)));
+  assert.equal(await frame().locator("body").evaluate(() => document.activeElement?.tagName), "INPUT");
+  assert.equal(await frame().locator("body").evaluate(() => window.fixtureKeys), 0);
   await page.locator(".demo-rehearsal-shield").click({ position: { x: 15, y: 15 } });
   assert.equal(await frame().locator("h1").textContent(), "Home");
   await page.keyboard.press("ArrowRight");
   await frame().locator("h1").getByText("Details").waitFor();
+  assert.equal(await page.evaluate(() => window.motionEvents.filter((event) => event.phase === "activate").length), 1);
   await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
   await page.keyboard.press("ArrowRight");
   await frame().locator("h1").getByText("Form").waitFor();
@@ -178,6 +195,7 @@ try {
   await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
   assert.equal(await frame().locator("h1").textContent(), "Home");
   assert.equal(await frame().locator("input").inputValue(), "");
+  assert.equal(await frame().locator("[data-demo-motion-pointer]").count(), 0);
   await page.keyboard.press("F11");
   assert.equal(await page.locator(".demo-rehearsal").evaluate((element) => element.classList.contains("audience-open")), false);
   await page.locator("#demo-rehearse").click();
@@ -197,7 +215,7 @@ try {
   await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
   await frame().locator("body").evaluate(() => { window.fixtureFail = true; });
   await page.keyboard.press("ArrowRight");
-  await page.waitForTimeout(250);
+  await frame().locator("[data-prototype-transaction]").waitFor({ timeout: 15_000 });
   assert.equal(await frame().locator("[data-prototype-transaction] h1").textContent(), "Details");
   assert.equal(await frame().locator("[data-prototype-transaction]").evaluate((element) => {
     const rect = element.getBoundingClientRect(); const style = getComputedStyle(element);
@@ -225,6 +243,11 @@ try {
   await page.keyboard.press("ArrowRight");
   await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Finished"));
   assert.equal(await frame().locator("rect").getAttribute("fill"), "blue");
+  await page.locator("#nav-edition-noop-edition").click();
+  await page.waitForFunction(() => !document.querySelector("#demo-rehearse")?.disabled);
+  await page.locator("#demo-rehearse").click();
+  await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("no visible interaction"));
+  assert.equal(await page.locator(".demo-rehearsal-frames iframe").count(), 0);
   await page.locator("#nav-edition-draft-edition").click();
   await page.waitForFunction(() => document.querySelector("#demo-rehearse")?.disabled);
   await page.locator("#mark-plan-reviewed").click();
