@@ -5,10 +5,41 @@ import path from "node:path";
 import test from "node:test";
 import { ExternalProjectEditError, ProjectStore } from "../src/main/project-store.js";
 import { RecentProjectsStore } from "../src/main/recent-projects-store.js";
+import type { Edition } from "../src/shared/model.js";
 import { parseProjectYaml, stringifyProjectYaml } from "../src/shared/validation.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+
+for (const layoutVersion of [1, 2] as const) {
+  test(`unlinking the last Pack preserves Prototype pins in layout ${layoutVersion}`, async () => {
+    const directory = await makeTestDirectory();
+    try {
+      const projectDirectory = path.join(directory.path, "project");
+      await mkdir(projectDirectory);
+      const dependency = { packId: "pack-1", version: "1.0.0", contentHash: "a".repeat(64) };
+      const project = sampleProject();
+      const pinned: Edition = {
+        schemaVersion: 1, id: "pinned", name: "Pinned", referenceIds: [], reviewState: "draft",
+        prototypeVersionRef: { projectId: project.id, prototypeId: "prototype-1", revision: 2, contentHash: "b".repeat(64) },
+        story: { cues: [{ id: "screen-cue", narration: "Screen.", prototypeScreenId: "screen-1", actions: [] }] }
+      };
+      project.editions.push(pinned);
+      const store = new ProjectStore();
+      const created = await store.create(projectDirectory, project, layoutVersion);
+      const linked = await store.addPackDependency(dependency, created.snapshot.version);
+      assert.deepEqual(linked.snapshot.project.editions[1], pinned);
+      const unlinked = await store.removePackDependency(dependency, linked.snapshot.version);
+      assert.equal(unlinked.snapshot.project.schemaVersion, 1);
+      assert.equal(unlinked.snapshot.project.packDependencies, undefined);
+      assert.deepEqual(unlinked.snapshot.project.editions[1], pinned);
+      assert.deepEqual((await new ProjectStore().open(path.join(projectDirectory, "demo.yaml"))).project, unlinked.snapshot.project);
+      const saved = await store.save(unlinked.snapshot.project, unlinked.snapshot.version);
+      assert.deepEqual((await store.reload()).project.editions[1], pinned);
+      assert.ok(saved.version);
+    } finally { await directory.cleanup(); }
+  });
+}
 
 test("media import collision keeps the existing destination bytes", async () => {
   const testDirectory = await makeTestDirectory();

@@ -4,7 +4,7 @@ import path from "node:path";
 import { stringify } from "yaml";
 import { z } from "zod";
 import type { DemoProject } from "../shared/model.js";
-import { editionSchema, parsePlainYaml, referenceSchema, validateProject } from "../shared/validation.js";
+import { editionSchemaForLayout, parsePlainYaml, referenceSchema, validateProject } from "../shared/validation.js";
 import { packDependencyPinSchemaV1 } from "../shared/packs.js";
 
 // IDs become folder names. Reject Windows aliases as well as traversal.
@@ -25,7 +25,7 @@ const manifestV3Schema = manifestBaseSchema.extend({
   schemaVersion: z.literal(3),
   packDependencies: z.array(packDependencyPinSchemaV1).min(1)
 }).strict();
-const physicalEditionSchema = editionSchema.extend({ schemaVersion: z.literal(2), id: folderIdSchema }).strict();
+const physicalEditionSchema = editionSchemaForLayout({ schemaVersion: z.literal(2), id: folderIdSchema });
 
 export interface ProjectLayout {
   project: DemoProject;
