@@ -449,7 +449,7 @@ export async function runElectronStartupSmoke(window: BrowserWindow, projectFile
     assert.equal(await evaluate(window, 'return document.querySelector("#project-overview-title")?.textContent;'), project.name);
     if (project.editions.length) {
       const edition = project.editions.find((item) => item.id === project.defaultEditionId) ?? project.editions[0]!;
-      await waitFor(window, `document.querySelector(${JSON.stringify(`#nav-edition-${edition.id}`)})?.textContent === ${JSON.stringify(edition.name)}`,
+      await waitFor(window, `document.getElementById(${JSON.stringify(`nav-edition-${edition.id}`)})?.textContent === ${JSON.stringify(edition.name)}`,
         `the ${edition.name} edition`);
     }
     assert.deepEqual(preloadErrors, [], "The preload must not report an error.");

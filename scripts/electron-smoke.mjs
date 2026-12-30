@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -36,11 +36,12 @@ const baseline = (demoEditorOnly || startupOnly) && process.env.DEMO_CREATOR_SMO
   : tmpdir();
 const workspace = path.join(baseline, `.electron-smoke-workspace-${smokeRunId}`);
 const artifactsDirectory = path.join(baseline, `demo-creator-smoke-artifacts-${smokeRunId}`);
+const startupScreenshotPath = path.join(artifactsDirectory, "packaged-startup.png");
 if (c2VisualOnly) {
   console.log(`[electron-smoke] C2 screenshots: ${artifactsDirectory}`);
 }
 if (startupOnly) {
-  console.log(`[electron-smoke] startup screenshot: ${path.join(artifactsDirectory, "packaged-startup.png")}`);
+  console.log(`[electron-smoke] startup screenshot: ${startupScreenshotPath}`);
 }
 const marker = path.join(workspace, ".demo-creator-electron-smoke");
 const markerText = "Owned by npm run smoke:electron\n";
@@ -52,15 +53,14 @@ const recentProjectBDirectory = path.join(workspace, "recent-b");
 const recentErrorProjectDirectory = path.join(workspace, "recent-error-project");
 const recentProjectAPath = path.join(recentProjectADirectory, "demo.yaml");
 const recentProjectBPath = path.join(recentProjectBDirectory, "demo.yaml");
-const startupProjectPath = startupOnly && projectArgument ? path.resolve(projectArgument) : recentProjectAPath;
-let startupProjectName = "Recent A";
-if (startupOnly && projectArgument) {
-  const fixture = parseYaml(await readFile(startupProjectPath, "utf8"));
-  if (!fixture || typeof fixture.name !== "string" || !fixture.name.trim()) {
-    throw new Error(`The startup project fixture must have a name: ${startupProjectPath}`);
-  }
-  startupProjectName = fixture.name;
+const suppliedStartupProject = startupOnly && projectArgument ? path.resolve(projectArgument) : undefined;
+if (suppliedStartupProject && path.basename(suppliedStartupProject) !== "demo.yaml") {
+  throw new Error("--project must point to a file named demo.yaml.");
 }
+const startupProjectPath = suppliedStartupProject
+  ? path.join(workspace, "startup-project", "demo.yaml")
+  : recentProjectAPath;
+let startupProjectName = "Recent A";
 const recentMissingPath = path.join(workspace, "missing-project", "demo.yaml");
 const recentListPath = path.join(userDataDirectory, "recent-projects.json");
 const mediaPath = path.join(workspace, "source.png");
@@ -104,6 +104,19 @@ await mkdir(recentErrorProjectDirectory, { recursive: true });
 await mkdir(path.join(userDataDirectory, "session-data"), { recursive: true });
 await mkdir(path.join(userDataDirectory, "m1b-chat"), { recursive: true });
 await writeFile(marker, markerText, { flag: "wx" });
+if (suppliedStartupProject) {
+  try {
+    await cp(path.dirname(suppliedStartupProject), path.dirname(startupProjectPath), { recursive: true });
+    const fixture = parseYaml(await readFile(startupProjectPath, "utf8"));
+    if (!fixture || typeof fixture.name !== "string" || !fixture.name.trim()) {
+      throw new Error(`The startup project fixture must have a name: ${startupProjectPath}`);
+    }
+    startupProjectName = fixture.name;
+  } catch (error) {
+    await rm(workspace, { recursive: true, force: true });
+    throw error;
+  }
+}
 if (autosaveOnly) {
   await writeFile(c2VisualProjectPath, stringifyYaml({
     schemaVersion: 2,
@@ -354,6 +367,17 @@ try {
   }
   if (exitCode !== 0) {
     throw new Error(`Electron smoke exited with code ${exitCode}.`);
+  }
+  if (startupOnly) {
+    let screenshot;
+    try {
+      screenshot = await stat(startupScreenshotPath);
+    } catch (error) {
+      throw new Error(`Startup screenshot is missing: ${startupScreenshotPath}`, { cause: error });
+    }
+    if (!screenshot.isFile() || screenshot.size === 0) {
+      throw new Error(`Startup screenshot is empty: ${startupScreenshotPath}`);
+    }
   }
   console.log(`[electron-smoke] screenshots saved to ${artifactsDirectory}`);
 } finally {
