@@ -1,4 +1,5 @@
 import { showInNormalState } from "./window-show.js";
+import { AudienceWindow } from "./audience-window.js";
 import { registerOutputStreamErrorHandlers } from "./output-stream-errors.js";
 import {
   app,
@@ -707,6 +708,7 @@ copilot.onAgentTaskEvent((event) => {
 });
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
+let audienceWindow: AudienceWindow | undefined;
 const browserAgentControls = new Map<number, BrowserAgentControl>();
 const browserSessions = new Map<number, BrowserSession>();
 const agentCursorOverlays = new Map<number, AgentCursorOverlay>();
@@ -1918,7 +1920,9 @@ async function openProjectFile(filePath: string): Promise<OpenProjectResponse> {
 
 function publishWindowState(window: BrowserWindow): void {
   if (window === mainWindow && !window.webContents.isDestroyed()) {
-    window.webContents.send("window:state-changed", { maximized: window.isMaximized() });
+    window.webContents.send("window:state-changed", {
+      maximized: window.isMaximized(), fullScreen: window.isFullScreen(), audienceFullScreen: audienceWindow?.active ?? false,
+    });
   }
 }
 
@@ -2053,6 +2057,8 @@ function createWindow(): void {
     }
   });
   const windowContents = window.webContents;
+  const audience = new AudienceWindow(window);
+  audienceWindow = audience;
   restrictPrototypeStageNavigation(windowContents);
   if (electronStartupOnly) {
     windowContents.on("preload-error", (_event, preloadPath, error) => {
@@ -2060,6 +2066,14 @@ function createWindow(): void {
       app.exit(1);
     });
   }
+  windowContents.on("before-input-event", (event, input) => {
+    if (input.key !== "F11" || input.type !== "keyDown" || input.isAutoRepeat) {
+      if (input.key === "F11") event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    windowContents.send("window:fullscreen-key");
+  });
   if (mainWindow && mainWindow !== window) {
     sdkCanvasNavigationBroker.cancelWindow(mainWindow.webContents);
   }
@@ -2250,6 +2264,7 @@ function createWindow(): void {
   });
   window.webContents.on("did-start-navigation", (_event, _url, _isInPlace, isMainFrame) => {
     if (isMainFrame) {
+      audience.leave();
       permissionGeneration += 1;
       projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
     }
@@ -2278,6 +2293,11 @@ function createWindow(): void {
   window.on("maximize", () => publishWindowState(window));
   window.on("unmaximize", () => publishWindowState(window));
   window.on("restore", () => publishWindowState(window));
+  window.on("enter-full-screen", () => publishWindowState(window));
+  window.on("leave-full-screen", () => {
+    audience.nativeChanged();
+    publishWindowState(window);
+  });
   window.on("close", (event) => {
     permissionGeneration += 1;
     void localVoiceService.cancelOwner(voiceOwner);
@@ -2498,7 +2518,20 @@ function createWindow(): void {
 
 ipcMain.handle("window:get-state", (event) => {
   const window = requireTrustedAppWindow(event);
-  return { maximized: window.isMaximized() };
+  return { maximized: window.isMaximized(), fullScreen: window.isFullScreen(), audienceFullScreen: audienceWindow?.active ?? false };
+});
+
+ipcMain.handle("window:audience-fullscreen", (event, enabled: unknown) => {
+  requireTrustedAppWindow(event);
+  if (typeof enabled !== "boolean") throw new Error("Choose whether to show the audience in full screen.");
+  if (enabled) audienceWindow?.enter();
+  else audienceWindow?.leave();
+});
+
+ipcMain.handle("window:toggle-fullscreen", (event) => {
+  requireTrustedAppWindow(event);
+  if (audienceWindow?.active) audienceWindow.leave();
+  else audienceWindow?.toggleAuthor();
 });
 
 ipcMain.handle("window:minimize", (event) => {

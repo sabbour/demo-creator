@@ -98,15 +98,17 @@
 .demo-rehearsal { display: grid; gap: 8px; }
 .demo-rehearsal h2, .demo-rehearsal p { margin: 0; }
 .demo-rehearsal-controls { display: flex; gap: 8px; flex-wrap: wrap; }
-.demo-rehearsal-audience { position: relative; min-height: 360px; border: 1px solid var(--line); background: white; }
+.demo-rehearsal-audience { position: relative; aspect-ratio: 8 / 5; min-width: 0; min-height: 0; border: 1px solid var(--line); background: var(--canvas); }
 .demo-rehearsal-frames, .demo-rehearsal-frame, .demo-rehearsal-shield { position: absolute; inset: 0; width: 100%; height: 100%; }
+.demo-rehearsal-frames { transform-origin: top left; right: auto; bottom: auto; background: white; }
 .demo-rehearsal-frame { border: 0; }
 .demo-rehearsal-frame.demo-rehearsal-pending { left: -10000px; opacity: 0; pointer-events: none; }
 .demo-rehearsal-shield { z-index: 1; }
 .demo-rehearsal-preflight { position: fixed; left: -10000px; top: 0; width: 800px; height: 600px; opacity: 0; pointer-events: none; }
 .demo-rehearsal-preflight .demo-rehearsal-frame { position: relative; }
 .demo-rehearsal-error { color: var(--red); }
-.demo-rehearsal.audience-open .demo-rehearsal-audience { position: fixed; inset: 0; z-index: 10000; min-height: 0; border: 0; }
+.demo-rehearsal.audience-open .demo-rehearsal-audience { position: fixed; inset: 0; z-index: 10000; aspect-ratio: auto; min-height: 0; border: 0; }
+.demo-rehearsal.audience-open .demo-rehearsal-frames { visibility: visible; }
 
 .director-timeline-card .director-message-content {
   width: 100%;

@@ -627,6 +627,13 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   document.addEventListener("change", observe, true);
   document.addEventListener("mouseover", observe, true);
   document.addEventListener("keydown", (event) => {
+    if (!motionFocused && event.key === "F11") {
+      event.preventDefault();
+      event.stopPropagation();
+      send({ type: "key", key: event.key, repeat: event.repeat, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
+        altKey: event.altKey, shiftKey: event.shiftKey });
+      return;
+    }
     if (!motionFocused) return;
     if (["ArrowRight", "ArrowLeft", "r", "R", "F11", "z", "Z", "c", "C", "Escape"].includes(event.key)) {
       event.preventDefault();

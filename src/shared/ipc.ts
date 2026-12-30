@@ -190,6 +190,8 @@ export interface CopilotUsageSnapshot {
 
 export interface WindowState {
   maximized: boolean;
+  fullScreen: boolean;
+  audienceFullScreen: boolean;
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, PrototypeApi, VoiceDictationApi {
@@ -683,6 +685,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
   undoChatBatchChange(undoId: string): Promise<ChatUndoResult>;
   getWindowState(): Promise<WindowState>;
   onWindowStateChanged(listener: (state: WindowState) => void): () => void;
+  onWindowFullScreenKey(listener: () => void): () => void;
+  setAudienceFullScreen(enabled: boolean): Promise<void>;
+  toggleWindowFullScreen(): Promise<void>;
   onWindowCloseRequested(listener: () => void): () => void;
   minimizeWindow(): Promise<void>;
   toggleMaximizeWindow(): Promise<void>;

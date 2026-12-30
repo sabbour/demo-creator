@@ -724,6 +724,13 @@ const api: DesktopApi = {
     ipcRenderer.on("window:state-changed", handler);
     return () => ipcRenderer.removeListener("window:state-changed", handler);
   },
+  onWindowFullScreenKey: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on("window:fullscreen-key", handler);
+    return () => ipcRenderer.removeListener("window:fullscreen-key", handler);
+  },
+  setAudienceFullScreen: (enabled) => ipcRenderer.invoke("window:audience-fullscreen", enabled),
+  toggleWindowFullScreen: () => ipcRenderer.invoke("window:toggle-fullscreen"),
   onWindowCloseRequested: (listener) => {
     const handler = () => listener();
     ipcRenderer.on("window:close-requested", handler);
