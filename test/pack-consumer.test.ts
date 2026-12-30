@@ -938,6 +938,9 @@ test("generated form keeps repeated component ownership, current steps, and acti
     const wrongNavigation = structuredClone(form);
     wrongNavigation.form.steps[0]!.navigationActionPlacementIds = ["cancel"];
     assert.ok(comparePatternStructure(layout, wrongNavigation).differences.some((item) => item.field === "wizard-step"));
+    const wrongComponent = structuredClone(form);
+    wrongComponent.placements.find((item) => item.placementId === "first")!.componentId = "text-field";
+    assert.ok(comparePatternStructure(layout, wrongComponent).differences.some((item) => item.field === "component-placement"));
     for (const [field, mutate] of [
       ["form-group", (value: typeof form) => { value.form.groups.pop(); }],
       ["wizard-step", (value: typeof form) => { value.form.steps = []; }],

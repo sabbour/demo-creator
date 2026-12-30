@@ -280,7 +280,7 @@ export function comparePatternStructure(
     const componentId = text(placement.componentId);
     const regionId = text(placement.regionId);
     const match = actualPlacements.find((item) => !usedPlacements.has(item) &&
-        text(item.placementId) === text(placement.placementId)) ??
+        text(item.placementId) === text(placement.placementId) && text(item.componentId) === componentId) ??
       actualPlacements.find((item) => !usedPlacements.has(item) && text(item.componentId) === componentId &&
         actualRegionOf(item) === regionId) ??
       actualPlacements.find((item) => !usedPlacements.has(item) && text(item.componentId) === componentId);
@@ -1754,7 +1754,7 @@ async function captureComponentLayout(
       return !wrapper.querySelector("[data-component-id]") &&
         !componentElements.some((other) => other !== element && other.compareDocumentPosition(element) &
           Node.DOCUMENT_POSITION_FOLLOWING && other.closest("[data-pack-placement][data-pack-component]") === wrapper);
-    }).slice(0, input.placementLimit);
+    });
     const ownerRegion = (element: Element) => {
       for (let current: Element | null = element; current; current = current.parentElement) {
         if (regionIds.has(current)) return current;
@@ -1762,7 +1762,7 @@ async function captureComponentLayout(
       return null;
     };
     const placementByRegion = new Map<string, number>();
-    const placements = logicalElements
+    const placements = logicalElements.slice(0, input.placementLimit)
       .map((element, order) => {
         const box = element.getBoundingClientRect();
         const region = ownerRegion(element);
@@ -1788,12 +1788,12 @@ async function captureComponentLayout(
       .sort((left, right) => left.box.y - right.box.y || left.box.x - right.box.x ||
         left.order - right.order);
     const fieldPlacements = componentElements.filter((element) =>
-      element.matches("input, select, textarea, [contenteditable]")).slice(0, input.fieldLimit).map((element) => ({
+      element.matches("input, select, textarea, [contenteditable]")).map((element) => ({
         element,
         box: element.getBoundingClientRect(),
         placementId: element.closest("[data-pack-placement][data-pack-component]")?.getAttribute("data-pack-placement") ??
           placements.find((item) => item.element === element)?.placementId ?? `placement-${componentElements.indexOf(element) + 1}`,
-      }));
+      })).sort((left, right) => left.box.y - right.box.y || left.box.x - right.box.x).slice(0, input.fieldLimit);
 
     const gap = (left: DOMRect, right: DOMRect) => {
       const vertical = Math.max(0, right.top - left.bottom);
@@ -1926,11 +1926,13 @@ async function captureComponentLayout(
       (value ?? "").split(/\r?\n/u).map((line) => line.replace(/[ \t]+/gu, " ").trim()).filter(Boolean).join("\n").slice(0, 500);
     const accountSignalRegex = /\b(account|profile|persona|avatar|user[-_ ]?(?:menu|info|profile|button|badge|card|name)|tenant|directory|subscription|signed[-_ ]?in|me[-_ ]?control|current[-_ ]?user)\b/iu;
     const actionPlacements = componentElements.filter((element) =>
-      element.matches("button, [role='button']")).slice(0, input.placementLimit).map((element) => ({
+      element.matches("button, [role='button']")).map((element) => ({
         element,
+        box: element.getBoundingClientRect(),
         placementId: element.closest("[data-pack-placement][data-pack-component]")?.getAttribute("data-pack-placement") ??
           placements.find((item) => item.element === element)?.placementId ?? null,
-      }));
+      })).sort((left, right) => left.box.y - right.box.y || left.box.x - right.box.x)
+      .slice(0, input.placementLimit);
     const actions = actionPlacements.map(({ element, placementId }, order) => {
       const ariaLabel = preserveLines(element.getAttribute("aria-label"));
       const title = preserveLines(element.getAttribute("title"));
@@ -2061,8 +2063,9 @@ async function captureComponentLayout(
       density: regionEntries.every((region) => region.density === "compact")
         ? "compact" : "spaced",
       truncated: allRegions.length > input.regionLimit ||
-        componentElements.length >= input.placementLimit ||
-        fields.length >= input.fieldLimit,
+        logicalElements.length > input.placementLimit ||
+        componentElements.filter((element) => element.matches("input, select, textarea, [contenteditable]")).length > input.fieldLimit ||
+        componentElements.filter((element) => element.matches("button, [role='button']")).length > input.placementLimit,
     };
   }, {
     selector,
