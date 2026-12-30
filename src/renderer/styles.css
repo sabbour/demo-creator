@@ -10069,6 +10069,122 @@ svg.empty-state-icon {
   min-height: 0;
   flex: 1 1 0;
   flex-direction: column;
+  container: canvas-pane / inline-size;
+}
+
+.canvas-work-area .content {
+  padding-inline: clamp(var(--size240), 4cqw, var(--size560));
+}
+
+@container canvas-pane (max-width: 520px) {
+  .canvas-work-area .content {
+    padding-inline: var(--size120);
+  }
+}
+
+.canvas-work-area .content > .page {
+  min-width: 0;
+}
+
+.canvas-work-area .content :is(img, video) {
+  max-width: 100%;
+}
+
+.canvas-work-area .content :is(pre, table) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+  .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
+  .pack-sheet-header-actions) .fluent-react-root > .fui-FluentProvider {
+  display: contents;
+}
+
+.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+  .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
+  .pack-sheet-header-actions, .component-pack-heading-row, .component-pack-section-heading,
+  .component-pack-detail-heading, .component-pack-detail-footer) {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+  .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
+  .pack-sheet-header-actions, .component-pack-heading-row, .component-pack-section-heading,
+  .component-pack-detail-heading, .component-pack-detail-footer) .fui-Button {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.canvas-host :is(.project-prototype-actions, .project-prototype-controls, .project-first-story-actions,
+  .demo-creation-actions, .edition-heading-actions, .action-form-controls, .pack-creator-header-actions,
+  .pack-sheet-header-actions) > .fluent-button-host {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.canvas-host .project-prototype-card-header h3,
+.canvas-host .component-pack-heading-row h2,
+.canvas-host .component-pack-section-heading h3 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.canvas-host .project-prototype-stage-controls {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: var(--size80);
+}
+
+.canvas-host .project-prototype-stage-controls select,
+.canvas-host .project-prototype-stage-controls input {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 100%;
+  width: auto;
+}
+
+.canvas-host .project-prototype-controls .field {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.canvas-host .project-prototype-controls .field select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.canvas-host .edition-heading-primary-actions {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--size120);
+}
+
+.canvas-host .component-pack-queue-actions {
+  flex-wrap: wrap;
+}
+
+.canvas-host .component-pack-queue-copy {
+  overflow-wrap: anywhere;
+}
+
+.canvas-host .content .panel-section > .fluent-react-root h2.fui-Text {
+  font-size: var(--fontSizeSubtitle);
+  line-height: var(--lineHeightSubtitle);
+}
+
+.canvas-host .content .project-prototype-card h3,
+.canvas-host .content .panel-section h3.fui-Text {
+  font-size: var(--fontSizeSubtitle2);
+  line-height: var(--lineHeightSubtitle2);
 }
 
 .browser-host {

@@ -24997,7 +24997,10 @@ function renderEdition(edition: Edition): void {
   copyStatus.setAttribute("role", "status");
   copyStatus.setAttribute("aria-live", "polite");
   copyStatus.hidden = true;
-  headingActions.append(reviewButton, copyButton, badge, editionMenu, copyStatus);
+  const primaryActions = document.createElement("div");
+  primaryActions.className = "edition-heading-primary-actions";
+  primaryActions.append(reviewButton, copyButton);
+  headingActions.append(primaryActions, badge, editionMenu, copyStatus);
   heading.append(titleArea, headingActions);
   page.append(heading);
   if (edition.prototypeVersionRef) {
