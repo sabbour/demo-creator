@@ -21314,6 +21314,11 @@ function renderProjectPrototypes(): HTMLElement {
       frame.title = `${prototype.name} offline preview`;
       frame.sandbox.add("allow-scripts");
       frame.src = prototypeStageUrl(prototype.candidate.id);
+      let applyButton: HTMLButtonElement | undefined;
+      let stageCheckItem: HTMLLIElement | undefined;
+      const candidate = prototype.candidate;
+      const stageInstanceId = candidate.manifest ? `${candidate.id}-${globalThis.crypto.randomUUID()}` : undefined;
+      let hostClosed = false;
       if (prototype.candidate.manifest) {
         const manifest = prototype.candidate.manifest;
         const status = textElement("p", "Interactive review: connecting…", "next-step-note");
@@ -21358,9 +21363,38 @@ function renderProjectPrototypes(): HTMLElement {
           }
         };
         host = createPrototypeStageHost(frame, manifest, {
-          onReady: (snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ready · ${snapshot.activeScreenId}`; },
+          ...(stageInstanceId ? { instanceId: stageInstanceId } : {}),
+          onReady: (snapshot) => {
+            update(snapshot.activeScreenId);
+            status.textContent = `Interactive review: checking controls · ${snapshot.activeScreenId}`;
+            void window.demoCreator.confirmPrototypeStage(prototype.id, candidate.id, candidate.contentHash, host.instanceId, snapshot)
+              .then((state) => {
+                if (hostClosed) return;
+                const check = state.prototypes.find((item) => item.id === prototype.id)?.candidate?.checks.find((item) => item.id === "stage-manifest");
+                if (!check) return;
+                if (stageCheckItem) {
+                  stageCheckItem.textContent = `${check.status === "passing" ? "Pass" : "Fail"} — ${check.message}`;
+                  stageCheckItem.className = check.status === "passing" ? "passing" : "failing";
+                }
+                if (applyButton) applyButton.disabled = prototypeBusy || check.status === "failing" ||
+                  Boolean(candidate.checks.some((item) => item.id !== "stage-manifest" && item.status === "failing"));
+                status.textContent = `Interactive review: ${check.status === "passing" ? "ready" : check.message}`;
+              })
+              .catch((error: unknown) => {
+                if (hostClosed) return;
+                status.textContent = `Interactive review: ${rendererErrorText(error, "The stage controls could not be confirmed.")}`;
+                if (applyButton) applyButton.disabled = true;
+              });
+          },
           onSnapshot: displaySnapshot,
-          onClose: (reason) => { dispatch.disabled = true; status.textContent = `Interactive review: ${reason}`; },
+          onClose: (reason) => {
+            hostClosed = true;
+            dispatch.disabled = true;
+            if (applyButton) applyButton.disabled = true;
+            status.textContent = `Interactive review: ${reason}`;
+            void window.demoCreator.closePrototypeStage(prototype.id, candidate.id, host.instanceId)
+              .catch((error: unknown) => { console.error("Could not close the Prototype stage:", error); });
+          },
           onNavigationBlocked: () => { status.textContent = "Interactive review: Prototype preview navigation was blocked."; },
         });
         update(currentScreen);
@@ -21382,6 +21416,7 @@ function renderProjectPrototypes(): HTMLElement {
         const item = document.createElement("li");
         item.textContent = `${check.status === "passing" ? "Pass" : "Fail"} — ${check.message}`;
         item.className = check.status === "passing" ? "passing" : "failing";
+        if (check.id === "stage-manifest") stageCheckItem = item;
         checks.append(item);
       }
       details.append(checks);
@@ -21392,18 +21427,18 @@ function renderProjectPrototypes(): HTMLElement {
         `--- ${file.path} ---\n${file.content}`).join("\n\n");
       files.append(source);
       details.append(files);
-      const candidate = prototype.candidate;
       const reviewControls = document.createElement("div");
       reviewControls.className = "project-prototype-controls";
+      applyButton = button("Apply reviewed candidate", () =>
+        void runPrototypeAction(() => window.demoCreator.applyPrototype(
+          prototype.id, candidate.id, candidate.contentHash, stageInstanceId,
+        )),
+      {
+        className: "button button-primary",
+        disabled: prototypeBusy || Boolean(candidate.manifest) || candidate.checks.some((check) => check.status === "failing"),
+      });
       reviewControls.append(
-        button("Apply reviewed candidate", () =>
-          void runPrototypeAction(() => window.demoCreator.applyPrototype(
-            prototype.id, candidate.id, candidate.contentHash,
-          )),
-        {
-          className: "button button-primary",
-          disabled: prototypeBusy || candidate.checks.some((check) => check.status === "failing"),
-        }),
+        applyButton,
         button("Discard candidate", () =>
           void runPrototypeAction(() => window.demoCreator.discardPrototype(
             prototype.id, candidate.id,
