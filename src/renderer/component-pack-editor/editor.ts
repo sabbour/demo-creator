@@ -39,6 +39,8 @@ export interface ComponentPackEditorOptions {
   acceptanceReady?: boolean;
   acceptanceBlocked?: boolean;
   acceptanceComplete?: boolean;
+  onReviewAcceptance?(): void;
+  onAcceptPack?(): void;
   loadArtifact?(filePath: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
   mountIsolatedPreview?(target: HTMLElement, item: {
     kind: "component" | "pattern";
@@ -520,7 +522,7 @@ function renderNavigator(
   const input = element("input");
   input.dataset.componentPackFocus = "inventory-search";
   input.type = "search";
-  input.placeholder = state.view === "patterns" ? "Find a pattern" : "Find a component";
+  input.placeholder = state.view === "patterns" ? "Find pattern" : "Find component";
   input.value = state.query;
   input.setAttribute("aria-label", "Search Pack inventory");
   input.addEventListener("input", () => {
@@ -612,6 +614,27 @@ function renderNavigator(
   inventory.append(rows);
   navigator.append(inventory);
   host.append(navigator);
+}
+
+function captureLabel(model: ComponentPackEditorModel, receipt: PackWorkspaceSnapshotV1["selectedEvidence"][number]): {
+  surface: string; title: string; detail: string;
+} {
+  const context = receipt.provenance?.kind !== "accepted-pack" ? receipt.provenance?.captureContext : undefined;
+  const humanize = (id: string) => {
+    const prefixes = [`surface-${model.snapshot.workspaceId}-`, `${model.snapshot.workspaceId}-`, "surface-"];
+    const prefix = prefixes.find((value) => id.startsWith(value));
+    const text = (prefix ? id.slice(prefix.length) : id).replace(/[-_]+/gu, " ").trim();
+    return text ? text[0]!.toUpperCase() + text.slice(1) : id;
+  };
+  const surfaceId = context?.surfaceId;
+  const surface = (surfaceId && model.snapshot.brief.surfaces.find((item) => item.surfaceId === surfaceId)?.description) ||
+    (surfaceId ? humanize(surfaceId) : "Capture");
+  const target = context?.targetId && context.targetId !== surfaceId
+    ? model.components.find((item) => item.targets.includes(context.targetId!))?.name ?? humanize(context.targetId)
+    : "";
+  const state = context?.stateDescription && context.stateDescription !== context.stateId
+    ? context.stateDescription : context?.stateId ? componentPackStateLabels[context.stateId] ?? humanize(context.stateId) : "";
+  return { surface, title: target ? `${surface} · ${target}` : surface, detail: state };
 }
 
 function renderOverview(
@@ -727,7 +750,13 @@ function renderOverview(
     progress.append(element("p", "", model.snapshot.build.reason || "Review the build diagnostics below."));
   } else if (model.snapshot.candidate) {
     if (options.acceptanceComplete) progress.append(element("p", "", "The exact version is in the library."));
-    else if (options.acceptanceReady) progress.append(element("p", "", "Use the acceptance action below for this exact version."));
+    else if (options.acceptanceReady) {
+      progress.append(element("p", "", "This exact version is ready for the library."));
+      if (options.onAcceptPack) progress.append(button("Accept this exact Pack version",
+        options.onAcceptPack, "component-pack-button primary"));
+    } else if (options.onReviewAcceptance) {
+      progress.append(button("Review Pack acceptance", options.onReviewAcceptance, "component-pack-button primary"));
+    }
   } else if (!model.snapshot.candidate) {
     progress.append(button("Continue in Pack Chat", () => options.onDraftChat("Continue building this Pack."),
       "component-pack-button primary"));
@@ -806,10 +835,18 @@ function renderOverview(
                   ? "Review the redacted DOM and computed styles to accept this capture group."
                   : receipt.autoMask?.reason ?? "Automatic masking did not run for this capture."];
       const copy = element("div", "component-pack-queue-copy");
-      const surface = receipt.provenance && receipt.provenance.kind !== "accepted-pack"
-        ? receipt.provenance.captureContext?.surfaceId ?? receipt.evidenceId
-        : receipt.evidenceId;
-      copy.append(element("strong", "", surface), element("span", "component-pack-muted", detail));
+      const identity = captureLabel(model, receipt);
+      const surface = identity.surface;
+      const matches = history.filter((item) => captureLabel(model, item).title === identity.title &&
+        captureLabel(model, item).detail === identity.detail);
+      const ordinal = matches.indexOf(receipt) + 1;
+      const captureDetail = [
+        matches.length > 1 ? `Capture ${ordinal}` : "",
+        identity.detail,
+        receipt.review === "auto-masked" && !groupPending ? `${masks} ${masks === 1 ? "region" : "regions"} masked` : "",
+      ].filter(Boolean).join(" · ");
+      copy.append(element("strong", "", identity.title),
+        element("span", "component-pack-muted", historyItem ? captureDetail : detail));
       let textPayloadsLoaded = false;
       const acceptButton = options.onReviewEvidence && groupPending
         ? button("Accept", () => {
@@ -886,6 +923,8 @@ function renderOverview(
           if (!expanded.open) return;
           if (!mounted) {
             const content = element("div", "component-pack-capture-content");
+            content.append(element("p", "component-pack-muted", detail));
+            content.append(element("code", "component-pack-muted", receipt.evidenceId));
             content.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
             if (textSummary) content.append(textSummary);
             if (options.onReviewEvidence && receipt.review !== "rejected") {

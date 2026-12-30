@@ -1,5 +1,6 @@
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import { packRuntimeProfileV1, type PackCandidateOutputV1 } from "../src/shared/packs.js";
+import { componentFidelityInputKey } from "../src/shared/pack-component-coverage.js";
 
 const profiles = [
   { profileId: "desktop", width: 1440, height: 900, dpr: 1, uiScale: 100 as const, theme: "light" as const },
@@ -340,4 +341,89 @@ export function componentPackEditorFixture(): PackWorkspaceSnapshotV1 {
       comparedAt: "2026-11-26T22:30:00.000Z",
     }))),
   };
+}
+
+export function componentPackCaptureHistoryFixture(): PackWorkspaceSnapshotV1 {
+  const snapshot = componentPackEditorFixture();
+  const components = snapshot.candidate!.output.components.slice(0, 8);
+  snapshot.candidate!.output.components = components;
+  snapshot.candidate!.output.compatibility.renderProfiles = [profiles[0]!];
+  const design = snapshot.candidate!.output.files.find((item) => item.path === "design/values.json")!;
+  const designContent = JSON.parse(design.content);
+  for (const [index, entries] of Object.values(designContent.categories).entries()) {
+    for (const entry of entries as Array<{ evidenceId: string | null; valueReplaced?: boolean }>) {
+      delete entry.valueReplaced;
+      if (index >= 7) entry.evidenceId = null;
+    }
+  }
+  design.content = JSON.stringify(designContent);
+  const patterns = snapshot.candidate!.output.files.find((item) => item.path === "design/patterns.json")!;
+  const patternContent = JSON.parse(patterns.content);
+  for (const pattern of patternContent.patterns) {
+    pattern.evidence = pattern.evidence.filter((item: { profileId: string }) => item.profileId === "desktop");
+    pattern.layouts = pattern.layouts.filter((item: { profileId: string }) => item.profileId === "desktop");
+  }
+  patterns.content = JSON.stringify(patternContent);
+  snapshot.coveragePlan!.components = components.map((component) => ({
+    componentId: component.componentId, states: { default: { status: "capture", stateId: "default" } },
+  }));
+  snapshot.coveragePlan!.buildingBlocks = [{
+    blockId: "table-list", status: "supported", componentIds: [components[0]!.componentId],
+    patternIds: [], evidenceIds: ["evidence-resource-group-picker-default-desktop"], reason: null,
+  }];
+  snapshot.fidelity = snapshot.fidelity!.filter((item) => components.some((component) =>
+    component.componentId === item.componentId) && item.profileId === "desktop" && item.stateId === "default")
+    .map((item) => ({ ...item, status: "matched", reason: null }));
+  snapshot.patternFidelity = snapshot.patternFidelity!.filter((item) => item.profileId === "desktop")
+    .map((item) => ({ ...item, status: "matched", reason: null, structureDifferences: [] }));
+  snapshot.brief.surfaces = [{ surfaceId: "surface-home", description: "Home" }];
+  const originals = snapshot.selectedEvidence;
+  const important = [
+    ...components.map((component) => `evidence-${component.componentId}-default-desktop`),
+    ...patternDefinitions.map(([id]) => `evidence-pattern-${id}-desktop`),
+    "evidence-resource-group-picker-open-desktop",
+  ];
+  const history = [...important.map((id) => originals.find((item) => item.evidenceId === id)!),
+    ...originals.filter((item) => !important.includes(item.evidenceId)).slice(0, 37 - important.length)];
+  snapshot.selectedEvidence = originals.map((item) => {
+    const index = history.indexOf(item);
+    if (index === -1) return { ...item, representation: "dom" as const };
+    const target = index < 3 ? components[index]?.targets[0] : undefined;
+    const stateId = index < components.length ? "default" : index < 13
+      ? index === 10 ? "invalid" : "default" : index % 3 === 0 ? "hover" : "default";
+    return {
+      ...item,
+      groupId: `group-${index + 1}`,
+      review: index < 20 ? "auto-masked" as const : index < 34 ? "reviewed" as const : "rejected" as const,
+      autoMask: index < 20 ? {
+        version: 1 as const, status: "masked" as const, reason: null, framesChecked: 1, masks: Array.from({ length: 11 }, () => ({
+          x: 0, y: 0, width: 10, height: 10, kind: "form-value" as const,
+        })),
+      } : undefined,
+      provenance: item.provenance?.kind === "synthetic-browser-fixture" ? {
+        ...item.provenance,
+        captureContext: {
+          referenceId: "portal", surfaceId: "surface-home", profileId: "desktop",
+          stateDescription: stateId === "hover" ? "Hover" : stateId === "invalid" ? "Error" : "Default", stateId,
+          ...(target ? { targetId: target } : {}),
+        },
+      } : undefined,
+    };
+  }).sort((left, right) => {
+    const a = history.findIndex((item) => item.evidenceId === left.evidenceId);
+    const b = history.findIndex((item) => item.evidenceId === right.evidenceId);
+    return (a < 0 ? 1000 : a) - (b < 0 ? 1000 : b);
+  }).filter((item) => item.representation === "screenshot");
+  for (const receipt of snapshot.selectedEvidence) {
+    if (receipt.evidenceId === "evidence-resource-group-picker-open-desktop" &&
+        receipt.provenance?.kind === "synthetic-browser-fixture") {
+      receipt.provenance = { ...receipt.provenance, captureContext: {
+        referenceId: "portal", surfaceId: "surface-home", profileId: "desktop",
+        stateDescription: "Open", stateId: "open",
+      } };
+    }
+  }
+  for (const item of snapshot.fidelity) item.inputKey = componentFidelityInputKey(snapshot, item);
+  for (const item of snapshot.patternFidelity) item.inputKey = componentFidelityInputKey(snapshot, item);
+  return snapshot;
 }

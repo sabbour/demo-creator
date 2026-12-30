@@ -77,6 +77,9 @@ and rejection available for reviewed captures without repeating a Reject
 button in every row. A rejected capture stays visible in history and remains
 outside coverage and fidelity. Preserve group review: Accept becomes available
 only after the required captured text and styles are available and reviewed.
+Use the surface and target names when known, then the capture state. Distinguish
+repeated captures of the same surface and state by their order; keep technical
+identifiers in the inspection details.
 Show errors and recovery next to the affected item; do not repeat recovery
 controls for working or reviewed history. Keep Stop in the Chat composer and
 preserve the exact library acceptance gates and explicit version approval.

@@ -5394,6 +5394,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       onClosePreview: closeComponentPreview,
       loadEvidence: options.api.readPackEvidence,
       ...(options.api.decidePackAgentEvidence ? { onReviewEvidence: decideAgentEvidence } : {}),
+      onReviewAcceptance: () => { void reviewLibraryAcceptance(); },
+      onAcceptPack: () => { void acceptPack(); },
       loadArtifact: options.api.readPackArtifact,
       acceptanceReady: Boolean(acceptancePreview?.canAccept && acceptancePreview.packageContentHash &&
         sameBinding(acceptancePreview.binding, packWorkspaceBinding(snapshot))),
