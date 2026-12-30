@@ -5,6 +5,7 @@ import {
   packBuildResultSchemaV1, packRuntimeProfileSchemaV1, packLimitsV1, packPathSchema,
 } from "./packs.js";
 import { packPreviewStateSchemaV1 } from "./pack-runtime.js";
+import { packCaptureSessionSchema } from "./pack-capture-identity.js";
 import {
   packComponentBuildingBlockTaxonomy,
   packConsumerCheckResultSchemaV1,
@@ -239,6 +240,7 @@ export const packWorkspaceSnapshotSchemaV1 = z.strictObject({
     status: z.enum(["idle", "planning", "generating", "completed", "blocked", "failed", "cancelled"]),
   }).nullable(),
   brief: packBriefSchemaV1, selectedEvidence: z.array(packEvidenceReceiptSchemaV1).max(128),
+  captureSession: packCaptureSessionSchema.optional(),
   plan: packPlanSchemaV1.nullable(),
   coveragePlan: packCoveragePlanSchemaV1.nullable().optional(),
   progress: z.array(z.strictObject({

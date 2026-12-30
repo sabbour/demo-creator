@@ -19,7 +19,11 @@ import {
   componentFidelityInputKey,
 } from "../src/shared/pack-component-coverage.js";
 import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
-import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
+import { captureIdentityDigest, captureIdentityTuple, packCaptureIdentityMessage } from "../src/shared/pack-capture-identity.js";
+import { PackStore, type PackDraftPackageV1 } from "../src/main/pack-store.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   makeBinding,
   makeCandidate,
@@ -1756,24 +1760,108 @@ test("evidence check passes for complete reviewed capture groups with one site b
   await service.saveDraft(makeBinding(service.currentSnapshot()));
   const passingManifest = (saved.at(-1)!.draft as { manifest: Parameters<typeof packEvidenceGapsV1>[0] }).manifest;
   assert.deepEqual(packEvidenceGapsV1(passingManifest), []);
-
   const mismatchedBuildGroup = makeGroup("evidence-group-2", "http://127.0.0.1:55997/items/new", "workshop-other");
-  assert.ok(packEvidenceGapsV1({
-    ...passingManifest,
-    references: [...passingGroup, ...mismatchedBuildGroup],
-  }).length > 0);
-
+  assert.ok(packEvidenceGapsV1({ ...passingManifest, references: [...passingGroup, ...mismatchedBuildGroup] }).length > 0);
   const mismatchedOriginGroup = makeGroup("evidence-group-3", "http://127.0.0.1:55998/items", "workshop-2026.12.15");
-  assert.ok(packEvidenceGapsV1({
-    ...passingManifest,
-    references: [...passingGroup, ...mismatchedOriginGroup],
-  }).length > 0);
-
+  assert.ok(packEvidenceGapsV1({ ...passingManifest, references: [...passingGroup, ...mismatchedOriginGroup] }).length > 0);
   const ungrouped = passingGroup.map(({ groupId: _groupId, ...rest }) => rest);
-  assert.ok(packEvidenceGapsV1({
-    ...passingManifest,
-    references: ungrouped,
-  }).length > 0);
+  assert.ok(packEvidenceGapsV1({ ...passingManifest, references: ungrouped }).length > 0);
+});
+
+test("capture sessions freeze, bind exact groups, persist and invalidate a prior smoke and validation result", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "pack-capture-identity-"));
+    try {
+    const workspace = makeWorkspace([]);
+    const profile = workspace.brief.requestedCompatibility.renderProfiles[0]!;
+    const origin = "http://127.0.0.1:55997";
+    const url = `${origin}/items`;
+    const store = new PackStore(directory);
+    const { service } = createService({ snapshot: workspace, store });
+    const group = (id: string) => {
+      const base = {
+        sourceId: workspace.brief.sourceIds[0]!, assetId: null, groupId: id,
+        sourceRevision: 0, captureRevision: 1, locator: { kind: "public-url" as const, value: url },
+        capturedAt: "2026-12-15T00:00:00Z", productBuild: "Product build not recorded.",
+        renderProfile: profile, redaction: "reviewed" as const, review: "reviewed" as const,
+        supplyPurposes: ["local-review" as const],
+        provenance: { kind: "public-web" as const, url, workspaceId: workspace.workspaceId,
+          workspaceRevision: 0, workspaceGeneration: 1, browserId: "44444444-4444-4444-8444-444444444444",
+          browserOwnerGeneration: 1, navigationGeneration: 1 },
+      };
+      return (["screenshot", "dom", "styles"] as const).map((representation) =>
+        ({ ...makeReceipt(representation === "screenshot" ? id : `${id}-${representation}`),
+          ...base, representation }));
+    };
+    const add = (id: string) => {
+      for (const receipt of group(id)) service.attachDraftEvidence(receipt, {
+        bytes: evidenceBytes("Selected evidence only."), mimeType: "image/png",
+      }, makeBinding(service.currentSnapshot()));
+      service.recordCaptureIdentity(id, captureIdentityTuple(id, {
+        documentUrl: `${url}?private=1`, documentHash: sha256(evidenceBytes("document")),
+        resources: [{ url: `${origin}/app.js?private=2`, hash: sha256(evidenceBytes("script")) }],
+      }), url);
+    };
+    add("evidence-one");
+    add("evidence-two");
+    const candidate = makeCandidate(workspace);
+    service.replaceCandidate({ ...candidate,
+      selectedEvidenceIds: [...group("evidence-one"), ...group("evidence-two")].map((item) => item.evidenceId),
+      components: candidate.components.map((component) => ({ ...component,
+        evidenceIds: ["evidence-one", "evidence-two"] })),
+    }, makeBinding(service.currentSnapshot()));
+    await service.saveDraft(makeBinding(service.currentSnapshot()));
+    const before = service.currentSnapshot();
+    assert.equal(before.captureSession?.frozen, false);
+    const digest = captureIdentityDigest(before.captureSession!, sha256)!;
+    await service.validateCandidate(makeBinding(before));
+    const frozen = service.currentSnapshot();
+    assert.equal(frozen.captureSession?.digest, digest);
+    assert.equal(frozen.captureSession?.frozen, true);
+    assert.deepEqual(frozen.selectedEvidence.map((item) => item.captureIdentity), frozen.selectedEvidence.map(() => ({
+      sessionId: frozen.captureSession!.sessionId, digest,
+    })));
+    await service.saveDraft(makeBinding(frozen));
+    const stored = await store.loadWorkspace(workspace.workspaceId);
+    assert.ok(stored);
+    const draft = stored.draftPackage!;
+    assert.deepEqual(draft.manifest.productBuild, { status: "captured", value: digest, kind: "fingerprint", sessionId: frozen.captureSession!.sessionId });
+    assert.deepEqual(packEvidenceGapsV1(draft.manifest), []);
+    const tampered = new PackCreatorService({
+      ...frozen, captureSession: { ...frozen.captureSession!, tuples: frozen.captureSession!.tuples.slice(0, 1) },
+    }, {
+      model: { isModelAvailable: () => true, generatePackCandidate: async () => null },
+      evidenceReader: { read: async () => ({ mimeType: "image/png", bytes: evidenceBytes() }) },
+      store,
+    }, draft);
+    assert.equal(tampered.currentSnapshot().captureSession?.frozen, false);
+    assert.equal(tampered.currentSnapshot().captureSession?.digest, null);
+    const reopened = new PackCreatorService(stored.snapshot, {
+      model: { isModelAvailable: () => true, generatePackCandidate: async () => null },
+      evidenceReader: { read: async () => ({ mimeType: "image/png", bytes: evidenceBytes() }) },
+      store,
+    }, draft);
+    assert.equal(reopened.currentSnapshot().captureSession?.frozen, true);
+    reopened.recordCaptureIdentity("evidence-three", captureIdentityTuple("evidence-three", {
+      documentUrl: url, documentHash: sha256(evidenceBytes("document")),
+      resources: [{ url: `${origin}/app.js`, hash: sha256(evidenceBytes("script")) }],
+    }), url);
+    const changed = reopened.currentSnapshot();
+    assert.equal(changed.captureSession?.sessionId, frozen.captureSession!.sessionId);
+    assert.equal(changed.captureSession?.frozen, false);
+    assert.equal(changed.captureSession?.digest, null);
+    assert.equal(changed.captureSession?.changed, true);
+    assert.equal(changed.consumerCheck, null);
+    assert.ok(changed.findings.some((item) => item.message === packCaptureIdentityMessage));
+    assert.ok(changed.selectedEvidence.every((item) => !item.captureIdentity));
+  await reopened.saveDraft(makeBinding(changed));
+  const invalidated = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(invalidated?.snapshot.captureSession?.frozen, false);
+  assert.equal(invalidated?.snapshot.captureSession?.digest, null);
+  assert.equal(invalidated?.draftPackage?.manifest.build.status, "not-run");
+  assert.equal(invalidated?.draftPackage?.manifest.validation.find((item) => item.check === "schema")?.status, "passing");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("rejecting a capture removes it from component links and references, and replaceCandidate does not re-link it", async () => {

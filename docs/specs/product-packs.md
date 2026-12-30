@@ -3610,7 +3610,11 @@ starting the next:
    on the saved buildable kit while evidence and isolation still block acceptance.
 2. Connect the native isolation runner.
 3. Save capture groups and record build identity. Give the local test site a
-   stable build ID.
+   stable build ID, or leave it out to exercise the session fingerprint.
+   For the fingerprint, capture each page after Main starts observing it.
+   Reload a page that was already open before Main attached. Validate again
+   after adding a capture to a frozen session, then run smoke for the saved
+   package.
 
 Accept a Pack through this workflow after all three steps are in place. Require
 all six checks and a passing smoke result for the exact saved package.

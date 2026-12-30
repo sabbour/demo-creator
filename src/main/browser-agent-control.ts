@@ -73,6 +73,7 @@ import {
   isPackCaptureTimeoutError,
   packCaptureCoordinator,
 } from "./pack-capture-coordinator.js";
+import { PackCaptureResponses } from "./pack-capture-responses.js";
 
 const requireFromMain = createRequire(__filename);
 
@@ -875,6 +876,7 @@ export class BrowserAgentControl {
   private readonly promotedScopeAliases = new Map<string, string>();
   private readonly observedAssetPages = new WeakSet<Page>();
   private readonly observedNavigationPages = new WeakSet<Page>();
+  private readonly captureResponses = new PackCaptureResponses();
   private readonly observedDiagnosticPages = new WeakSet<Page>();
   private readonly pageDiagnosticCleanups = new Map<Page, () => void>();
   private readonly cdpTargetSessions = new WeakMap<Browser, CDPSession>();
@@ -9455,6 +9457,15 @@ export class BrowserAgentControl {
     return readSiteBuildId(page);
   }
 
+  async captureResponseIdentity(groupId: string, url: string) {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack" || !this.browser || !this.browserId) return null;
+    const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId ?? undefined);
+    if (this.unapprovedOriginFor(address, owner)) return null;
+    this.captureResponses.observe(page);
+    return this.captureResponses.snapshot(page, groupId, url);
+  }
+
   async capturePairedComponentStructure<T>(
     target: { selector?: string; elementId?: string },
     operation: () => Promise<T>,
@@ -9756,6 +9767,7 @@ export class BrowserAgentControl {
     const currentUrl = typeof page.url === "function" ? page.url() : "";
     this.lastObservedUrlByPage.set(page, currentUrl);
     this.observePageDiagnostics(page);
+    this.captureResponses.observe(page);
     if (this.observedNavigationPages.has(page) || typeof page.on !== "function") return;
     this.observedNavigationPages.add(page);
     page.on("close", () => {

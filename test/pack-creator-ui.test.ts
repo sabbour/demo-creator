@@ -42,6 +42,7 @@ import {
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 import { shouldCollapsePackChatFailure } from "../src/renderer/pack-chat-request.js";
 import { summarizePackCaptureGroup } from "../src/renderer/pack-capture-group-summary.js";
+import { captureIdentityGap, packCaptureIdentityMessage } from "../src/shared/pack-capture-identity.js";
 
 test("renderer source does not create CSP-blocked inline style attributes", async () => {
   const pending = ["src/renderer"];
@@ -801,6 +802,7 @@ before(async () => {
         };
       }
       if (specifier === "../shared/pack-component-coverage.js") return { componentPackCoverage };
+      if (specifier === "../shared/pack-capture-identity.js") return { captureIdentityGap, packCaptureIdentityMessage };
       throw new Error(`Unexpected renderer import: ${specifier}`);
     },
   };

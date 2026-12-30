@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { packFidelityPolicySchemaV1 } from "./pack-usability.js";
 import { isAllowedPublicReferenceUrl } from "./reference-browser.js";
+import { packCaptureIdentitySchema } from "./pack-capture-identity.js";
 
 export const packLimitsV1 = Object.freeze({
   sourceFiles: 64,
@@ -544,6 +545,7 @@ export const packEvidenceReceiptSchemaV1 = z.strictObject({
   sha256: packHashSchema, sourceRevision: packRevisionSchema, captureRevision: packRevisionSchema,
   locator: z.strictObject({ kind: z.enum(["opaque", "public-url"]), value: packTextSchema }),
   capturedAt: packTimeSchema, productBuild: packTextSchema,
+  captureIdentity: packCaptureIdentitySchema.optional(),
   renderProfile: packRenderProfileSchemaV1.nullable(),
   redaction: z.enum(["reviewed", "not-required"]), review: z.enum(["pending", "reviewed", "auto-masked", "rejected"]),
   rights: packRightsSchemaV1.optional(), supplyPurposes: z.array(z.enum(["local-review", "model-context", "pack-asset"])).min(1).max(3),
@@ -680,7 +682,8 @@ const manifestFields = {
   schemaVersion: z.literal(1), identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,
   runtimeManifestHash: packHashSchema,
   productBuild: z.discriminatedUnion("status", [
-    z.strictObject({ status: z.literal("captured"), value: packTextSchema }),
+    z.strictObject({ status: z.literal("captured"), value: packTextSchema,
+      kind: z.enum(["site", "fingerprint"]).optional(), sessionId: packIdSchema.optional() }),
     z.strictObject({ status: z.literal("missing"), reason: packTextSchema }),
   ]),
   components: z.array(packManifestComponentSchemaV1).max(64),

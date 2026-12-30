@@ -1148,6 +1148,8 @@ packWorkspaces = new PackCreatorWorkspaceService({
   capturePairedComponentStructure: (window, target, operation) =>
     getBrowserAgentControl(window as BrowserWindow).capturePairedComponentStructure(target, operation),
   readSiteBuildId: (window) => getBrowserAgentControl(window as BrowserWindow).readSiteBuildId(),
+  captureResponseIdentity: (window, groupId, url) =>
+    getBrowserAgentControl(window as BrowserWindow).captureResponseIdentity(groupId, url),
   capturePreviewAt: (_window, binding, target) => packPreviewRendererHost.captureAtViewport(binding, target),
   recordLifecycle: (event, details) => {
     void copilot.recordLifecycle(event, details).catch(() => undefined);

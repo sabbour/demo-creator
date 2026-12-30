@@ -1511,6 +1511,8 @@ export interface PackCreatorWorkspaceOptions {
     operation: () => Promise<T>,
   ): Promise<{ capture: T; structure: PairedComponentStructure }>;
   readSiteBuildId?(window: ReferenceBrowserWindow): Promise<string | null>;
+  captureResponseIdentity?(window: ReferenceBrowserWindow, groupId: string, url: string):
+    Promise<import("../shared/pack-capture-identity.js").PackCaptureTuple | null>;
   /** Captures the isolated preview at a source capture's CSS viewport. */
   capturePreviewAt?(
     window: ReferenceBrowserWindow,
@@ -1630,6 +1632,7 @@ export class PackCreatorWorkspaceService {
     binding: PackWorkspaceBindingV1;
     capture: PackBrowserCapturePreviewV1;
     structure?: PairedComponentStructure;
+    identityTuple?: import("../shared/pack-capture-identity.js").PackCaptureTuple | null;
   }>>();
   private readonly creationTasks = new WeakMap<ReferenceBrowserWindow, ActivePackCreationTask>();
   private readonly pendingPackChatReviews = new WeakMap<ReferenceBrowserWindow, PendingPackChatReview>();
@@ -6467,7 +6470,7 @@ export class PackCreatorWorkspaceService {
   ): PackEvidenceReviewItemV1 {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
-    const evidenceId = `evidence-${randomUUID()}`;
+    const evidenceId = `evidence-${capture.captureId.slice("capture-".length)}`;
     const bytes = masking.bytes ?? capture.bytes;
     if (capture.provenance.kind === "accepted-pack") {
       throw new Error("An accepted Pack receipt cannot create browser evidence.");
@@ -6484,7 +6487,7 @@ export class PackCreatorWorkspaceService {
       evidenceId,
       sourceId: capture.referenceId,
       assetId: null,
-      ...(pairedPayloads ? { groupId: evidenceId } : {}),
+      ...(pairedPayloads || this.options.captureResponseIdentity ? { groupId: evidenceId } : {}),
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
       byteCount: bytes.byteLength,
@@ -6546,6 +6549,10 @@ export class PackCreatorWorkspaceService {
           mimeType: "application/json",
         }, workspaceBinding(workspace.service.currentSnapshot()));
       }
+    }
+    if (capture.provenance.kind === "public-web" && this.options.captureResponseIdentity) {
+      const tuple = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityTuple ?? null;
+      workspace.service.recordCaptureIdentity(evidenceId, tuple, capture.provenance.url);
     }
     const selected = workspace.evidenceStore.reviewItems(
       workspace.service.currentSnapshot().selectedEvidence.map((item) => item.evidenceId),
@@ -11343,7 +11350,12 @@ export class PackCreatorWorkspaceService {
         capture.bytes.fill(0);
         throw new Error("The Pack workspace has too much unreviewed browser capture data.");
       }
-      pending.set(capture.captureId, { binding: effectiveBinding, capture, ...(structure ? { structure } : {}) });
+      const groupId = `evidence-${capture.captureId.slice("capture-".length)}`;
+      const identityTuple = captured.origin.kind === "public-web" && this.options.captureResponseIdentity
+        ? await this.options.captureResponseIdentity(window, groupId, captured.origin.url)
+        : null;
+      pending.set(capture.captureId, { binding: effectiveBinding, capture, ...(structure ? { structure } : {}),
+        ...(this.options.captureResponseIdentity ? { identityTuple } : {}) });
       for (const [priorCaptureId, prior] of pending) {
         if (priorCaptureId !== capture.captureId &&
             prior.binding.workspaceId === effectiveBinding.workspaceId) {
@@ -11396,7 +11408,7 @@ export class PackCreatorWorkspaceService {
       throw new Error("The browser capture changed before it was reviewed.");
     }
 
-    const evidenceId = `evidence-${randomUUID()}`;
+    const evidenceId = `evidence-${pending.capture.captureId.slice("capture-".length)}`;
     const provenance = pending.capture.provenance;
     const evidenceBytes = review.redactedBytes ?? pending.capture.bytes;
     if (review.redaction === "reviewed") {
@@ -11422,7 +11434,7 @@ export class PackCreatorWorkspaceService {
       evidenceId,
       sourceId: pending.capture.referenceId,
       assetId: null,
-      ...(pairedPayloads ? { groupId: evidenceId } : {}),
+      ...(pairedPayloads || this.options.captureResponseIdentity ? { groupId: evidenceId } : {}),
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
       byteCount: evidenceBytes.byteLength,
@@ -11481,6 +11493,12 @@ export class PackCreatorWorkspaceService {
       registered = true;
     } finally {
       review.redactedBytes?.fill(0);
+    }
+    if (provenance.kind === "public-web" && this.options.captureResponseIdentity) {
+      workspace.service.recordCaptureIdentity(evidenceId, pending.identityTuple ?? null, provenance.url);
+      void this.saveComponentWorkspaceForAgent(window, workspace).catch((error) => {
+        console.error("Pack capture session persistence failed:", error);
+      });
     }
     if (registered) {
       pending.capture.bytes.fill(0);
@@ -11909,6 +11927,15 @@ export class PackCreatorWorkspaceService {
       } : {}),
     }, draftPackage, saved, initialEvidence);
     const unsubscribeSnapshot = service.onSnapshot((next) => {
+      const selected = new Map(next.selectedEvidence.map((receipt) => [receipt.evidenceId, receipt]));
+      for (const item of evidenceStore.reviewItems()) {
+        const receipt = selected.get(item.receipt.evidenceId);
+        if (receipt && JSON.stringify(receipt.captureIdentity) !== JSON.stringify(item.receipt.captureIdentity)) {
+          evidenceStore.updateCaptureIdentity(item.receipt.evidenceId, receipt.captureIdentity);
+        } else if (!receipt && next.captureSession && !next.captureSession.digest && item.receipt.captureIdentity) {
+          evidenceStore.updateCaptureIdentity(item.receipt.evidenceId, undefined);
+        }
+      }
       const activeChat = this.activePackChatRequests.get(window);
       if (activeChat?.workspace.kind === "component" &&
           activeChat.workspace.workspace.service === service &&
