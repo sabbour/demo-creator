@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { packDependencyPinSchemaV1 } from "./packs.js";
-import { prototypeInteractionManifestSchemaV1 } from "./prototype-stage.js";
+import { prototypeInteractionManifestSchemaV1, prototypeStageSnapshotSchemaV1 } from "./prototype-stage.js";
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u);
 const hash = z.string().regex(/^[a-f0-9]{64}$/u);
@@ -45,6 +45,13 @@ export const prototypeAppliedArtifactsSchemaV1 = z.strictObject({
   manifest: prototypeInteractionManifestSchemaV1,
 });
 export type PrototypeAppliedArtifactsV1 = z.infer<typeof prototypeAppliedArtifactsSchemaV1>;
+
+export const prototypeStageReadinessSchemaV1 = z.strictObject({
+  instanceId: id,
+  contentHash: hash,
+  snapshot: prototypeStageSnapshotSchemaV1,
+});
+export type PrototypeStageReadinessV1 = z.infer<typeof prototypeStageReadinessSchemaV1>;
 
 export const prototypeCompositionSchemaV1 = z.strictObject({
   packId: z.string().min(1).max(255),
@@ -118,6 +125,7 @@ export const prototypeCandidateSchemaV1 = z.strictObject({
   previewHtml: z.string().min(1).max(2_000_000),
   compositions: z.array(prototypeCompositionSchemaV1).min(1).max(32).optional(),
   reviewHash: hash.optional(),
+  stageReadiness: prototypeStageReadinessSchemaV1.optional(),
   checks: z.array(z.strictObject({
     id: z.string().min(1).max(80),
     status: z.enum(["passing", "failing"]),
@@ -158,6 +166,7 @@ export const prototypeIpcChannels = {
   edit: "prototype:edit",
   stop: "prototype:stop",
   applied: "prototype:applied",
+  confirmStage: "prototype:confirm-stage",
 } as const;
 
 export const prototypeCreateRequestSchemaV1 = z.strictObject({
@@ -181,4 +190,6 @@ export interface PrototypeApi {
   ): Promise<PrototypeStateV1>;
   stopPrototype(prototypeId: string): Promise<PrototypeStateV1>;
   loadAppliedPrototype(prototypeId: string, revision: number, contentHash: string): Promise<PrototypeAppliedArtifactsV1>;
+  confirmPrototypeStage(prototypeId: string, candidateId: string, candidateHash: string,
+    instanceId: string, snapshot: z.infer<typeof prototypeStageSnapshotSchemaV1>): Promise<PrototypeStateV1>;
 }

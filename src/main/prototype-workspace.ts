@@ -16,7 +16,8 @@ import {
   type PrototypeStateV1,
   type PrototypeAppliedArtifactsV1,
 } from "../shared/prototype.js";
-import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource } from "../shared/prototype-stage.js";
+import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource, prototypeStageSnapshotSchemaV1,
+  type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import {
   checkPackConsumerComposition,
   packConsumerManifestSchemaV2,
@@ -76,7 +77,7 @@ export class PrototypeWorkspace {
     if (!version) throw new Error(`Applied Prototype revision ${revision} with the requested content hash is missing.`);
     if (!version.artifacts) throw new Error(`Applied Prototype revision ${revision} has no saved stage. Apply a new demo-ready version.`);
     const artifacts = version.artifacts;
-    if (digest(artifacts.previewHtml) !== artifacts.previewHash ||
+    if (!version.reviewHash || digest(artifacts.previewHtml) !== artifacts.previewHash ||
         digest(artifacts.manifestJson ?? manifestBytes(artifacts.manifest)) !== artifacts.manifestHash ||
         !manifestMatches(artifacts.manifest, artifacts.manifestJson) ||
         (version.reviewHash && digest(JSON.stringify({
@@ -101,6 +102,52 @@ export class PrototypeWorkspace {
       }
     }
     return undefined;
+  }
+
+  async confirmPrototypeStage(prototypeId: string, candidateId: string, candidateHash: string,
+    instanceId: string, snapshot: PrototypeStageSnapshotV1): Promise<PrototypeStateV1> {
+    return this.options.projectStore.withProjectWriteLock(async () => {
+      const context = this.options.projectStore.getOpenProjectContext();
+      const state = await this.readState();
+      const prototype = this.requirePrototype(state, prototypeId);
+      const candidate = prototype.candidate;
+      if (!candidate || candidate.id !== candidateId || candidate.contentHash !== candidateHash ||
+          candidate.projectVersion !== context.version || candidate.prototypeRevision !== prototype.revision) {
+        throw new Error("The displayed Prototype candidate changed. Refresh review before confirming its stage.");
+      }
+      if (!candidate.manifest || !candidate.compositions || !candidate.reviewHash ||
+          candidate.reviewHash !== candidateReviewHash(candidate, context.project.id) ||
+          candidate.contentHash !== candidateDigest(candidate) || !manifestMatches(candidate.manifest, candidate.manifestJson)) {
+        throw new Error("The reviewed Prototype bytes changed. Refresh review before confirming its stage.");
+      }
+      if (!instanceId.startsWith(`${candidateId}-`) ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(instanceId.slice(candidateId.length + 1))) {
+        throw new Error("The stage instance does not belong to this candidate.");
+      }
+      const parsed = prototypeStageSnapshotSchemaV1.parse(snapshot);
+      const controls = candidate.manifest.screens.find((screen) => screen.screenId === candidate.manifest!.initialScreenId)!.controls;
+      const unavailable = controls.filter((control) => !parsed.controls?.some((item) =>
+        item.target === control.target && item.kind === control.kind && item.available));
+      const hasInitialInteraction = candidate.manifest.interactions.some((item) => item.screenId === candidate.manifest!.initialScreenId);
+      if (parsed.activeScreenId !== candidate.manifest.initialScreenId || !parsed.settled ||
+          !parsed.controls || !controls.length || !hasInitialInteraction || unavailable.length) {
+        delete candidate.stageReadiness;
+        candidate.checks = candidate.checks.filter((item) => item.id !== "stage-manifest");
+        candidate.checks.push({
+          id: "stage-manifest", status: "failing",
+          message: unavailable.length
+            ? `The stage control "${unavailable.map((item) => item.target).join(", ")}" is missing, disabled, or ambiguous. Mark a unique usable control on the initial screen and build again.`
+            : "The stage needs a live interaction on its initial screen. Mark a usable control, declare its interaction, and build again.",
+        });
+        await this.writeState(state);
+        return publicState(state);
+      }
+      candidate.stageReadiness = { instanceId, contentHash: candidateHash, snapshot: parsed };
+      candidate.checks = candidate.checks.filter((item) => item.id !== "stage-manifest");
+      candidate.checks.push({ id: "stage-manifest", status: "passing", message: "The stage is ready and its initial controls are available." });
+      await this.writeState(state);
+      return publicState(state);
+    });
   }
 
   async create(value: unknown): Promise<PrototypeStateV1> {
@@ -304,11 +351,16 @@ export class PrototypeWorkspace {
           candidate.inputHash !== prototype.task?.inputHash) {
         throw new Error("The Prototype input changed. Build and review a new candidate.");
       }
-      if (candidate.checks.some((check) => check.status === "failing")) {
-        throw new Error("A Prototype check failed. Fix the candidate before Apply.");
-      }
       if (candidate.manifest && (!candidate.compositions || !candidate.reviewHash)) {
         throw new Error("The Prototype candidate has no verified stage bytes. Refresh review before applying.");
+      }
+      if (candidate.manifest && (!candidate.stageReadiness || candidate.stageReadiness.contentHash !== candidateHash ||
+          !candidate.stageReadiness.instanceId.startsWith(`${candidateId}-`))) {
+        const stage = candidate.checks.find((item) => item.id === "stage-manifest");
+        throw new Error(`The Prototype stage is not ready. ${stage?.message ?? "Open review and wait for its controls to respond."}`);
+      }
+      if (candidate.checks.some((check) => check.status === "failing")) {
+        throw new Error("A Prototype check failed. Fix the candidate before Apply.");
       }
       if (candidate.compositions && (candidate.reviewHash !== candidateReviewHash(candidate, context.project.id) ||
           candidate.contentHash !== candidateDigest(candidate) || !manifestMatches(candidate.manifest, candidate.manifestJson))) {
@@ -462,8 +514,8 @@ export class PrototypeWorkspace {
       : { id: "offline-build", status: "failing", message: preview.error });
     if (output.manifest) checks.push({
       id: "stage-manifest",
-      status: "passing",
-      message: "The stage manifest declares screens, controls, and interactions.",
+      status: "failing",
+      message: "Open the candidate preview and wait for its stage controls to respond.",
     });
     const candidate = {
       id: randomUUID(),
@@ -949,5 +1001,11 @@ export function registerPrototypeIpc(
       z.string().min(1).parse(id), z.number().int().positive().parse(revision),
       z.string().regex(/^[a-f0-9]{64}$/u).parse(contentHash),
     );
+  });
+  ipcMain.handle(prototypeIpcChannels.confirmStage, (event, id, candidateId, candidateHash, instanceId, snapshot) => {
+    requireTrustedWindow(event);
+    return workspace.confirmPrototypeStage(z.string().min(1).parse(id), z.string().min(1).parse(candidateId),
+      z.string().regex(/^[a-f0-9]{64}$/u).parse(candidateHash), z.string().min(1).parse(instanceId),
+      prototypeStageSnapshotSchemaV1.parse(snapshot));
   });
 }

@@ -17,6 +17,12 @@ const manifest = {
   ],
   interactions: [{ interactionId: "next", screenId: "home", target: "next", kind: "click" as const, destinationScreenId: "details" }],
 };
+const ready = (available = true) => ({
+  activeScreenId: "home", settled: true,
+  controls: [{ target: "next", kind: "click" as const, available }],
+});
+const confirm = (workspace: PrototypeWorkspace, candidate: { prototypeId: string; id: string; contentHash: string }, available = true) =>
+  workspace.confirmPrototypeStage(candidate.prototypeId, candidate.id, candidate.contentHash, `${candidate.id}-${randomUUID()}`, ready(available));
 
 async function fixture(t: Parameters<typeof makeTestDirectory>[0]) {
   const directory = (await makeTestDirectory(t, ".test-prototype-applied-")).path;
@@ -94,7 +100,9 @@ test("applied stage survives candidate removal, a new Apply, and reopening; lega
   const candidate = await f.candidate(first);
   assert.match(candidate.previewHtml, /demo-creator:prototype-stage/u);
   assert.deepEqual(candidate.manifest, f.manifest);
-  assert.equal(candidate.checks.every((item) => item.status === "passing"), true);
+  assert.equal(candidate.checks.find((item) => item.id === "stage-manifest")?.status, "failing");
+  await assert.rejects(first.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /stage is not ready/u);
+  await confirm(first, candidate);
   const applied = await first.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
   assert.equal(applied.prototypes[0]!.candidate, undefined);
   assert.equal(applied.prototypes[0]!.versions[0]!.artifacts, undefined);
@@ -111,6 +119,7 @@ test("applied stage survives candidate removal, a new Apply, and reopening; lega
   f.setResult(f.output("Later"));
   await reopened.start(candidate.prototypeId, "Build a second stage.");
   const second = (await reopened.refresh(candidate.prototypeId)).prototypes[0]!.candidate!;
+  await confirm(reopened, second);
   await reopened.apply(candidate.prototypeId, second.id, second.contentHash);
   const exact = await f.workspace().loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash);
   assert.equal(exact.previewHtml, candidate.previewHtml);
@@ -128,6 +137,7 @@ test("Apply rejects changed candidate bytes, stale project revision, and interru
   const f = await fixture(t);
   const workspace = f.workspace();
   const candidate = await f.candidate(workspace);
+  await confirm(workspace, candidate);
   const original = await f.loadState();
   const changed = structuredClone(original);
   changed.prototypes[0].candidate.previewHtml += "changed";
@@ -152,6 +162,7 @@ test("saved preview and manifest hashes reject altered bytes even when an artifa
   const f = await fixture(t);
   const workspace = f.workspace();
   const candidate = await f.candidate(workspace);
+  await confirm(workspace, candidate);
   await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
   const original = await f.loadState();
   const changed = structuredClone(original);
@@ -170,6 +181,11 @@ test("saved preview and manifest hashes reject altered bytes even when an artifa
   const bytesChange = structuredClone(original);
   bytesChange.prototypes[0].versions[0].artifacts.manifestJson += " ";
   await f.saveState(bytesChange);
+  await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /hashes do not match/u);
+  await f.saveState(original);
+  const missingReviewHash = structuredClone(original);
+  delete missingReviewHash.prototypes[0].versions[0].reviewHash;
+  await f.saveState(missingReviewHash);
   await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /hashes do not match/u);
 });
 
@@ -194,4 +210,15 @@ test("an older stage candidate without verified bytes requires fresh review", as
   await f.saveState(state);
   await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /no verified stage bytes/u);
   assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
+});
+
+test("a live stage with a missing control fails confirmation and cannot Apply", async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  const failed = await confirm(workspace, candidate, false);
+  assert.match(failed.prototypes[0]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.message, /missing, disabled, or ambiguous/u);
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /missing, disabled, or ambiguous/u);
+  await confirm(workspace, candidate);
+  assert.equal((await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash)).prototypes[0]!.versions.length, 1);
 });
