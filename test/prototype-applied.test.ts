@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { build } from "esbuild";
 import { PrototypeWorkspace } from "../src/main/prototype-workspace.js";
 import { prototypeStageUrl } from "../src/shared/prototype-stage.js";
 import { makeTestDirectory } from "./helpers.js";
@@ -94,7 +96,7 @@ async function fixture(t: Parameters<typeof makeTestDirectory>[0]) {
   };
   return { workspace, candidate, loadState, saveState, setResult: (value: string) => { result = value; },
     output, setVersion: (value: string) => { version = value; },
-    setPin: (value: string) => { pin.contentHash = value; }, project, manifest };
+    setPin: (value: string) => { pin.contentHash = value; }, project, manifest, directory };
 }
 
 test("applied stage survives candidate removal, a new Apply, and reopening; legacy versions stay readable", async (t) => {
@@ -268,4 +270,31 @@ test("closing or reopening the stage invalidates readiness and a different insta
   await assert.rejects(apply(reopened, candidate), /stage is not ready/u);
   await confirm(reopened, candidate);
   assert.equal((await apply(reopened, candidate)).prototypes[0]!.versions.length, 1);
+});
+
+test("real Electron serves the exact applied stage after candidate removal", { timeout: 60_000 }, async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  await confirm(workspace, candidate);
+  await apply(workspace, candidate);
+  const artifacts = await workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash);
+  await build({ entryPoints: ["src/main/prototype-workspace.ts"], bundle: true, platform: "node", format: "cjs",
+    external: ["esbuild"], outfile: path.join(f.directory, "workspace.cjs") });
+  await build({ entryPoints: ["src/main/prototype-stage.ts"], bundle: true, platform: "node", format: "cjs",
+    outfile: path.join(f.directory, "stage.cjs") });
+  const electron = (await import("electron")).default;
+  const environment: NodeJS.ProcessEnv = { ...process.env, APPLIED_STAGE_TEST_ROOT: f.directory, APPLIED_STAGE_TEST_ID: artifacts.stageId,
+    APPLIED_STAGE_TEST_PROJECT: f.project.id };
+  delete environment.ELECTRON_RUN_AS_NODE;
+  const child = spawn(String(electron), [path.join(process.cwd(), "test", "prototype-applied-electron.cjs")],
+    { cwd: process.cwd(), env: environment, stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+  child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  const exit = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(exit, 0, `${stdout}\n${stderr}`);
+  assert.match(stdout, /APPLIED_STAGE:Original/u);
 });
