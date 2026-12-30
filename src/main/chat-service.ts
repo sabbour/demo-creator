@@ -289,7 +289,7 @@ export class ChatService {
     const sourceStory = validateStory(edition.story);
     const demo = edition.prototypeVersionRef
       ? { pin: structuredClone(edition.prototypeVersionRef), manifest: await this.demoManifest(edition.prototypeVersionRef),
-          rewrite: /\b(rewrite|reword|change|revise|replace|update)\b.*\b(narration|narrations|wording|spoken|voiceover|script)\b|\b(narration|narrations|wording|spoken|voiceover|script)\b.*\b(rewrite|reword|change|revise|replace|update)\b/iu.test(message) }
+          rewrite: demoNarrationRewrite(message) }
       : undefined;
     const validatedPackReferences = await this.validatePackReferences(packReferences);
     const scope = [editionId];
@@ -1289,6 +1289,9 @@ export class ChatService {
         this.batchCandidate = undefined;
       }
       const diff = buildStoryDiff(request.sourceStory, story);
+      if (request.demo && !generated.clarification && diff.length && !story.cues.some((cue) => cue.actions.length)) {
+        throw new Error("The demo proposal needs at least one planned action.");
+      }
       const candidateId = randomUUID();
       const record: CandidateRecord = {
         message: generated.message,
@@ -1530,7 +1533,7 @@ export class ChatService {
       delete action.target;
       delete action.prototypeInteraction;
     }
-    candidate.story = normalizeDemoProposal(candidate.beforeStory, story, candidate.demo.manifest, true);
+    candidate.story = normalizeDemoProposal(candidate.beforeStory, story, candidate.demo.manifest, true, false);
     if (candidate.demo.clarification?.cueId === cueId && interactionId) delete candidate.demo.clarification;
     if (!interactionId && candidate.originalClarification?.cueId === cueId) candidate.demo.clarification = candidate.originalClarification;
     candidate.diff = buildStoryDiff(candidate.beforeStory, candidate.story);
@@ -2070,11 +2073,31 @@ export class ChatService {
   private assertDemoClarification(clarification: DemoClarification, request: PreparedRequest, story: Story): void {
     const cue = story.cues.find((item) => item.id === clarification.cueId);
     if (!cue || !request.demo) throw new Error("The clarification must identify a cue in the proposed Story.");
+    let expectedScreen = request.demo.manifest.initialScreenId;
+    for (const item of story.cues) {
+      if (item.id === cue.id) break;
+      for (const action of item.actions) {
+        const mapping = item.prototypeScreenId && action.prototypeInteraction
+          ? request.demo.manifest.interactions.find((interaction) => interaction.screenId === item.prototypeScreenId &&
+            interaction.interactionId === action.prototypeInteraction?.interactionId && interaction.target === action.target &&
+            interaction.kind === action.kind) : undefined;
+        if (mapping?.destinationScreenId) expectedScreen = mapping.destinationScreenId;
+      }
+    }
     if (!clarification.choices.every((choice) => request.demo!.manifest.interactions.some((item) =>
-      item.screenId === cue.prototypeScreenId && item.interactionId === choice.interactionId && item.target === choice.target))) {
+      item.screenId === (cue.prototypeScreenId ?? expectedScreen) && item.interactionId === choice.interactionId && item.target === choice.target))) {
       throw new Error(`Cue "${cue.id}" has an unsupported clarification choice.`);
     }
   }
+}
+
+function demoNarrationRewrite(message: string): boolean {
+  const noun = String.raw`(?:narration|narrations|wording|spoken(?: text)?|voiceover|script)`;
+  const verb = String.raw`(?:rewrite|reword|change|revise|replace|update)`;
+  const article = String.raw`(?:(?:the|existing|current|saved|original|same)\s+)*`;
+  const negative = new RegExp(String.raw`\b(?:do not|don't|never|not|without)\s+(?:${verb}\s+${article})?${noun}\b|\b(?:keep|preserve|retain|leave)\s+${article}${noun}\b`, "iu");
+  const positive = new RegExp(String.raw`\b${verb}\s+${article}${noun}\b|\b${noun}\s+(?:should\s+|must\s+)?(?:be\s+)?${verb}\b`, "iu");
+  return message.split(/[.!?;]|\bbut\b/iu).some((clause) => !negative.test(clause) && positive.test(clause));
 }
 
 function withoutSourceStory(request: PreparedRequest): ChatRequestPreview {
