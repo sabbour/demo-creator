@@ -21,8 +21,11 @@ const ready = (available = true) => ({
   activeScreenId: "home", settled: true,
   controls: [{ target: "next", kind: "click" as const, available }],
 });
+const instance = (candidate: { id: string }) => `${candidate.id}-00000000-0000-4000-8000-000000000001`;
 const confirm = (workspace: PrototypeWorkspace, candidate: { prototypeId: string; id: string; contentHash: string }, available = true) =>
-  workspace.confirmPrototypeStage(candidate.prototypeId, candidate.id, candidate.contentHash, `${candidate.id}-${randomUUID()}`, ready(available));
+  workspace.confirmPrototypeStage(candidate.prototypeId, candidate.id, candidate.contentHash, instance(candidate), ready(available));
+const apply = (workspace: PrototypeWorkspace, candidate: { prototypeId: string; id: string; contentHash: string }) =>
+  workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash, instance(candidate));
 
 async function fixture(t: Parameters<typeof makeTestDirectory>[0]) {
   const directory = (await makeTestDirectory(t, ".test-prototype-applied-")).path;
@@ -101,9 +104,9 @@ test("applied stage survives candidate removal, a new Apply, and reopening; lega
   assert.match(candidate.previewHtml, /demo-creator:prototype-stage/u);
   assert.deepEqual(candidate.manifest, f.manifest);
   assert.equal(candidate.checks.find((item) => item.id === "stage-manifest")?.status, "failing");
-  await assert.rejects(first.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /stage is not ready/u);
+  await assert.rejects(apply(first, candidate), /stage is not ready/u);
   await confirm(first, candidate);
-  const applied = await first.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
+  const applied = await apply(first, candidate);
   assert.equal(applied.prototypes[0]!.candidate, undefined);
   assert.equal(applied.prototypes[0]!.versions[0]!.artifacts, undefined);
   const reopened = f.workspace();
@@ -120,7 +123,7 @@ test("applied stage survives candidate removal, a new Apply, and reopening; lega
   await reopened.start(candidate.prototypeId, "Build a second stage.");
   const second = (await reopened.refresh(candidate.prototypeId)).prototypes[0]!.candidate!;
   await confirm(reopened, second);
-  await reopened.apply(candidate.prototypeId, second.id, second.contentHash);
+  await apply(reopened, second);
   const exact = await f.workspace().loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash);
   assert.equal(exact.previewHtml, candidate.previewHtml);
   assert.notEqual((await f.workspace().loadAppliedPrototype(candidate.prototypeId, 2, second.contentHash)).previewHtml, candidate.previewHtml);
@@ -139,21 +142,26 @@ test("Apply rejects changed candidate bytes, stale project revision, and interru
   const candidate = await f.candidate(workspace);
   await confirm(workspace, candidate);
   const original = await f.loadState();
+  const unreadied = structuredClone(original);
+  unreadied.prototypes[0].candidate.stageReadiness.snapshot.controls[0].available = false;
+  await f.saveState(unreadied);
+  await assert.rejects(apply(workspace, candidate), /stage is not ready/u);
+  await f.saveState(original);
   const changed = structuredClone(original);
   changed.prototypes[0].candidate.previewHtml += "changed";
   await f.saveState(changed);
-  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /bytes changed/u);
+  await assert.rejects(apply(workspace, candidate), /bytes changed/u);
   assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
   await f.saveState(original);
   f.setVersion(hash("new-project"));
-  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /input changed/u);
+  await assert.rejects(apply(workspace, candidate), /input changed/u);
   await f.saveState(original);
   f.setVersion(hash("project"));
   f.setPin(hash("changed-pack"));
-  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /exact Pack pins changed/u);
+  await assert.rejects(apply(workspace, candidate), /exact Pack pins changed/u);
   f.setPin(hash("pack"));
   Object.defineProperty(workspace, "writeState", { value: async () => { throw new Error("interrupted write"); } });
-  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /interrupted write/u);
+  await assert.rejects(apply(workspace, candidate), /interrupted write/u);
   assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
   assert.equal((await f.loadState()).prototypes[0].candidate.id, candidate.id);
 });
@@ -163,7 +171,7 @@ test("saved preview and manifest hashes reject altered bytes even when an artifa
   const workspace = f.workspace();
   const candidate = await f.candidate(workspace);
   await confirm(workspace, candidate);
-  await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
+  await apply(workspace, candidate);
   const original = await f.loadState();
   const changed = structuredClone(original);
   changed.prototypes[0].versions[0].artifacts.previewHtml += "changed";
@@ -189,12 +197,18 @@ test("saved preview and manifest hashes reject altered bytes even when an artifa
   await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /hashes do not match/u);
 });
 
-test("legacy candidates without a manifest still apply as non-playable versions", async (t) => {
+test("new manifestless candidates fail; historical manifestless candidates still apply", async (t) => {
   const f = await fixture(t);
   f.setResult(f.output("Legacy", false));
   const workspace = f.workspace();
   const candidate = await f.candidate(workspace);
   assert.equal(candidate.manifest, undefined);
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /needs a stage manifest/u);
+  const historical = await f.loadState();
+  delete historical.prototypes[0].candidate.reviewHash;
+  delete historical.prototypes[0].candidate.compositions;
+  historical.prototypes[0].candidate.checks = historical.prototypes[0].candidate.checks.filter((item: { id: string }) => item.id !== "stage-manifest");
+  await f.saveState(historical);
   const applied = await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash);
   assert.equal(applied.prototypes[0]!.versions[0]!.artifacts, undefined);
   await assert.rejects(workspace.loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash), /no saved stage/u);
@@ -208,7 +222,7 @@ test("an older stage candidate without verified bytes requires fresh review", as
   delete state.prototypes[0].candidate.compositions;
   delete state.prototypes[0].candidate.reviewHash;
   await f.saveState(state);
-  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /no verified stage bytes/u);
+  await assert.rejects(apply(workspace, candidate), /no verified stage bytes/u);
   assert.equal((await f.loadState()).prototypes[0].versions.length, 0);
 });
 
@@ -218,9 +232,9 @@ test("a live stage with a missing control fails confirmation and cannot Apply", 
   const candidate = await f.candidate(workspace);
   const failed = await confirm(workspace, candidate, false);
   assert.match(failed.prototypes[0]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.message, /missing, disabled, or ambiguous/u);
-  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash), /missing, disabled, or ambiguous/u);
+  await assert.rejects(apply(workspace, candidate), /missing, disabled, or ambiguous/u);
   await confirm(workspace, candidate);
-  assert.equal((await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash)).prototypes[0]!.versions.length, 1);
+  assert.equal((await apply(workspace, candidate)).prototypes[0]!.versions.length, 1);
 });
 
 test("a blank manifest or a different stage instance cannot confirm a candidate", async (t) => {
@@ -238,4 +252,19 @@ test("a blank manifest or a different stage instance cannot confirm a candidate"
   const result = await workspace.confirmPrototypeStage(next.prototypeId, next.id, next.contentHash,
     `${next.id}-${randomUUID()}`, { activeScreenId: "home", settled: true, controls: [] });
   assert.match(result.prototypes[0]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.message, /live interaction/u);
+});
+
+test("closing or reopening the stage invalidates readiness and a different instance cannot apply", async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  await confirm(workspace, candidate);
+  await assert.rejects(workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash, `${candidate.id}-${randomUUID()}`), /stage is not ready/u);
+  await workspace.closePrototypeStage(candidate.prototypeId, candidate.id, instance(candidate));
+  await assert.rejects(apply(workspace, candidate), /stage is not ready/u);
+  await confirm(workspace, candidate);
+  const reopened = f.workspace();
+  await assert.rejects(apply(reopened, candidate), /stage is not ready/u);
+  await confirm(reopened, candidate);
+  assert.equal((await apply(reopened, candidate)).prototypes[0]!.versions.length, 1);
 });
