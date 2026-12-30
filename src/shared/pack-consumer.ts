@@ -656,8 +656,6 @@ export function buildPackConsumerKit(
         regionsByParent.set(region.parentRegionId,
           [...(regionsByParent.get(region.parentRegionId) ?? []), region]);
       }
-      const emittedGroups = new Set<string>();
-      const emittedSteps = new Set<string>();
       const firstRootRegion = regionsByParent.get(null)?.[0]?.regionId;
       const renderRegion = (region: (typeof layout.regions)[number], indent: string): string => {
         const regionPlacements = layout.placements
@@ -708,15 +706,7 @@ export function buildPackConsumerKit(
               `</div>`;
           });
         const formGroups = (layout.form?.groups ?? [])
-          .filter((group) => {
-            if (emittedGroups.has(group.groupId)) return false;
-            const belongs = group.fieldPlacementIds.length
-              ? group.fieldPlacementIds.some((id) =>
-                regionPlacements.some((placement) => placement.placementId === id))
-              : region.regionId === firstRootRegion;
-            if (belongs) emittedGroups.add(group.groupId);
-            return belongs;
-          })
+          .filter(() => region.regionId === firstRootRegion)
           .sort((a, b) => a.order - b.order)
           .map((group) =>
             `<div id=${JSON.stringify(semanticId("group", group.groupId))} ` +
@@ -726,22 +716,7 @@ export function buildPackConsumerKit(
             `aria-label={${JSON.stringify(group.name)}} ` +
             `data-pack-form-fields=${JSON.stringify(group.fieldPlacementIds.join(","))} />`);
         const formSteps = (layout.form?.steps ?? [])
-          .filter((step) => {
-            if (emittedSteps.has(step.stepId)) return false;
-            const belongs = step.groupIds.some((id) =>
-              layout.form?.groups.some((group) =>
-                group.groupId === id &&
-                group.fieldPlacementIds.some((placementId) =>
-                  regionPlacements.some((placement) => placement.placementId === placementId)))) ||
-              step.navigationActionPlacementIds.some((id) =>
-                regionPlacements.some((placement) => placement.placementId === id)) ||
-              (step.groupIds.some((id) => layout.form?.groups.some((group) =>
-                group.groupId === id && group.fieldPlacementIds.length === 0)) &&
-                region.regionId === firstRootRegion) ||
-              (!step.groupIds.length && !step.navigationActionPlacementIds.length && region.regionId === firstRootRegion);
-            if (belongs) emittedSteps.add(step.stepId);
-            return belongs;
-          })
+          .filter(() => region.regionId === firstRootRegion)
           .sort((a, b) => a.order - b.order)
           .map((step) =>
             `<div id=${JSON.stringify(semanticId("step", step.stepId))} ` +

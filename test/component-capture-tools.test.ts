@@ -1222,6 +1222,39 @@ test("capture and preview honor explicit form action roles before text heuristic
   }
 });
 
+test("native wizard steps share current, group, and navigation ownership between capture and preview", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<main id="wizard" data-region-role="page"><div id="step" data-state="current" role="step">
+      <fieldset id="group"><legend>Group</legend><input></fieldset><button>Next</button>
+    </div></main>`);
+    const captured = JSON.parse(await captureComponentSnapshot(page, "#wizard", "layout"));
+    const preview = await page.evaluate(previewStructureScript) as {
+      form: { steps: Array<{ current: boolean; groupIds: string[]; navigationActionPlacementIds: string[] }>; actions: Array<{ placementId: string }> };
+    };
+    assert.deepEqual(preview.form.steps, [{
+      stepId: "step", current: true, groupIds: ["group"], navigationActionPlacementIds: [preview.form.actions[0]!.placementId],
+    }]);
+    assert.equal(captured.form.steps[0].current, true);
+    assert.deepEqual(captured.form.steps[0].groupIds, ["group"]);
+    assert.equal(captured.form.steps[0].navigationActionPlacementIds.length, 1);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("preview retains every wrapped placement and action beyond 32 repeated controls", async () => {
+  const actual = await previewStructure(`<main data-region-role="page">${Array.from({ length: 33 }, (_, index) =>
+    `<div data-pack-placement="placement-${index}" data-pack-component="control" style="height:25px"><button data-component-id="control">Action ${index}</button></div>`).join("")}</main>`) as {
+      placements: Array<{ placementId: string }>;
+      form: { actions: Array<{ placementId: string }> };
+    };
+  assert.equal(actual.placements.length, 33);
+  assert.equal(actual.form.actions.length, 33);
+  assert.equal(actual.form.actions[32]!.placementId, "placement-32");
+});
+
 test("preview structure limits group fields to input owners", async () => {
   const actual = await previewStructure(`<main data-region-role="main">
     <div data-pack-placement="placement-3" data-pack-component="equipment-fields">
