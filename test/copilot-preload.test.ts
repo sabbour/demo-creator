@@ -7,6 +7,84 @@ import { copilotRequestFailedMessage, copilotRequestFormatMessage, unsupportedMo
 import { chatStreamChannel, type ChatStreamEvent } from "../src/shared/chat-stream.js";
 import { resourcePreviewChannels } from "../src/shared/reference-preview.js";
 import { projectIpcChannels } from "../src/shared/project-ipc.js";
+import { prototypeIpcChannels } from "../src/shared/prototype-ipc.js";
+import { prototypeIpcChannels as legacyPrototypeIpcChannels } from "../src/shared/prototype.js";
+
+test("real preload exposes the Prototype API without Node built-ins and forwards every channel", async () => {
+  assert.equal(legacyPrototypeIpcChannels, prototypeIpcChannels);
+  assert.deepEqual(prototypeIpcChannels, {
+    load: "prototype:load",
+    create: "prototype:create",
+    start: "prototype:start",
+    refresh: "prototype:refresh",
+    apply: "prototype:apply",
+    discard: "prototype:discard",
+    edit: "prototype:edit",
+    stop: "prototype:stop",
+    applied: "prototype:applied",
+    confirmStage: "prototype:confirm-stage",
+    closeStage: "prototype:close-stage",
+  });
+  const source = buildSync({
+    entryPoints: ["src\\preload\\index.ts"],
+    bundle: true, write: false, platform: "node", format: "cjs", target: "node20.19",
+    define: { "process.env.NODE_ENV": "\"production\"" }, external: ["electron"],
+  }).outputFiles[0]!.text;
+  let api!: DesktopApi;
+  const exposures: string[] = [];
+  const calls: unknown[][] = [];
+  const requires: string[] = [];
+  const response = {};
+  runInNewContext(source, {
+    require: (name: string) => {
+      requires.push(name);
+      if (name !== "electron") throw new Error(`Forbidden preload require: ${name}`);
+      return {
+        contextBridge: { exposeInMainWorld: (key: string, value: DesktopApi) => {
+          exposures.push(key);
+          api = value;
+        } },
+        ipcRenderer: { invoke: async (...args: unknown[]) => { calls.push(args); return response; } },
+      };
+    },
+  });
+  assert.deepEqual(exposures, ["demoCreator"]);
+  assert.deepEqual(requires, ["electron"]);
+  assert.equal(Object.isFrozen(api), true);
+  assert.equal(await api.loadPrototypes(), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.load]);
+  const request = { name: "Prototype", scenario: "Open the demo.", referenceIds: ["reference"] };
+  assert.equal(await api.createPrototype(request), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.create, request]);
+  const hash = "a".repeat(64);
+  assert.equal(await api.startPrototype("prototype", "Build it", "edition"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.start, "prototype", "Build it", "edition"]);
+  assert.equal(await api.startPrototype("prototype", "Build it"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.start, "prototype", "Build it", undefined]);
+  assert.equal(await api.refreshPrototype("prototype"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.refresh, "prototype"]);
+  assert.equal(await api.applyPrototype("prototype", "candidate", hash, "instance"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.apply, "prototype", "candidate", hash, "instance"]);
+  assert.equal(await api.applyPrototype("prototype", "candidate", hash), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.apply, "prototype", "candidate", hash, undefined]);
+  assert.equal(await api.discardPrototype("prototype", "candidate"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.discard, "prototype", "candidate"]);
+  assert.equal(await api.editPrototype("prototype", 2, "src/index.ts", "content"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.edit, "prototype", 2, "src/index.ts", "content"]);
+  assert.equal(await api.stopPrototype("prototype"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.stop, "prototype"]);
+  assert.equal(await api.loadAppliedPrototype("prototype", 2, hash), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.applied, "prototype", 2, hash]);
+  const snapshot = { activeScreenId: "home", settled: true };
+  const goalSnapshots = [{ activeScreenId: "details", settled: true }];
+  assert.equal(await api.confirmPrototypeStage("prototype", "candidate", hash, "instance", snapshot, goalSnapshots), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.confirmStage, "prototype", "candidate", hash, "instance", snapshot, goalSnapshots]);
+  assert.equal(await api.confirmPrototypeStage("prototype", "candidate", hash, "instance", snapshot), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.confirmStage, "prototype", "candidate", hash, "instance", snapshot, undefined]);
+  assert.equal(await api.closePrototypeStage("prototype", "candidate", "instance"), response);
+  assert.deepEqual(calls.pop(), [prototypeIpcChannels.closeStage, "prototype", "candidate", "instance"]);
+  assert.deepEqual(calls, []);
+});
 
 test("real preload maps Copilot IPC errors and forwards the description-only draft contract", async () => {
   const source = buildSync({

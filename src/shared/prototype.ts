@@ -3,6 +3,8 @@ import { packDependencyPinSchemaV1 } from "./packs.js";
 import { prototypeInteractionManifestSchemaV1, prototypeStageSnapshotSchemaV1 } from "./prototype-stage.js";
 import { storySchema } from "./validation.js";
 
+export { prototypeIpcChannels } from "./prototype-ipc.js";
+
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u);
 const hash = z.string().regex(/^[a-f0-9]{64}$/u);
 const filePath = z.string()
@@ -160,20 +162,6 @@ export const prototypeStateSchemaV1 = z.strictObject({
   prototypes: z.array(prototypeDraftSchemaV1).max(128),
 });
 export type PrototypeStateV1 = z.infer<typeof prototypeStateSchemaV1>;
-
-export const prototypeIpcChannels = {
-  load: "prototype:load",
-  create: "prototype:create",
-  start: "prototype:start",
-  refresh: "prototype:refresh",
-  apply: "prototype:apply",
-  discard: "prototype:discard",
-  edit: "prototype:edit",
-  stop: "prototype:stop",
-  applied: "prototype:applied",
-  confirmStage: "prototype:confirm-stage",
-  closeStage: "prototype:close-stage",
-} as const;
 
 export const prototypeCreateRequestSchemaV1 = z.strictObject({
   name: z.string().trim().min(1).max(120),
