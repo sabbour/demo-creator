@@ -307,6 +307,9 @@ export class PrototypeWorkspace {
       if (candidate.checks.some((check) => check.status === "failing")) {
         throw new Error("A Prototype check failed. Fix the candidate before Apply.");
       }
+      if (candidate.manifest && (!candidate.compositions || !candidate.reviewHash)) {
+        throw new Error("The Prototype candidate has no verified stage bytes. Refresh review before applying.");
+      }
       if (candidate.compositions && (candidate.reviewHash !== candidateReviewHash(candidate, context.project.id) ||
           candidate.contentHash !== candidateDigest(candidate) || !manifestMatches(candidate.manifest, candidate.manifestJson))) {
         throw new Error("The reviewed Prototype bytes changed. Refresh review before applying.");
