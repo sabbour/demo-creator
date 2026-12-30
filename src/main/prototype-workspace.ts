@@ -50,6 +50,51 @@ const agentOutputSchema = z.strictObject({
 });
 type AgentOutput = z.infer<typeof agentOutputSchema>;
 
+const agentOutputContract = {
+  schema: z.toJSONSchema(agentOutputSchema.required({ manifest: true }), { io: "input", target: "draft-7" }),
+  example: {
+    files: [{ path: "src/App.tsx", content: "export default function App() { return <main />; }" }],
+    manifest: {
+      schemaVersion: 1,
+      initialScreenId: "home",
+      screens: [{ screenId: "home", controls: [{ target: "open", kind: "click" }] }],
+      interactions: [{ interactionId: "open", screenId: "home", target: "open", kind: "click" }],
+    },
+    basePackId: "pinned-pack-id",
+    compositions: [{
+      packId: "pinned-pack-id",
+      composition: {
+        patternId: "pattern-from-the-pinned-pack",
+        profileId: "profile-from-the-pinned-pack",
+        regions: [{ regionId: "region-from-the-pattern", componentIds: [] }],
+        gaps: [],
+        validation: null,
+      },
+    }],
+  },
+  compositionWithForm: {
+    patternId: "pattern-from-the-pinned-pack",
+    profileId: "profile-from-the-pinned-pack",
+    regions: [{ regionId: "region-from-the-pattern", componentIds: ["component-from-the-pinned-pack"] }],
+    gaps: [{ tokenId: "spacing-token-from-the-pinned-pack", value: 0 }],
+    validation: { invalid: true, recovered: true, fieldIds: ["field-from-the-pinned-pack"], errorMessage: "Enter a value." },
+  },
+  rules: [
+    "Return one JSON object. Use files[].path and files[].content for generated Prototype source. The disclosed consumerKits[].files[].text is input only; never use text as a generated file field.",
+    "Return the manifest for a playable candidate. Every interaction must name a matching screen control; a screen change declares destinationScreenId. IDs are unique as described by the schema.",
+    "Return a compositions[] entry for every Pack used as a base or mounted kit. Each entry has exactly packId and composition. Put patternId, profileId, regions, gaps and validation inside composition, never alongside packId.",
+    "Select patternId, profileId, regionId and componentIds from the exact pinned Pack's disclosed patterns and consumer manifest. Keep every region in declared order. Use componentIds for components placed in a region, including an empty array when none are placed; do not use componentPlacementIds or placements.",
+    "gaps is a required array inside composition. For each spacing token declared by the selected layout, return { tokenId, value } using the exact token ID and a number from the selected profile's token values. Use [] when no gaps are declared.",
+    "validation is required inside composition and is null when there is no form validation. For a declared form, use { invalid: true, recovered: true, fieldIds: [field IDs from the pattern], errorMessage: a nonempty string } and use the same fields in the actual local flow. Do not use invalidObserved or fieldPlacementIds.",
+    "The example shows field names and nesting only. Use the actual Pack, pattern, profile, region, token and field IDs from the disclosed kit; do not copy placeholder IDs or example source.",
+  ],
+  files: {
+    entrypoint: "src/App.tsx",
+    allowedRoots: ["src", "fixtures"],
+    imports: "Use react imports for React, relative imports inside the Prototype, and pack:<packId>:<consumer-path> for exact Pack kit files.",
+  },
+};
+
 interface PrototypeWorkspaceOptions {
   projectStore: ProjectStore;
   library: {
@@ -244,14 +289,7 @@ export class PrototypeWorkspace {
               text: new TextDecoder("utf-8", { fatal: true }).decode(file.bytes),
             })),
         })),
-        outputContract: {
-          files: {
-            entrypoint: "src/App.tsx",
-            allowedRoots: ["src", "fixtures"],
-            imports: "Use react imports for React, relative imports inside the Prototype, and pack:<packId>:<consumer-path> for exact Pack kit files.",
-          },
-          compositions: "Return at least one region composition for each Pack used as a base or mounted kit.",
-        },
+        outputContract: agentOutputContract,
       };
       const inputHash = digest(JSON.stringify(input));
       const requestId = randomUUID();
@@ -449,7 +487,8 @@ export class PrototypeWorkspace {
     try {
       if (!this.options.agentTasks.correctProject) throw new Error("The active child cannot receive a correction.");
       const sent = await this.options.agentTasks.correctProject(context, task.id,
-        `Correct only this reply; do not repeat work or tools. ${problem} Return one corrected JSON candidate object. Do not ask the author to repair schema.`);
+        `Correct only this reply; do not repeat work or tools. ${problem} Return one corrected JSON candidate object. Do not ask the author to repair schema.\n` +
+        `Candidate output contract (same as the initial request):\n${JSON.stringify(agentOutputContract)}`);
       if (!sent) throw new Error("The active child did not accept the correction.");
       task.correction.sent = true;
       task.message = "One mechanical correction was sent to this active Prototype task.";

@@ -235,6 +235,21 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
   assert.match(dispatched, /kind: "type"/u);
   assert.match(dispatched, /primary action/u);
   assert.match(dispatched, /exact Pack or capture fidelity/u);
+  const outputContract = sent.outputContract;
+  assert.deepEqual(outputContract.schema.required, ["files", "manifest", "basePackId", "compositions"]);
+  assert.deepEqual(outputContract.schema.properties.files.items.required, ["path", "content"]);
+  assert.equal(outputContract.schema.properties.files.items.properties.text, undefined);
+  assert.deepEqual(outputContract.schema.properties.compositions.items.required, ["packId", "composition"]);
+  const compositionSchema = outputContract.schema.properties.compositions.items.properties.composition;
+  assert.deepEqual(compositionSchema.required, ["patternId", "profileId", "regions", "gaps", "validation"]);
+  assert.equal(compositionSchema.properties.gaps.items.properties.value.type, "number");
+  assert.deepEqual(compositionSchema.properties.validation.anyOf.map((branch: { type: string }) => branch.type), ["object", "null"]);
+  assert.equal(outputContract.schema.properties.manifest.required.includes("screens"), true);
+  assert.equal(sent.consumerKits[0].files[0].text !== undefined, true);
+  assert.equal(outputContract.example.files[0].text, undefined);
+  assert.equal(outputContract.example.compositions[0].composition.patternId, "pattern-from-the-pinned-pack");
+  assert.equal(outputContract.compositionWithForm.gaps[0].value, 0);
+  assert.deepEqual(outputContract.compositionWithForm.validation.fieldIds, ["field-from-the-pinned-pack"]);
   const validCandidate = candidate;
   const invalid = JSON.parse(candidate);
   invalid.manifest.interactions = invalid.manifest.interactions.filter((item: { kind: string }) => item.kind !== "type");
@@ -277,6 +292,47 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
   typed.controls[0]!.available = true;
   const ready = await workspace.confirmPrototypeStage(goalPrototype.id, goalCandidate.id, goalCandidate.contentHash, goalInstance, initial, [opened, typed]);
   assert.equal(ready.prototypes[1]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.status, "passing");
+
+  await workspace.discard(goalPrototype.id, goalCandidate.id);
+  await workspace.start(goalPrototype.id, "Build the selected goal again.", "story-source");
+  const textFiles = JSON.parse(validCandidate);
+  textFiles.files = textFiles.files.map(({ path, content }: { path: string; content: string }) => ({ path, text: content }));
+  candidate = JSON.stringify(textFiles);
+  status = "completed";
+  const textFailure = await workspace.refresh(goalPrototype.id);
+  assert.equal(textFailure.prototypes[1]!.task?.status, "running");
+  assert.match(textFailure.prototypes[1]!.task!.correction!.problem, /files\[0\]\.content.*files\[0\].*text/u);
+  assert.equal(corrections.length, 2);
+  const repairContract = JSON.parse(corrections[1]!.split("Candidate output contract (same as the initial request):\n")[1]!);
+  assert.deepEqual(repairContract, outputContract);
+  assert.equal(repairContract.example.compositions[0].composition.patternId, "pattern-from-the-pinned-pack");
+
+  const flattened = JSON.parse(validCandidate);
+  flattened.compositions = flattened.compositions.map(({ packId, composition }: { packId: string; composition: Record<string, unknown> }) =>
+    ({ packId, ...composition }));
+  candidate = JSON.stringify(flattened);
+  status = "completed";
+  const compositionFailure = await workspace.refresh(goalPrototype.id);
+  assert.equal(compositionFailure.prototypes[1]!.task?.status, "failed");
+  assert.equal(compositionFailure.prototypes[1]!.candidate, undefined);
+  assert.match(compositionFailure.prototypes[1]!.task!.error!, /"compositions",\s*0,\s*"composition"/u);
+  assert.match(compositionFailure.prototypes[1]!.task!.error!, /"patternId",\s*"profileId",\s*"regions"/u);
+  assert.equal(corrections.length, 2);
+
+  await workspace.start(review.id, "Build from the documented candidate contract.");
+  const example = structuredClone(outputContract.example);
+  example.basePackId = pin.packId;
+  example.compositions[0].packId = pin.packId;
+  example.compositions[0].composition.patternId = "resource-list";
+  example.compositions[0].composition.profileId = "desktop-light";
+  example.compositions[0].composition.regions[0].regionId = "content";
+  example.compositions[0].composition.gaps = [{ tokenId: "gap", value: 16 }];
+  candidate = JSON.stringify(example);
+  status = "completed";
+  const exampleReview = await workspace.refresh(review.id);
+  assert.equal(exampleReview.prototypes[0]!.task?.status, "done");
+  assert.equal(exampleReview.prototypes[0]!.candidate!.checks.find((item) => item.id === "offline-build")!.status, "passing");
+  assert.equal(exampleReview.prototypes[0]!.candidate!.checks.find((item) => item.id === `composition:${pin.packId}`)!.status, "passing");
 });
 
 test("Prototype creation blocks a missing exact Pack pin", async (t) => {
