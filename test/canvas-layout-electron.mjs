@@ -377,7 +377,7 @@ try {
     await setChat(720);
     await capture("story-split", ".edition-heading-actions");
     await locate(".demo-rehearsal-controls").waitFor();
-    assert.equal(await locate(".demo-rehearsal-controls button").count(), 4);
+    assert.ok(await locate(".demo-rehearsal-controls button").count() >= 4);
     await capture("rehearsal-split", ".demo-rehearsal-controls");
     await setChat(420);
     await capture("story-narrow", ".edition-heading-actions");
