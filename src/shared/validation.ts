@@ -14,29 +14,63 @@ const componentRefSchema = z.object({
   componentId: nonBlankString
 }).strict();
 
-export const actionSchema = z.object({
+export const prototypeVersionRefSchema = z.object({
+  projectId: idSchema,
+  prototypeId: idSchema,
+  revision: z.number().int().positive(),
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/)
+}).strict();
+
+const prototypeInteractionInputSchema = z.preprocess((value, context) => {
+  if (!isBoundedInteractionInput(value)) {
+    context.addIssue({ code: "custom", message: "Prototype input must be JSON within 16 KiB and 16 levels." });
+    return z.NEVER;
+  }
+  return value;
+}, z.json());
+
+export const prototypeInteractionSchema = z.object({
+  interactionId: idSchema,
+  input: prototypeInteractionInputSchema.optional()
+}).strict();
+
+const actionShape = z.object({
   id: idSchema,
   kind: z.enum(actionKinds),
   summary: nonBlankString,
-  target: z.string().optional()
+  target: z.string().optional(),
+  prototypeInteraction: prototypeInteractionSchema.optional()
 }).strict();
 
-export const cueSchema = z.object({
+export const actionSchema = actionShape.superRefine((action, context) => {
+  if (action.kind === "hold" && action.prototypeInteraction !== undefined) {
+    context.addIssue({ code: "custom", path: ["prototypeInteraction"], message: "A hold cannot have a Prototype interaction." });
+  }
+});
+
+const cueShape = z.object({
   id: idSchema,
   narration: z.string(),
   actions: z.array(actionSchema),
-  componentRef: componentRefSchema.optional()
+  componentRef: componentRefSchema.optional(),
+  prototypeScreenId: idSchema.optional()
 }).strict();
+
+export const cueSchema = cueShape.superRefine((cue, context) => {
+  if (cue.componentRef !== undefined && cue.prototypeScreenId !== undefined) {
+    context.addIssue({ code: "custom", path: ["prototypeScreenId"], message: "A cue cannot mix a Pack component and a Prototype screen." });
+  }
+});
 
 export const storySchema = z.object({
   cues: z.array(cueSchema)
 }).strict();
 
-const generatedActionSchema = actionSchema.extend({
+const generatedActionSchema = actionShape.extend({
   target: z.string().nullable()
 }).strict();
 
-const generatedCueSchema = cueSchema.extend({
+const generatedCueSchema = cueShape.extend({
   actions: z.array(generatedActionSchema),
   componentRef: componentRefSchema.nullable()
 }).strict();
@@ -131,15 +165,61 @@ export const referenceSchema = z.object({
   }
 });
 
-export const editionSchema = z.object({
+const editionShape = z.object({
   schemaVersion: z.literal(1),
   id: idSchema,
   name: nonBlankString,
   referenceIds: z.array(idSchema),
   reviewState: z.enum(["draft", "reviewed"]),
   story: storySchema,
-  description: z.string().optional()
+  description: z.string().optional(),
+  prototypeVersionRef: prototypeVersionRefSchema.optional()
 }).strict();
+
+export function validateEditionTargets(
+  edition: Pick<Edition, "story" | "prototypeVersionRef" | "reviewState">,
+  context: z.RefinementCtx,
+): void {
+  const reviewed = edition.reviewState === "reviewed";
+  for (const [cueIndex, cue] of edition.story.cues.entries()) {
+    const cuePath = ["story", "cues", cueIndex];
+    if (edition.prototypeVersionRef === undefined) {
+      if (cue.prototypeScreenId !== undefined || cue.actions.some((action) => action.prototypeInteraction !== undefined)) {
+        context.addIssue({ code: "custom", path: cuePath, message: "Prototype cue fields need an Edition Prototype version pin." });
+      }
+      continue;
+    }
+    if (cue.componentRef !== undefined) {
+      context.addIssue({ code: "custom", path: [...cuePath, "componentRef"], message: "A Prototype Edition cue must use a Prototype screen, not a Pack component." });
+    }
+    if (reviewed && cue.prototypeScreenId === undefined) {
+      context.addIssue({ code: "custom", path: [...cuePath, "prototypeScreenId"], message: "A Prototype Edition cue needs a Prototype screen ID." });
+    }
+    for (const [actionIndex, action] of cue.actions.entries()) {
+      const actionPath = [...cuePath, "actions", actionIndex];
+      if (action.kind === "hold") {
+        if (action.target !== undefined || action.prototypeInteraction !== undefined) {
+          context.addIssue({ code: "custom", path: actionPath, message: "A Prototype hold cannot have a target or interaction." });
+        }
+      } else {
+        if (action.target !== undefined && action.target.trim() === "") {
+          context.addIssue({ code: "custom", path: [...actionPath, "target"], message: "A Prototype action target cannot be empty." });
+        } else if (reviewed && action.target === undefined) {
+          context.addIssue({ code: "custom", path: [...actionPath, "target"], message: "A targeted Prototype action needs a target." });
+        }
+        if (reviewed && action.prototypeInteraction === undefined) {
+          context.addIssue({ code: "custom", path: [...actionPath, "prototypeInteraction"], message: "A targeted Prototype action needs a Prototype interaction." });
+        }
+      }
+    }
+  }
+}
+
+export const editionSchema = editionShape.superRefine(validateEditionTargets);
+
+export function editionSchemaForLayout(shape: { schemaVersion: z.ZodLiteral<2>; id: z.ZodType<string> }) {
+  return editionShape.extend(shape).strict().superRefine(validateEditionTargets);
+}
 
 const projectBaseSchema = z.object({
   schemaVersion: z.literal(1),
@@ -236,6 +316,9 @@ export function validateProject(value: unknown): DemoProject {
   const editionIds = new Set<string>();
   for (const edition of project.editions) {
     addUniqueId(editionIds, edition.id, `editions.${edition.id}`);
+    if (edition.prototypeVersionRef && edition.prototypeVersionRef.projectId !== project.id) {
+      throw new Error(`Edition "${edition.id}" pins Prototype project "${edition.prototypeVersionRef.projectId}", not project "${project.id}".`);
+    }
     const linkedIds = new Set<string>();
     for (const referenceId of edition.referenceIds) {
       if (!referenceIds.has(referenceId)) {
@@ -260,6 +343,10 @@ export function validateProject(value: unknown): DemoProject {
 export function validateReviewedPlan(edition: Edition): void {
   if (edition.story.cues.length === 0) {
     throw new Error(`Edition "${edition.name}" needs at least one cue before review.`);
+  }
+  if (edition.prototypeVersionRef !== undefined) {
+    const parsed = editionSchema.safeParse({ ...edition, reviewState: "reviewed" });
+    if (!parsed.success) throw new Error(formatIssues(parsed.error.issues));
   }
   for (const [cueIndex, cue] of edition.story.cues.entries()) {
     if (cue.narration.trim().length === 0) {
@@ -319,6 +406,42 @@ export function stringifyProjectYaml(project: DemoProject): string {
   return stringify(validated, { indent: 2, lineWidth: 0 });
 }
 
+function isBoundedInteractionInput(value: unknown): boolean {
+  const active = new Set<object>();
+  const encoder = new TextEncoder();
+  let size = 0;
+  function visit(item: unknown, depth: number): boolean {
+    if (depth > 16) return false;
+    if (item === null || typeof item === "boolean" || typeof item === "number") {
+      size += String(item).length;
+    } else if (typeof item === "string") {
+      size += encoder.encode(JSON.stringify(item)).length;
+    } else if (Array.isArray(item) || (typeof item === "object" && item !== null &&
+        (Object.getPrototypeOf(item) === Object.prototype || Object.getPrototypeOf(item) === null))) {
+      if (active.has(item)) return false;
+      active.add(item);
+      size += 2;
+      if (size > 16_384) return false;
+      if (Array.isArray(item)) {
+        for (const [index, value] of item.entries()) {
+          if (index > 0) size++;
+          if (size > 16_384 || !visit(value, depth + 1)) return false;
+        }
+      } else {
+        for (const [index, key] of Object.keys(item).entries()) {
+          size += encoder.encode(JSON.stringify(key)).length + 1 + (index > 0 ? 1 : 0);
+          if (size > 16_384 || !visit((item as Record<string, unknown>)[key], depth + 1)) return false;
+        }
+      }
+      active.delete(item);
+    } else {
+      return true;
+    }
+    return size <= 16_384;
+  }
+  return visit(value, 0);
+}
+
 function assertPlainYaml(node: unknown): void {
   if (node === null || node === undefined) {
     throw new Error("The project file must contain plain YAML data.");
@@ -356,10 +479,10 @@ function assertPlainYaml(node: unknown): void {
   throw new Error("The project file must contain plain mappings, lists, and scalar values.");
 }
 
-function assertIntegerVersionNodes(node: unknown): void {
+function assertIntegerVersionNodes(node: unknown, parentKey?: string): void {
   if (isSeq(node)) {
     for (const item of node.items) {
-      assertIntegerVersionNodes(item);
+      assertIntegerVersionNodes(item, parentKey);
     }
     return;
   }
@@ -368,7 +491,9 @@ function assertIntegerVersionNodes(node: unknown): void {
   }
 
   for (const pair of node.items) {
-    if (isScalar(pair.key) && pair.key.value === "schemaVersion") {
+    const key = isScalar(pair.key) && typeof pair.key.value === "string" ? pair.key.value : undefined;
+    if (key === "input" && parentKey === "prototypeInteraction") continue;
+    if (key === "schemaVersion") {
       if (!isScalar(pair.value) || typeof pair.value.value !== "number" ||
           !Number.isInteger(pair.value.value) ||
           pair.value.tag === "tag:yaml.org,2002:float" ||
@@ -376,7 +501,7 @@ function assertIntegerVersionNodes(node: unknown): void {
         throw new Error("schemaVersion must be an integer YAML value.");
       }
     }
-    assertIntegerVersionNodes(pair.value);
+    assertIntegerVersionNodes(pair.value, key);
   }
 }
 

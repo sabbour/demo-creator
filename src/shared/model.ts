@@ -24,11 +24,27 @@ export interface PackComponentRef {
 
 export type ProjectPackDependency = PackDependencyPinV1;
 
+export interface PrototypeVersionRef {
+  projectId: string;
+  prototypeId: string;
+  revision: number;
+  contentHash: string;
+}
+
+export type PrototypeInteractionInput =
+  | null | boolean | number | string | PrototypeInteractionInput[] | { [key: string]: PrototypeInteractionInput };
+
+export interface PrototypeInteraction {
+  interactionId: string;
+  input?: PrototypeInteractionInput | undefined;
+}
+
 export interface PlannedAction {
   id: string;
   kind: ActionKind;
   summary: string;
   target?: string | undefined;
+  prototypeInteraction?: PrototypeInteraction | undefined;
 }
 
 export interface Cue {
@@ -36,6 +52,7 @@ export interface Cue {
   narration: string;
   actions: PlannedAction[];
   componentRef?: PackComponentRef | undefined;
+  prototypeScreenId?: string | undefined;
 }
 
 export interface Story {
@@ -63,6 +80,7 @@ export interface Edition {
   reviewState: ReviewState;
   story: Story;
   description?: string | undefined;
+  prototypeVersionRef?: PrototypeVersionRef | undefined;
 }
 
 interface DemoProjectBase {

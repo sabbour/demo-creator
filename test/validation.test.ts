@@ -2,14 +2,149 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { acceptCandidate, planFingerprint, resetReviewState } from "../src/shared/drafts.js";
 import type { DraftComparison } from "../src/shared/drafts.js";
+import type { Edition } from "../src/shared/model.js";
 import { sampleProject } from "./helpers.js";
 import {
+  generatedChatResponseSchema,
+  normalizeGeneratedStory,
   parseProjectYaml,
   stringifyProjectYaml,
   validateProject,
   validateReviewedPlan,
   validateStory
 } from "../src/shared/validation.js";
+
+function prototypeEdition(): Edition {
+  return {
+    schemaVersion: 1, id: "prototype-edition", name: "Prototype Edition", referenceIds: [], reviewState: "draft",
+    prototypeVersionRef: { projectId: "project-1", prototypeId: "prototype-1", revision: 7, contentHash: "a".repeat(64) },
+    story: { cues: [{
+      id: "prototype-cue", narration: "Enter the name.", prototypeScreenId: "screen-1",
+      actions: [
+        { id: "typed", kind: "type", summary: "Enter a name.", target: "name", prototypeInteraction: {
+          interactionId: "set-name", input: { text: "demo", options: [null, true, 2, { key: "value" }] }
+        } },
+        { id: "held", kind: "hold", summary: "Pause." }
+      ]
+    }] }
+  };
+}
+
+test("Prototype Editions round trip with typed targets and ordinary Editions stay unchanged", () => {
+  const project = sampleProject();
+  const legacy = project.editions[0]!;
+  legacy.story.cues[0]!.componentRef = { packId: "pack-1", packVersion: "1.2.3", componentId: "overview" };
+  legacy.story.cues[0]!.actions[0]!.target = "legacy target";
+  project.editions.push(prototypeEdition());
+  assert.deepEqual(parseProjectYaml(stringifyProjectYaml(project)), project);
+  assert.deepEqual(validateProject(project), project);
+  const generated = structuredClone(project.editions[1]!.story);
+  const generatedCue = generated.cues[0]!;
+  assert.deepEqual(normalizeGeneratedStory({
+    cues: [{ ...generatedCue, componentRef: null, actions: generatedCue.actions.map((action) =>
+      action.kind === "hold" ? { ...action, target: null } : action) }]
+  }), project.editions[1]!.story);
+  assert.doesNotThrow(() => generatedChatResponseSchema.toJSONSchema());
+  const generatedLegacy = normalizeGeneratedStory({ cues: [{
+    id: "cue", narration: "", actions: [{ id: "action", kind: "hold", summary: "Hold.", target: null }], componentRef: null
+  }] });
+  assert.deepEqual(generatedLegacy, { cues: [{ id: "cue", narration: "", actions: [{ id: "action", kind: "hold", summary: "Hold." }] }] });
+});
+
+test("Prototype Edition validation rejects invalid pins and mixed or incomplete targets", () => {
+  const project = sampleProject();
+  project.editions.push(prototypeEdition());
+  const invalid = (mutate: (edition: Edition) => void, message: RegExp) => {
+    const copy = structuredClone(project);
+    mutate(copy.editions[1]!);
+    assert.throws(() => validateProject(copy), message);
+  };
+  invalid((edition) => { edition.prototypeVersionRef!.revision = 0; }, /revision/);
+  invalid((edition) => { edition.prototypeVersionRef!.revision = 1.5; }, /revision/);
+  invalid((edition) => { edition.prototypeVersionRef!.contentHash = "A".repeat(64); }, /contentHash/);
+  invalid((edition) => { edition.prototypeVersionRef!.contentHash = "short"; }, /contentHash/);
+  invalid((edition) => { edition.prototypeVersionRef!.projectId = "different"; }, /not project/);
+  invalid((edition) => { edition.prototypeVersionRef!.prototypeId = " "; }, /prototypeId/);
+  invalid((edition) => { edition.story.cues[0]!.componentRef = { packId: "p", packVersion: "1.0.0", componentId: "c" }; }, /cannot mix/);
+  invalid((edition) => { edition.reviewState = "reviewed"; delete edition.story.cues[0]!.prototypeScreenId; }, /needs a Prototype screen/);
+  invalid((edition) => { delete edition.prototypeVersionRef; }, /need an Edition Prototype version pin/);
+  invalid((edition) => { edition.reviewState = "reviewed"; delete edition.story.cues[0]!.actions[0]!.target; }, /needs a target/);
+  invalid((edition) => { edition.story.cues[0]!.actions[0]!.target = " "; }, /cannot be empty/);
+  invalid((edition) => { edition.reviewState = "reviewed"; delete edition.story.cues[0]!.actions[0]!.prototypeInteraction; }, /needs a Prototype interaction/);
+  invalid((edition) => { edition.story.cues[0]!.actions[0]!.prototypeInteraction!.interactionId = " "; }, /interactionId/);
+  invalid((edition) => { edition.story.cues[0]!.actions[1]!.target = "name"; }, /hold cannot have a target/);
+  invalid((edition) => { edition.story.cues[0]!.actions[1]!.prototypeInteraction = { interactionId: "hold" }; }, /hold cannot have a Prototype interaction/);
+  invalid((edition) => { edition.story.cues[0]!.actions[0]!.id = edition.story.cues[0]!.id; }, /Duplicate ID/);
+});
+
+test("Prototype drafts retain unresolved copied intent, while reviewed Stories require complete mappings", () => {
+  const project = sampleProject();
+  const source = project.editions[0]!;
+  source.story.cues[0]!.componentRef = { packId: "pack-1", packVersion: "1.0.0", componentId: "component-1" };
+  source.story.cues[0]!.actions[0]!.target = "legacy intent";
+  project.editions.push(prototypeEdition());
+  const edition = project.editions[1]!;
+  const cue = edition.story.cues[0]!;
+  delete cue.prototypeScreenId;
+  const action = cue.actions[0]!;
+  delete action.target;
+  delete action.prototypeInteraction;
+  assert.deepEqual(parseProjectYaml(stringifyProjectYaml(project)), project);
+  assert.deepEqual(source.story.cues[0]!.componentRef, { packId: "pack-1", packVersion: "1.0.0", componentId: "component-1" });
+  assert.equal(source.story.cues[0]!.actions[0]!.target, "legacy intent");
+  assert.throws(() => validateReviewedPlan(edition), /needs a Prototype screen ID/);
+  edition.reviewState = "reviewed";
+  assert.throws(() => validateProject(project), /needs a Prototype screen ID/);
+  edition.reviewState = "draft";
+  action.target = "name";
+  assert.doesNotThrow(() => validateProject(project));
+  assert.throws(() => validateReviewedPlan(edition), /needs a Prototype interaction/);
+  edition.reviewState = "reviewed";
+  assert.throws(() => validateProject(project), /needs a Prototype interaction/);
+  edition.reviewState = "draft";
+  delete action.target;
+  action.prototypeInteraction = { interactionId: "set-name" };
+  assert.doesNotThrow(() => validateProject(project));
+  assert.throws(() => validateReviewedPlan(edition), /needs a target/);
+  edition.reviewState = "reviewed";
+  assert.throws(() => validateProject(project), /needs a target/);
+  action.target = "name";
+  cue.prototypeScreenId = "screen-1";
+  assert.doesNotThrow(() => validateProject(project));
+  assert.doesNotThrow(() => validateReviewedPlan(edition));
+});
+
+test("Prototype interaction input accepts JSON values and rejects unbounded or non-JSON values", () => {
+  const project = sampleProject();
+  project.editions.push(prototypeEdition());
+  const edition = project.editions[1]!;
+  const interaction = edition.story.cues[0]!.actions[0]!.prototypeInteraction!;
+  for (const input of [null, false, 0, "", [], {}]) {
+    interaction.input = input;
+    assert.deepEqual(parseProjectYaml(stringifyProjectYaml(project)), project);
+  }
+  interaction.input = { schemaVersion: "v1", prototypeInteraction: { input: { schemaVersion: "custom" } } };
+  assert.deepEqual(parseProjectYaml(stringifyProjectYaml(project)), project);
+  for (const input of [undefined, NaN, Infinity, new Date(), () => 1, { key: undefined }, { key: new Date() }]) {
+    if (input === undefined) {
+      delete interaction.input;
+      assert.doesNotThrow(() => validateProject(project));
+    } else {
+      Object.assign(interaction, { input });
+      assert.throws(() => validateProject(project));
+    }
+  }
+  Object.assign(interaction, { input: "x".repeat(16_384) });
+  assert.throws(() => validateProject(project), /16 KiB/);
+  const cycle: Record<string, unknown> = {};
+  cycle.self = cycle;
+  Object.assign(interaction, { input: cycle });
+  assert.throws(() => validateProject(project), /16 levels/);
+  let nested: unknown = null;
+  for (let index = 0; index < 17; index++) nested = [nested];
+  Object.assign(interaction, { input: nested });
+  assert.throws(() => validateProject(project), /16 levels/);
+});
 
 test("valid project keeps cue and action order", () => {
   const project = sampleProject();

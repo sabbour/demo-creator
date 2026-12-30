@@ -9,6 +9,7 @@ import type { CopilotService } from "../src/main/copilot.js";
 import { decodeProjectFiles, encodePhysicalProject, readProjectLayout } from "../src/main/project-layout.js";
 import { stageProjectTransaction } from "../src/main/project-transaction.js";
 import { ExternalProjectEditError, ProjectStore } from "../src/main/project-store.js";
+import type { Edition } from "../src/shared/model.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 
 async function fixture() {
@@ -16,6 +17,60 @@ async function fixture() {
   const projectDirectory = path.join(directory.path, "project");
   await mkdir(projectDirectory);
   return { ...directory, projectDirectory, file: path.join(projectDirectory, "demo.yaml") };
+}
+
+function pinnedEdition(): Edition {
+  return {
+    schemaVersion: 1, id: "pinned-edition", name: "Pinned", referenceIds: [], reviewState: "draft",
+    prototypeVersionRef: { projectId: "project-1", prototypeId: "prototype-1", revision: 3, contentHash: "b".repeat(64) },
+    story: { cues: [{ id: "pinned-cue", narration: "Enter a value.", prototypeScreenId: "screen-1", actions: [
+      { id: "pinned-action", kind: "type", summary: "Enter a value.", target: "name",
+        prototypeInteraction: { interactionId: "set-name", input: { value: "kept" } } }
+    ] }] }
+  };
+}
+
+for (const layoutVersion of [1, 2] as const) {
+  test(`Prototype pins and typed cues survive layout ${layoutVersion} saves and reopen`, async () => {
+    const f = await fixture();
+    try {
+      const store = new ProjectStore();
+      const project = sampleProject();
+      project.editions.push(pinnedEdition());
+      project.editions[1]!.story.cues[0]!.actions[0]!.prototypeInteraction!.input = { schemaVersion: "v1", value: "kept" };
+      const created = await store.create(f.projectDirectory, project, layoutVersion);
+      assert.deepEqual((await new ProjectStore().open(f.file)).project, created.snapshot.project);
+      if (layoutVersion === 2) {
+        const raw = parse(await readFile(path.join(f.projectDirectory, "editions", "pinned-edition", "edition.yaml"), "utf8"));
+        assert.equal(raw.schemaVersion, 2);
+        assert.deepEqual(raw.prototypeVersionRef, project.editions[1]!.prototypeVersionRef);
+        assert.deepEqual(raw.story, project.editions[1]!.story);
+      } else {
+        const raw = parse(await readFile(f.file, "utf8"));
+        assert.equal(raw.editions[1].schemaVersion, 1);
+        assert.deepEqual(raw.editions[1].prototypeVersionRef, pinnedEdition().prototypeVersionRef);
+      }
+      const next = structuredClone(created.snapshot.project);
+      next.editions[1]!.story.cues[0]!.actions[0]!.prototypeInteraction!.input = { value: "changed" };
+      const saved = await store.save(next, created.snapshot.version);
+      assert.deepEqual((await new ProjectStore().open(f.file)).project, next);
+      assert.notEqual(saved.version, created.snapshot.version);
+      assert.deepEqual(next.editions[0], created.snapshot.project.editions[0]);
+      if (layoutVersion === 2) {
+        const files = (await readProjectLayout(f.projectDirectory)).files;
+        const editionPath = "editions/pinned-edition/edition.yaml";
+        const edition = parse(files.get(editionPath)!.toString());
+        delete edition.story.cues[0].prototypeScreenId;
+        delete edition.story.cues[0].actions[0].target;
+        delete edition.story.cues[0].actions[0].prototypeInteraction;
+        files.set(editionPath, Buffer.from(stringify(edition)));
+        assert.doesNotThrow(() => decodeProjectFiles(files));
+        edition.reviewState = "reviewed";
+        files.set(editionPath, Buffer.from(stringify(edition)));
+        assert.throws(() => decodeProjectFiles(files), /needs a Prototype screen/);
+      }
+    } finally { await f.cleanup(); }
+  });
 }
 
 test("guarded Apply and Undo use one physical revision and detect edits in an unselected edition", async () => {
