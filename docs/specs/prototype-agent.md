@@ -256,7 +256,12 @@ not substitute for scenario content.
 returns to the author without a correction. When a completed child reply is
 malformed or misses an explicitly required interaction, send one concise
 mechanical correction through `tasks.sendMessage` to that same active child
-when available. Record it in the task and disclose it in the Project. No
+when available. The initial request and correction both include the complete
+candidate contract, with the nested file, manifest and composition types and
+an example. Generated files use `content`; disclosed Pack kit files use
+`text` as input only. Each composition wraps its pattern, profile, regions,
+gaps and validation in `composition`. Use IDs from the exact disclosed Pack.
+Record the correction in the task and disclose it in the Project. No
 duplicate correction is sent on refresh, invalid result, stale input or
 cancellation. Consume the shared budget before sending; if the child is
 terminal or messaging is unavailable or rejected, fail immediately. After the budget, fail safely and keep manual editing and the
