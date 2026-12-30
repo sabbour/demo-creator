@@ -5,10 +5,16 @@ import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const smokeRunId = `${process.pid}-${Date.now()}`;
+const startupOnly = process.argv.includes("--startup-only");
+const projectArgumentIndex = process.argv.indexOf("--project");
+const projectArgument = projectArgumentIndex < 0 ? undefined : process.argv[projectArgumentIndex + 1];
+if (projectArgumentIndex >= 0 && (!projectArgument || projectArgument.startsWith("--"))) {
+  throw new Error("--project requires a project file path.");
+}
 const themeOnly = process.argv.includes("--theme-only");
 const projectStoryboardOnly = process.argv.includes("--project-storyboard-only");
 const c2VisualOnly = process.argv.includes("--c2-visual-only") || projectStoryboardOnly;
@@ -17,21 +23,24 @@ const autosaveOnly = process.argv.includes("--autosave-only");
 const projectCreationOnly = process.argv.includes("--project-creation-only");
 const demoEditorOnly = process.argv.includes("--demo-editor-only");
 const packagedArgumentIndex = process.argv.indexOf("--packaged");
-const packagedExecutable = packagedArgumentIndex < 0
-  ? undefined
-  : process.argv[packagedArgumentIndex + 1]
-    ? path.resolve(process.argv[packagedArgumentIndex + 1])
-    : (() => { throw new Error("--packaged requires a Windows application path."); })();
+const packagedArgument = packagedArgumentIndex < 0 ? undefined : process.argv[packagedArgumentIndex + 1];
+if (packagedArgumentIndex >= 0 && (!packagedArgument || packagedArgument.startsWith("--"))) {
+  throw new Error("--packaged requires a Windows application path.");
+}
+const packagedExecutable = packagedArgument ? path.resolve(packagedArgument) : undefined;
 if (packagedExecutable) {
   await access(packagedExecutable);
 }
-const baseline = demoEditorOnly && process.env.DEMO_CREATOR_SMOKE_BASELINE
+const baseline = (demoEditorOnly || startupOnly) && process.env.DEMO_CREATOR_SMOKE_BASELINE
   ? path.resolve(process.env.DEMO_CREATOR_SMOKE_BASELINE)
   : tmpdir();
 const workspace = path.join(baseline, `.electron-smoke-workspace-${smokeRunId}`);
 const artifactsDirectory = path.join(baseline, `demo-creator-smoke-artifacts-${smokeRunId}`);
 if (c2VisualOnly) {
   console.log(`[electron-smoke] C2 screenshots: ${artifactsDirectory}`);
+}
+if (startupOnly) {
+  console.log(`[electron-smoke] startup screenshot: ${path.join(artifactsDirectory, "packaged-startup.png")}`);
 }
 const marker = path.join(workspace, ".demo-creator-electron-smoke");
 const markerText = "Owned by npm run smoke:electron\n";
@@ -43,6 +52,15 @@ const recentProjectBDirectory = path.join(workspace, "recent-b");
 const recentErrorProjectDirectory = path.join(workspace, "recent-error-project");
 const recentProjectAPath = path.join(recentProjectADirectory, "demo.yaml");
 const recentProjectBPath = path.join(recentProjectBDirectory, "demo.yaml");
+const startupProjectPath = startupOnly && projectArgument ? path.resolve(projectArgument) : recentProjectAPath;
+let startupProjectName = "Recent A";
+if (startupOnly && projectArgument) {
+  const fixture = parseYaml(await readFile(startupProjectPath, "utf8"));
+  if (!fixture || typeof fixture.name !== "string" || !fixture.name.trim()) {
+    throw new Error(`The startup project fixture must have a name: ${startupProjectPath}`);
+  }
+  startupProjectName = fixture.name;
+}
 const recentMissingPath = path.join(workspace, "missing-project", "demo.yaml");
 const recentListPath = path.join(userDataDirectory, "recent-projects.json");
 const mediaPath = path.join(workspace, "source.png");
@@ -170,7 +188,7 @@ await writeFile(path.join(recentProjectADirectory, "references", "preserved.png"
 ]));
 await writeFile(recentListPath, `${JSON.stringify({
   schemaVersion: 1,
-  entries: [
+  entries: startupOnly ? [{ name: startupProjectName, projectFilePath: startupProjectPath }] : [
     { name: "Unavailable project", projectFilePath: recentMissingPath },
     { name: "Recent A", projectFilePath: recentProjectAPath },
     { name: "Recent B", projectFilePath: recentProjectBPath }
@@ -284,11 +302,14 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY: autosaveOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_PROJECT_CREATION_ONLY: projectCreationOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_DEMO_EDITOR_ONLY: demoEditorOnly ? "true" : "false",
-  DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,
+  DEMO_CREATOR_SMOKE_STARTUP_ONLY: startupOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_RECENT_A: startupProjectPath,
   DEMO_CREATOR_SMOKE_RECENT_B: recentProjectBPath,
   DEMO_CREATOR_SMOKE_RECENT_MISSING: recentMissingPath,
   DEMO_CREATOR_SMOKE_RECENT_ERROR_PROJECT_DIR: recentErrorProjectDirectory,
-  DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(projectCreationOnly
+  DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(startupOnly
+    ? [startupProjectPath]
+    : projectCreationOnly
     ? []
     : demoEditorOnly ? [recentProjectAPath]
     : autosaveOnly
@@ -340,7 +361,7 @@ try {
   try {
     if ((await readFile(marker, "utf8")) === markerText) {
       await rm(workspace, { recursive: true, force: true });
-      await rm(artifactsDirectory, { recursive: true, force: true });
+      if (!startupOnly) await rm(artifactsDirectory, { recursive: true, force: true });
     }
   } catch (error) {
     if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") {
