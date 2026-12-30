@@ -401,12 +401,13 @@ import {
 import type { PrototypeStateV1 } from "../shared/prototype.js";
 import { prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { createPrototypeStageHost } from "./prototype-stage.js";
-import type { PrototypeVersionRef } from "../shared/model.js";
+import type { PrototypeInteractionInput, PrototypeVersionRef } from "../shared/model.js";
 import {
   demoActionMapping, demoInputText, demoManifestForEdition,
   demoMappingProblems, loadDemoApplied, newDemoEdition, parseDemoInput, sameDemoPin, unmapDemoCue,
   type DemoApplied, type DemoManifest,
 } from "./demo-editor.js";
+import { demoActionReview } from "../shared/demo-actions.js";
 
 type View =
   | { kind: "project" }
@@ -4521,6 +4522,8 @@ const sdkCanvasEpochs = new Map<string, number>();
 let chatRequestDetails: ChatRequestDetails | null = null;
 let chatBatchRequestDetails: ChatBatchRequestDetails | null = null;
 let chatCandidate: ChatCandidate | null = null;
+const demoProposalHistory = new Map<string, { undo: Array<{ cueId: string; actionId: string; interactionId: string; input?: PrototypeInteractionInput }>;
+  redo: Array<{ cueId: string; actionId: string; interactionId: string; input?: PrototypeInteractionInput }> }>();
 let chatAppliedChange: { projectId: string; editionId: string; changes: StoryDiffEntry[] } | null = null;
 let chatBatchCandidate: ChatBatchCandidate | null = null;
 let chatBatchAppliedChange: {
@@ -11998,6 +12001,7 @@ function renderChatHistoryEntry(
     const editionId = candidate.editionId;
     body.classList.add("chat-proposal-summary");
     body.prepend(textElement("p", `${candidate.story.cues.length} cues · ${candidate.diff.length} changes · ${project?.editions.find(edition => edition.id === editionId)?.name ?? "Edition"}`, "chat-card-context"));
+    if (candidate.demo) body.append(renderDemoProposalActions(candidate));
     const proposalStale = candidateProjectId !== project?.id ||
         candidateVersion !== version || isDirty() || projectConflict;
     const reviewDisabled = proposalStale || isWorkspaceBusy();
@@ -12063,10 +12067,10 @@ function renderChatHistoryEntry(
         if (chatCandidate?.candidateId === candidateId) run(applyChatProposal);
     }, {
         className: "button button-primary",
-        disabled: reviewDisabled || !candidate.diff.length
+        disabled: reviewDisabled || !candidate.diff.length || Boolean(candidate.demo?.clarification)
     });
     apply.dataset.chatBusyLock = "true";
-    apply.dataset.chatBaseDisabled = String(proposalStale || !candidate.diff.length);
+    apply.dataset.chatBaseDisabled = String(proposalStale || !candidate.diff.length || Boolean(candidate.demo?.clarification));
     actions.append(discard, apply);
     body.append(actions);
     if (candidate.a2uiSurface && entry.outcome === "candidate") {
@@ -13486,6 +13490,106 @@ function renderEditorDiffEntry(
   afterLabel = "Proposed"
 ): HTMLElement {
   return renderDiffEntry(change, editionId, includeOpenAction, afterLabel);
+}
+
+function renderDemoProposalActions(candidate: ChatCandidate, editable = false): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "demo-proposal-actions";
+  section.setAttribute("aria-label", "Proposed demo actions");
+  section.append(textElement("h3", "Proposed demo actions"));
+  const manifest = candidate.demo?.manifest;
+  if (!manifest) return section;
+  const clarification = candidate.demo?.clarification;
+  if (clarification) {
+    section.append(textElement("p", `Cue "${clarification.cueId}": ${clarification.message}`));
+    for (const choice of clarification.choices) {
+      section.append(button(`${choice.target} (${choice.interactionId})`, () => {
+        chatMessageInput.value = `For cue "${clarification.cueId}", use interaction "${choice.interactionId}" on target "${choice.target}".`;
+        void run(sendChatRequest);
+      }, { className: "button button-quiet" }));
+    }
+  }
+  const history = demoProposalHistory.get(candidate.candidateId) ?? { undo: [], redo: [] };
+  if (editable) {
+    const undo = button("Undo proposal edit", () => {
+      const edit = history.undo.pop();
+      if (!edit) return;
+      history.redo.push(demoProposalActionValue(candidate, edit.cueId, edit.actionId));
+      void run(() => editDemoProposalAction(candidate, edit));
+    }, { disabled: !history.undo.length || isWorkspaceBusy(), className: "button button-quiet" });
+    const redo = button("Redo proposal edit", () => {
+      const edit = history.redo.pop();
+      if (!edit) return;
+      history.undo.push(demoProposalActionValue(candidate, edit.cueId, edit.actionId));
+      void run(() => editDemoProposalAction(candidate, edit));
+    }, { disabled: !history.redo.length || isWorkspaceBusy(), className: "button button-quiet" });
+    section.append(undo, redo);
+  }
+  for (const row of demoActionReview(candidate.story, manifest)) {
+    const item = document.createElement("div");
+    item.className = "demo-proposal-action";
+    const action = candidate.story.cues.find((cue) => cue.id === row.cueId)?.actions.find((entry) => entry.id === row.actionId);
+    item.append(textElement("p", `Cue ${row.cueId}: ${row.narration}`),
+      textElement("p", `Screen: ${row.screen} · ${row.kind ?? "No action"} · Target: ${row.target ?? "Unmapped"} · Input: ${row.input === undefined ? "None" : demoInputText(row.input)} · Result: ${row.destination ?? "Unmapped"}`));
+    if (editable && action && action.kind !== "hold") {
+      const cue = candidate.story.cues.find((entry) => entry.id === row.cueId)!;
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `Proposal interaction for ${row.actionId}`);
+      for (const option of [{ interactionId: "", target: "Unmapped" }, ...manifest.interactions.filter((entry) =>
+        entry.screenId === cue.prototypeScreenId && entry.kind === action.kind)]) {
+        const element = document.createElement("option");
+        element.value = option.interactionId;
+        element.textContent = option.target;
+        element.selected = option.interactionId === (action.prototypeInteraction?.interactionId ?? "");
+        select.append(element);
+      }
+      const interaction = manifest.interactions.find((entry) => entry.screenId === cue.prototypeScreenId &&
+        entry.interactionId === action.prototypeInteraction?.interactionId);
+      const input = document.createElement("input");
+      input.value = demoInputText(action.prototypeInteraction?.input);
+      input.placeholder = interaction?.input?.type ?? "Input";
+      input.setAttribute("aria-label", `Proposal input for ${row.actionId}`);
+      input.disabled = !interaction?.input;
+      const save = button("Save proposal edit", () => {
+        const selected = manifest.interactions.find((entry) => entry.screenId === cue.prototypeScreenId &&
+          entry.interactionId === select.value);
+        const parsed = selected?.input ? parseDemoInput(input.value, selected.input) : { value: undefined };
+        if (parsed.error) { setNotice(parsed.error, true); return; }
+        const old = demoProposalActionValue(candidate, cue.id, action.id);
+        history.undo.push(old); history.redo = []; demoProposalHistory.set(candidate.candidateId, history);
+        void run(() => editDemoProposalAction(candidate, { cueId: cue.id, actionId: action.id,
+          interactionId: select.value, ...(parsed.value !== undefined ? { input: parsed.value } : {}) }));
+      }, { disabled: isWorkspaceBusy(), className: "button button-quiet" });
+      select.addEventListener("change", () => {
+        const next = manifest.interactions.find((entry) => entry.screenId === cue.prototypeScreenId &&
+          entry.interactionId === select.value);
+        input.disabled = !next?.input;
+        input.placeholder = next?.input?.type ?? "Input";
+      });
+      item.append(labelFor("Interaction", select), labelFor("Input", input), save);
+    }
+    section.append(item);
+  }
+  return section;
+}
+
+function demoProposalActionValue(candidate: ChatCandidate, cueId: string, actionId: string): {
+  cueId: string; actionId: string; interactionId: string; input?: PrototypeInteractionInput;
+} {
+  const action = candidate.story.cues.find((cue) => cue.id === cueId)?.actions.find((item) => item.id === actionId);
+  return { cueId, actionId, interactionId: action?.prototypeInteraction?.interactionId ?? "",
+    ...(action?.prototypeInteraction?.input !== undefined ? { input: action.prototypeInteraction.input } : {}) };
+}
+
+async function editDemoProposalAction(candidate: ChatCandidate, edit: {
+  cueId: string; actionId: string; interactionId: string; input?: PrototypeInteractionInput;
+}): Promise<void> {
+  const updated = await window.demoCreator.editDemoProposal(candidate.candidateId, edit.cueId, edit.actionId,
+    edit.interactionId, edit.input);
+  if (chatCandidate?.candidateId !== candidate.candidateId) return;
+  chatCandidate = updated;
+  for (const [id, prior] of chatProposalHistory) if (prior.candidateId === updated.candidateId) chatProposalHistory.set(id, updated);
+  render();
 }
 
 function getAddedCueChangesBySavedPosition(
@@ -24829,6 +24933,9 @@ function renderEdition(edition: Edition): void {
       status.append(frame);
     }
     page.append(status);
+  }
+  if (chatCandidate?.demo && chatCandidate.editionId === edition.id && chatCandidate.projectId === project.id) {
+    page.append(renderDemoProposalActions(chatCandidate, true));
   }
   const readiness = document.createElement("div");
   readiness.id = "plan-review-readiness";

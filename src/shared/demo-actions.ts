@@ -1,0 +1,199 @@
+import type { Cue, Edition, PlannedAction, PrototypeInteractionInput, PrototypeVersionRef, Story } from "./model.js";
+import { prototypeInteractionManifestSchemaV1 } from "./prototype-stage.js";
+
+export type DemoManifest = {
+  schemaVersion: 1;
+  initialScreenId: string;
+  screens: readonly { screenId: string; controls: readonly { target: string; kind: PlannedAction["kind"] }[] }[];
+  interactions: readonly {
+    interactionId: string;
+    screenId: string;
+    target: string;
+    kind: PlannedAction["kind"];
+    destinationScreenId?: string | undefined;
+    input?: { type: "string"; required?: boolean | undefined; enum?: readonly string[] | undefined } |
+      { type: "number"; required?: boolean | undefined; enum?: readonly number[] | undefined } |
+      { type: "boolean"; required?: boolean | undefined; enum?: readonly boolean[] | undefined } | undefined;
+  }[];
+};
+
+export type DemoApplied = {
+  prototypeId: string; revision: number; contentHash: string; stageId: string;
+  previewHtml: string; manifest: DemoManifest;
+};
+
+export function sameDemoPin(left: PrototypeVersionRef | undefined, right: PrototypeVersionRef | undefined): boolean {
+  return Boolean(left && right && left.projectId === right.projectId && left.prototypeId === right.prototypeId &&
+    left.revision === right.revision && left.contentHash === right.contentHash);
+}
+
+export function demoManifestForEdition(edition: Edition, applied: DemoApplied | undefined): DemoManifest | undefined {
+  const pin = edition.prototypeVersionRef;
+  return pin && applied && pin.prototypeId === applied.prototypeId &&
+    pin.revision === applied.revision && pin.contentHash === applied.contentHash ? applied.manifest : undefined;
+}
+
+export function demoActionMapping(
+  cue: Cue, action: PlannedAction, manifest: DemoManifest | undefined,
+): DemoManifest["interactions"][number] | undefined {
+  if (!manifest || action.kind === "hold" || !action.prototypeInteraction || !cue.prototypeScreenId) return undefined;
+  const interaction = manifest.interactions.find((item) => item.screenId === cue.prototypeScreenId &&
+    item.interactionId === action.prototypeInteraction?.interactionId);
+  return interaction && interaction.target === action.target && interaction.kind === action.kind ? interaction : undefined;
+}
+
+export function demoMappingProblems(edition: Edition, manifest: DemoManifest | undefined): string[] {
+  if (!edition.prototypeVersionRef) return [];
+  if (!manifest) return ["The applied Prototype stage is unavailable. Reopen the project or apply a demo-ready version."];
+  const problems: string[] = [];
+  let expectedScreen = manifest.initialScreenId;
+  for (const [index, cue] of edition.story.cues.entries()) {
+    const screen = manifest.screens.find((item) => item.screenId === cue.prototypeScreenId);
+    if (!screen) problems.push(`Cue ${index + 1} needs a screen.`);
+    else if (cue.prototypeScreenId !== expectedScreen) problems.push(`Cue ${index + 1} must start on screen "${expectedScreen}".`);
+    for (const [actionIndex, action] of cue.actions.entries()) {
+      if (action.kind === "hold") continue;
+      const mapping = demoActionMapping(cue, action, manifest);
+      if (!mapping) {
+        problems.push(`Action ${actionIndex + 1} in cue ${index + 1} needs a target and interaction.`);
+      } else if (action.prototypeInteraction?.input !== undefined &&
+          !demoInputValid(action.prototypeInteraction.input, mapping.input)) {
+        problems.push(`Action ${actionIndex + 1} in cue ${index + 1} has invalid input.`);
+      } else if (mapping.input?.required &&
+          action.prototypeInteraction?.input === undefined) {
+        problems.push(`Action ${actionIndex + 1} in cue ${index + 1} needs input.`);
+      }
+      if (mapping?.destinationScreenId && mapping.destinationScreenId !== cue.prototypeScreenId) {
+        if (actionIndex !== cue.actions.length - 1) problems.push(`Action ${actionIndex + 1} in cue ${index + 1} changes screen and must end the cue.`);
+        expectedScreen = mapping.destinationScreenId;
+      }
+    }
+  }
+  return problems;
+}
+
+export function demoInputValid(value: PrototypeInteractionInput | undefined, rule: DemoManifest["interactions"][number]["input"]): boolean {
+  if (value === undefined) return !rule?.required;
+  if (!rule) return false;
+  if (rule.type === "string" ? typeof value !== "string" : rule.type === "number" ?
+    typeof value !== "number" || !Number.isFinite(value) : typeof value !== "boolean") return false;
+  return !rule.enum || (rule.enum as readonly unknown[]).includes(value);
+}
+
+export function demoInputText(value: PrototypeInteractionInput | undefined): string {
+  return value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value);
+}
+
+export function parseDemoInput(value: string, rule: DemoManifest["interactions"][number]["input"], provided = true):
+  { value: PrototypeInteractionInput | undefined; error?: never } | { value?: never; error: string } {
+  if (value === "" && !rule?.required && !provided) return { value: undefined };
+  if (!rule) return value === "" ? { value: undefined } : { error: "This interaction does not accept input." };
+  if (rule.type === "string") return demoInputValid(value, rule) ? { value } : { error: "Choose one of the declared values." };
+  if (rule.type === "boolean") {
+    if (value !== "true" && value !== "false") return { error: "Enter true or false." };
+    return demoInputValid(value === "true", rule) ? { value: value === "true" } : { error: "Choose one of the declared values." };
+  }
+  if (!value.trim() || !Number.isFinite(Number(value))) return { error: "Enter a number." };
+  const parsed = Number(value);
+  return demoInputValid(parsed, rule) ? { value: parsed } : { error: "Choose one of the declared values." };
+}
+
+export function unmapDemoCue(cue: Cue): Map<string, PrototypeInteractionInput> {
+  const inputs = new Map<string, PrototypeInteractionInput>();
+  for (const action of cue.actions) {
+    const input = action.prototypeInteraction?.input;
+    if (input !== undefined) inputs.set(action.id, structuredClone(input));
+    delete action.target;
+    delete action.prototypeInteraction;
+  }
+  return inputs;
+}
+
+export function parseDemoManifest(value: unknown): DemoManifest {
+  return prototypeInteractionManifestSchemaV1.parse(value);
+}
+
+export function demoActionDestination(cue: Cue, action: PlannedAction, manifest: DemoManifest): string | undefined {
+  if (action.kind === "hold") return cue.prototypeScreenId;
+  return demoActionMapping(cue, action, manifest)?.destinationScreenId ?? cue.prototypeScreenId;
+}
+
+export function demoActionReview(story: Story, manifest: DemoManifest): Array<{
+  cueId: string; narration: string; screen: string; actionId?: string; kind?: PlannedAction["kind"];
+  target?: string; input?: PrototypeInteractionInput; destination?: string; unmapped?: boolean;
+}> {
+  return story.cues.flatMap<ReturnType<typeof demoActionReview>[number]>((cue) => {
+    const screen = cue.prototypeScreenId ?? "Unmapped";
+    if (!cue.actions.length) return [{ cueId: cue.id, narration: cue.narration, screen, destination: cue.prototypeScreenId ?? "Unmapped" }];
+    return cue.actions.map((action) => {
+      const mapping = demoActionMapping(cue, action, manifest);
+      return {
+        cueId: cue.id, narration: cue.narration, screen, actionId: action.id, kind: action.kind,
+        ...(action.target !== undefined ? { target: action.target } : {}),
+        ...(action.prototypeInteraction?.input !== undefined ? { input: action.prototypeInteraction.input } : {}),
+        ...(action.kind === "hold" ? { destination: cue.prototypeScreenId ?? "Unmapped" } :
+          mapping ? { destination: mapping.destinationScreenId ?? cue.prototypeScreenId ?? "Unmapped" } : { unmapped: true }),
+      };
+    });
+  });
+}
+
+export function normalizeDemoProposal(before: Story, after: Story, manifest: DemoManifest, rewrite = false): Story {
+  const saved = new Map(before.cues.map((cue) => [cue.id, cue]));
+  for (const cue of before.cues) {
+    if (!after.cues.some((item) => item.id === cue.id)) throw new Error(`Cue "${cue.id}" is missing from the proposal.`);
+    for (const action of cue.actions) {
+      if (!after.cues.some((item) => item.actions.some((candidate) => candidate.id === action.id))) {
+        throw new Error(`Action "${action.id}" from cue "${cue.id}" is missing from the proposal.`);
+      }
+    }
+    if (before.cues.length && after.cues.map((cue) => cue.id).filter((id) => saved.has(id)).join("\0") !==
+        before.cues.map((cue) => cue.id).join("\0")) {
+      throw new Error("The proposal changed the order of existing cues.");
+    }
+  }
+  const cues = after.cues.map((cue) => {
+    const previous = saved.get(cue.id);
+    if (!previous) return cue;
+    const actions = new Map(previous.actions.map((action) => [action.id, action]));
+    return {
+      ...cue, ...(!rewrite ? { narration: previous.narration } : {}),
+      ...(previous.prototypeScreenId && !cue.prototypeScreenId ? { prototypeScreenId: previous.prototypeScreenId } : {}),
+      actions: cue.actions.map((action) => {
+        const old = actions.get(action.id);
+        if (!old || action.kind === "hold" || action.target !== undefined || action.prototypeInteraction !== undefined) return action;
+        return {
+          ...action, ...(old.target !== undefined ? { target: old.target } : {}),
+          ...(old.prototypeInteraction ? { prototypeInteraction: structuredClone(old.prototypeInteraction) } : {}),
+        };
+      }),
+    };
+  });
+  let expectedScreen = manifest.initialScreenId;
+  for (const cue of cues) {
+    if (cue.componentRef) throw new Error(`Cue "${cue.id}" cannot use a Pack component in a Prototype demo.`);
+    if (cue.prototypeScreenId !== undefined && !manifest.screens.some((screen) => screen.screenId === cue.prototypeScreenId)) {
+      throw new Error(`Cue "${cue.id}" names unsupported screen "${cue.prototypeScreenId}".`);
+    }
+    if (cue.prototypeScreenId !== undefined && cue.prototypeScreenId !== expectedScreen) {
+      throw new Error(`Cue "${cue.id}" must start on screen "${expectedScreen}".`);
+    }
+    for (const [index, action] of cue.actions.entries()) {
+      if (action.kind === "hold") {
+        if (action.target !== undefined || action.prototypeInteraction) throw new Error(`Hold "${action.id}" in cue "${cue.id}" cannot have a target.`);
+        continue;
+      }
+      if (action.target === undefined && !action.prototypeInteraction) continue;
+      const mapping = demoActionMapping(cue, action, manifest);
+      if (!mapping) throw new Error(`Action "${action.id}" in cue "${cue.id}" names an unsupported target or interaction.`);
+      if (!demoInputValid(action.prototypeInteraction?.input, mapping.input)) {
+        throw new Error(`Action "${action.id}" in cue "${cue.id}" has invalid or missing input.`);
+      }
+      if (mapping.destinationScreenId && mapping.destinationScreenId !== cue.prototypeScreenId) {
+        if (index !== cue.actions.length - 1) throw new Error(`Action "${action.id}" in cue "${cue.id}" changes screen and must end the cue.`);
+        expectedScreen = mapping.destinationScreenId;
+      }
+    }
+  }
+  return { cues };
+}

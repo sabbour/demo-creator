@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { ChatService } from "../src/main/chat-service.js";
+import type { CopilotService } from "../src/main/copilot.js";
+import { ProjectStore } from "../src/main/project-store.js";
+import { buildStoryDiff, validateChatSinglePrompt } from "../src/shared/chat.js";
+import { demoActionReview, demoMappingProblems, normalizeDemoProposal, type DemoApplied } from "../src/shared/demo-actions.js";
+import type { Edition, Story } from "../src/shared/model.js";
+import { normalizeGeneratedChatResponse, validateProject } from "../src/shared/validation.js";
+import { makeTestDirectory, sampleProject } from "./helpers.js";
+
+const pin = { projectId: "project-1", prototypeId: "prototype", revision: 2, contentHash: "a".repeat(64) };
+const applied: DemoApplied = {
+  prototypeId: pin.prototypeId, revision: pin.revision, contentHash: pin.contentHash, stageId: "b".repeat(64),
+  previewHtml: "<html>preview</html>",
+  manifest: { schemaVersion: 1, initialScreenId: "home", screens: [
+    { screenId: "home", controls: [{ target: "name", kind: "type" }, { target: "go", kind: "click" }, { target: "other", kind: "click" }] },
+    { screenId: "details", controls: [{ target: "back", kind: "click" }] },
+  ], interactions: [
+    { interactionId: "name", screenId: "home", target: "name", kind: "type", input: { type: "string", required: true } },
+    { interactionId: "go", screenId: "home", target: "go", kind: "click", destinationScreenId: "details" },
+    { interactionId: "other", screenId: "home", target: "other", kind: "click" },
+    { interactionId: "back", screenId: "details", target: "back", kind: "click", destinationScreenId: "home" },
+  ] },
+};
+const saved: Story = { cues: [{ id: "cue", narration: "Keep this narration.", actions: [
+  { id: "action", kind: "type", summary: "Enter the inventory name." },
+] }] };
+const mapped: Story = { cues: [{ id: "cue", narration: "Keep this narration.", prototypeScreenId: "home", actions: [
+  { id: "action", kind: "type", summary: "Enter the inventory name.", target: "name",
+    prototypeInteraction: { interactionId: "name", input: "Inventory" } },
+] }] };
+
+async function setup(source: Story = saved) {
+  const directory = await makeTestDirectory();
+  const folder = path.join(directory.path, "project");
+  await mkdir(folder);
+  const project = sampleProject();
+  project.editions[0] = { schemaVersion: 1, id: "edition-1", name: "Demo", referenceIds: [],
+    reviewState: "draft", prototypeVersionRef: pin, story: structuredClone(source) };
+  const store = new ProjectStore();
+  const version = (await store.create(folder, project)).snapshot.version;
+  let response: unknown = { message: "Review the actions.", story: mapped, a2uiMessages: [] };
+  const prompts: string[] = [];
+  const copilot = {
+    isModelAvailable: () => true, getModelChoice: () => undefined,
+    generateChat: async (prompt: string) => { prompts.push(prompt); return response; },
+    retireCanvasOwner: async () => {},
+  } as unknown as CopilotService;
+  let artifact = structuredClone(applied);
+  const loads: unknown[][] = [];
+  const chat = new ChatService(store, copilot, undefined, undefined, async () => {}, undefined, undefined,
+    async (requested) => { loads.push([requested.prototypeId, requested.revision, requested.contentHash]); return artifact; });
+  return { directory, store, chat, prompts, loads, version, set: (value: unknown) => { response = value; },
+    artifact: (value: DemoApplied) => { artifact = value; } };
+}
+
+test("D3 prompt and response preserve existing narration and identities and expose ordered action details", async () => {
+  const state = await setup();
+  try {
+    const preview = await state.chat.prepareRequest("Map these cues.", "edition-1", "model");
+    const prompt = validateChatSinglePrompt(JSON.parse(preview.prompt));
+    assert.deepEqual(prompt.demo, { manifest: applied.manifest, rewriteNarration: false });
+    assert.deepEqual(prompt.story, saved);
+    assert.ok("clarification" in (preview.responseSchema.properties as Record<string, unknown>));
+    const candidate = await state.chat.sendPreparedRequest(preview.consentId);
+    assert.deepEqual(state.loads[0], [pin.prototypeId, pin.revision, pin.contentHash]);
+    assert.deepEqual(candidate.story.cues[0]!.actions[0]!.prototypeInteraction, { interactionId: "name", input: "Inventory" });
+    assert.equal(candidate.story.cues[0]!.narration, "Keep this narration.");
+    assert.equal(candidate.demo?.actions[0]?.destination, "home");
+    assert.equal(candidate.demo?.actions[0]?.input, "Inventory");
+    assert.equal(state.store.getSavedProject().editions[0]!.story.cues[0]!.prototypeScreenId, undefined);
+    assert.ok(candidate.diff.some((entry) => entry.id === "action:action:interaction"));
+    const result = await state.chat.applyCandidate(candidate.candidateId);
+    assert.deepEqual(result.snapshot.project.editions[0]!.story, mapped);
+    assert.equal(result.snapshot.project.editions[0]!.reviewState, "draft");
+  } finally { await state.directory.cleanup(); }
+});
+
+test("new prompt generates from an empty Story and manual proposal edits preserve typed values and undo snapshots", async () => {
+  const state = await setup({ cues: [] });
+  try {
+    const preview = await state.chat.prepareRequest("Enter Inventory, then open details.", "edition-1", "model");
+    assert.deepEqual(validateChatSinglePrompt(JSON.parse(preview.prompt)).story, { cues: [] });
+    const candidate = await state.chat.sendPreparedRequest(preview.consentId);
+    const edited = await state.chat.editDemoProposal(candidate.candidateId, "cue", "action", "name", "");
+    assert.equal(edited.story.cues[0]!.actions[0]!.prototypeInteraction?.input, "");
+    const reverted = await state.chat.editDemoProposal(candidate.candidateId, "cue", "action", "name", "Inventory");
+    assert.equal(reverted.story.cues[0]!.actions[0]!.prototypeInteraction?.input, "Inventory");
+    await assert.rejects(state.chat.editDemoProposal(candidate.candidateId, "cue", "action", "go"), /interaction available/);
+    await state.chat.applyCandidate(candidate.candidateId);
+    assert.equal(state.store.getSavedProject().editions[0]!.story.cues[0]!.actions[0]!.prototypeInteraction?.input, "Inventory");
+  } finally { await state.directory.cleanup(); }
+});
+
+test("invalid, stale and declined proposals do not change saved Story or review state", async () => {
+  const state = await setup();
+  try {
+    const project = state.store.getSavedProject();
+    const edition = project.editions[0]!;
+    edition.reviewState = "reviewed";
+    edition.story = mapped;
+    const saved = await state.store.save(project, state.version);
+    const before = structuredClone(state.store.getSavedProject());
+    const invalid = structuredClone(mapped);
+    invalid.cues[0]!.actions[0]!.target = "wrong";
+    state.set({ message: "Review.", story: invalid, a2uiMessages: [] });
+    await assert.rejects(state.chat.sendMessage("Map cues.", "edition-1", "model"), /unsupported target/);
+    assert.deepEqual(state.store.getSavedProject(), before);
+    state.set({ message: "Review.", story: { cues: [{ ...mapped.cues[0]!, narration: "Rewrite", actions: [
+      { ...mapped.cues[0]!.actions[0]!, prototypeInteraction: { interactionId: "name", input: "New" } },
+    ] }] }, a2uiMessages: [] });
+    const candidate = (await state.chat.sendMessage("Map cues.", "edition-1", "model")).candidate;
+    assert.equal(candidate.story.cues[0]!.narration, "Keep this narration.");
+    state.chat.discardCandidate(candidate.candidateId);
+    assert.deepEqual(state.store.getSavedProject(), before);
+    const stale = (await state.chat.sendMessage("Map cues.", "edition-1", "model")).candidate;
+    const changed = structuredClone(state.store.getSavedProject());
+    changed.description = "Changed project";
+    await state.store.save(changed, saved.version);
+    await assert.rejects(state.chat.applyCandidate(stale.candidateId), /stale|changed/i);
+    assert.deepEqual(state.store.getSavedProject().editions[0]!.story, before.editions[0]!.story);
+    assert.equal(state.store.getSavedProject().editions[0]!.reviewState, "reviewed");
+  } finally { await state.directory.cleanup(); }
+});
+
+test("clarifies ambiguous controls and rejects unsupported choices or altered pinned artifacts", async () => {
+  const state = await setup();
+  try {
+    state.set({ message: "Choose a control.", story: saved, a2uiMessages: [], clarification: {
+      cueId: "cue", message: "Which control should open details?", choices: [{ interactionId: "go", target: "go" }],
+    } });
+    await assert.rejects(state.chat.sendMessage("Map cues.", "edition-1", "model"), /unsupported clarification/);
+    state.set({ message: "Choose a control.", story: mapped, a2uiMessages: [], clarification: {
+      cueId: "cue", message: "Which control should open details?", choices: [{ interactionId: "go", target: "go" }],
+    } });
+    const candidate = (await state.chat.sendMessage("Map cues.", "edition-1", "model")).candidate;
+    assert.equal(candidate.demo?.clarification?.cueId, "cue");
+    assert.deepEqual(candidate.story, saved);
+    await assert.rejects(state.chat.applyCandidate(candidate.candidateId), /ambiguous cue/);
+    assert.deepEqual(state.store.getSavedProject().editions[0]!.story, saved);
+    state.chat.discardCandidate(candidate.candidateId);
+    state.set({ message: "Review.", story: mapped, a2uiMessages: [] });
+    const ready = (await state.chat.sendMessage("Map cues.", "edition-1", "model")).candidate;
+    state.artifact({ ...applied, manifest: { ...applied.manifest, screens: applied.manifest.screens.map((screen) =>
+      screen.screenId === "home" ? { ...screen, controls: screen.controls.filter((control) => control.target !== "name") } : screen) } });
+    await assert.rejects(state.chat.applyCandidate(ready.candidateId), /matching screen control|changed/i);
+    assert.deepEqual(state.store.getSavedProject().editions[0]!.story, saved);
+  } finally { await state.directory.cleanup(); }
+});
+
+test("normalization validates destinations, IDs and typed input without losing source cues", () => {
+  const wrong = structuredClone(mapped);
+  wrong.cues[0]!.actions[0]!.prototypeInteraction!.input = 0;
+  assert.throws(() => normalizeDemoProposal(saved, wrong, applied.manifest), /invalid or missing input/);
+  wrong.cues[0]!.actions[0]!.id = "changed";
+  assert.throws(() => normalizeDemoProposal(saved, wrong, applied.manifest), /missing from the proposal/);
+  const ordered = structuredClone(mapped);
+  ordered.cues[0]!.actions.push({ id: "go", kind: "click", summary: "Open", target: "go",
+    prototypeInteraction: { interactionId: "go" } });
+  ordered.cues.push({ id: "second", narration: "Next.", prototypeScreenId: "details", actions: [] });
+  assert.deepEqual(demoActionReview(ordered, applied.manifest).map((row) => row.destination), ["home", "details", "details"]);
+  assert.deepEqual(demoMappingProblems({ ...sampleProject().editions[0]!, prototypeVersionRef: pin, story: ordered }, applied.manifest), []);
+  assert.deepEqual(buildStoryDiff(saved, mapped).map((item) => item.id), ["cue:cue:screen", "action:action:target", "action:action:interaction"]);
+  const generated = normalizeGeneratedChatResponse({ message: "Review.", story: { cues: [{ id: "cue", narration: "",
+    prototypeScreenId: "home", componentRef: null, actions: [{ id: "action", kind: "type", summary: "Enter", target: "name",
+      prototypeInteraction: { interactionId: "name", input: false } }] }] }, a2uiMessages: [] });
+  assert.equal(generated.story.cues[0]!.actions[0]!.prototypeInteraction?.input, false);
+});

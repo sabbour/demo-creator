@@ -67,16 +67,27 @@ export const storySchema = z.object({
 }).strict();
 
 const generatedActionSchema = actionShape.extend({
-  target: z.string().nullable()
+  target: z.string().nullable(),
 }).strict();
 
 const generatedCueSchema = cueShape.extend({
   actions: z.array(generatedActionSchema),
-  componentRef: componentRefSchema.nullable()
+  componentRef: componentRefSchema.nullable(),
 }).strict();
 
 export const generatedStorySchema = storySchema.extend({
   cues: z.array(generatedCueSchema)
+}).strict();
+
+const generatedDemoActionSchema = generatedActionSchema.extend({
+  prototypeInteraction: prototypeInteractionSchema.nullable().optional(),
+}).strict();
+const generatedDemoCueSchema = generatedCueSchema.extend({
+  actions: z.array(generatedDemoActionSchema),
+  prototypeScreenId: idSchema.nullable().optional(),
+}).strict();
+const generatedDemoStorySchema = generatedStorySchema.extend({
+  cues: z.array(generatedDemoCueSchema),
 }).strict();
 
 export const generatedChatResponseSchema = z.object({
@@ -86,20 +97,33 @@ export const generatedChatResponseSchema = z.object({
   a2uiMessages: z.array(z.string()).refine((messages) => messages.length <= 32, "Return at most 32 A2UI messages.")
 }).strict();
 
+export const generatedDemoChatResponseSchema = generatedChatResponseSchema.extend({
+  story: generatedDemoStorySchema,
+  clarification: z.strictObject({
+    cueId: nonBlankString, message: nonBlankString,
+    choices: z.array(z.strictObject({ interactionId: nonBlankString, target: nonBlankString })).min(1).max(32),
+  }).nullable().optional(),
+}).strict();
+
 const generatedChatResponseEnvelopeSchema = z.object({
   message: z.string().max(16_000),
   story: z.unknown(),
   a2uiMessages: z.unknown().optional()
 }).strict();
 
+const generatedDemoChatResponseEnvelopeSchema = generatedChatResponseEnvelopeSchema.extend({
+  clarification: generatedDemoChatResponseSchema.shape.clarification,
+}).strict();
+
 export interface GeneratedChatResponse {
   message: string;
   story: Story;
   a2uiMessages: unknown;
+  clarification?: z.infer<typeof generatedDemoChatResponseSchema>["clarification"];
 }
 
 export function normalizeGeneratedChatResponse(value: unknown): GeneratedChatResponse {
-  const response = generatedChatResponseEnvelopeSchema.parse(value);
+  const response = generatedDemoChatResponseEnvelopeSchema.parse(value);
   let messages: unknown = response.a2uiMessages;
   if (Array.isArray(messages) && messages.every((message) => typeof message === "string")) {
     try {
@@ -112,7 +136,8 @@ export function normalizeGeneratedChatResponse(value: unknown): GeneratedChatRes
   return {
     message: response.message,
     story: normalizeGeneratedStory(response.story),
-    a2uiMessages: parsedMessages.success ? parsedMessages.data : undefined
+    a2uiMessages: parsedMessages.success ? parsedMessages.data : undefined,
+    ...(response.clarification ? { clarification: response.clarification } : {})
   };
 }
 
@@ -282,15 +307,17 @@ export function validateStory(value: unknown): Story {
 }
 
 export function normalizeGeneratedStory(value: unknown): Story {
-  const generated = generatedStorySchema.parse(value);
+  const generated = generatedDemoStorySchema.parse(value);
   return validateStory({
-    cues: generated.cues.map(({ componentRef, actions, ...cue }) => ({
+    cues: generated.cues.map(({ componentRef, prototypeScreenId, actions, ...cue }) => ({
       ...cue,
-      actions: actions.map(({ target, ...action }) => ({
+      actions: actions.map(({ target, prototypeInteraction, ...action }) => ({
         ...action,
-        ...(target === null ? {} : { target })
+        ...(target === null ? {} : { target }),
+        ...(prototypeInteraction === null || prototypeInteraction === undefined ? {} : { prototypeInteraction })
       })),
-      ...(componentRef === null ? {} : { componentRef })
+      ...(componentRef === null ? {} : { componentRef }),
+      ...(prototypeScreenId === null || prototypeScreenId === undefined ? {} : { prototypeScreenId })
     }))
   });
 }

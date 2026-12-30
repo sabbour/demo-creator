@@ -667,6 +667,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
   ): Promise<ChatBatchSendResult & { sessionId: string; assistantMessageId: string }>;
   cancelChatRequest(): Promise<void>;
   refreshChatCandidate(candidateId: string): Promise<ChatCandidate>;
+  editDemoProposal(candidateId: string, cueId: string, actionId: string, interactionId: string,
+    input?: import("./model.js").PrototypeInteractionInput): Promise<ChatCandidate>;
   refreshChatBatchCandidate(candidateId: string): Promise<ChatBatchCandidate>;
   authorizeChatA2UIAction(
     requestId: string,
