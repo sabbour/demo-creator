@@ -403,14 +403,7 @@ export const previewStructureScript = `(() => {
     wrapper.getAttribute("data-pack-placement")).filter(Boolean));
   const wrapperTargets = new Map();
   for (const wrapper of wrappers) {
-    const componentId = wrapper.getAttribute("data-pack-component");
-    const target = Array.from(wrapper.querySelectorAll("[data-component-id]"))
-      .find((element) => visible(element) &&
-        element.closest("[data-pack-placement][data-pack-component]") === wrapper &&
-        element.getAttribute("data-component-id") === componentId);
-    if (target) wrapperTargets.set(target, wrapper);
-    // A component without its own data-component-id is measured by its placement wrapper.
-    else wrapperTargets.set(wrapper, wrapper);
+    wrapperTargets.set(wrapper, wrapper);
   }
   const placementElements = [...Array.from(wrapperTargets.keys()).filter((element) =>
     !element.matches("[data-component-id], [data-demo-target], button, [role='button'], input, select, textarea, [contenteditable]")),
@@ -452,25 +445,50 @@ export const previewStructureScript = `(() => {
     .map((element, index) => ({ element, index, box: boxOf(element) }))
     .sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x || a.index - b.index);
   const form = {
-    groups: Array.from(document.querySelectorAll("fieldset, [data-form-group]"))
-      .filter(visible).slice(0, 24).map((element, index) => ({
-        groupId: element.id || "group-" + (index + 1),
-        fieldPlacementIds: Array.from(new Set(Array.from(element.querySelectorAll(
-          "input, select, textarea, [contenteditable]",
-        )).filter(visible).map(controlOwner).filter(Boolean))),
+    groups: Array.from(document.querySelectorAll(
+      "fieldset, [data-form-group], [data-pack-form-group]",
+    )).filter((element) => element.hasAttribute("data-pack-form-group")
+      ? getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden"
+      : visible(element)).slice(0, 24).map((element, index) => ({
+        groupId: element.getAttribute("data-pack-form-group") ||
+          element.getAttribute("data-form-group") || element.id || "group-" + (index + 1),
+        fieldPlacementIds: Array.from(new Set([
+          ...(element.getAttribute("data-pack-form-fields") || "").split(",")
+            .filter((id) => wrapperIds.has(id)),
+          ...Array.from(element.querySelectorAll(
+            "input, select, textarea, [contenteditable], [data-pack-form-field]",
+          )).filter(visible).map((field) =>
+            field.getAttribute("data-pack-form-field") || controlOwner(field)).filter(Boolean),
+          ...Array.from(document.querySelectorAll("[data-pack-form-groups]"))
+            .filter((field) => visible(field) && (field.getAttribute("data-pack-form-groups") || "").split(",")
+              .includes(element.getAttribute("data-pack-form-group") || element.id))
+            .map((field) => field.getAttribute("data-pack-placement")).filter(Boolean),
+        ])),
       })),
     actions: actionElements.map(({ element }, index) => ({
       placementId: controlOwner(element),
-      role: element.matches("[type='submit'], [data-primary='true']") ||
-        (element.textContent || "").match(/\b(create|save|next|apply|continue)\b/iu)
-        ? "primary" : "secondary",
+      role: (() => {
+        const explicit = element.getAttribute("data-pack-form-action") ||
+          element.closest("[data-pack-form-action]")?.getAttribute("data-pack-form-action");
+        if (explicit === "primary" || explicit === "secondary") return explicit;
+        return element.matches("[type='submit'], [data-primary='true']") ||
+          (element.textContent || "").match(/\\b(create|save|next|apply|continue)\\b/iu)
+          ? "primary" : "secondary";
+      })(),
       order: index,
     })),
-    steps: Array.from(document.querySelectorAll("[data-wizard-step], [aria-current='step']"))
-      .filter(visible).slice(0, 24).map((element, index) => ({
-        stepId: element.id || "step-" + (index + 1),
-        groupIds: [],
-        navigationActionPlacementIds: [],
+    steps: Array.from(document.querySelectorAll(
+      "[role='step'], [data-wizard-step], [data-pack-form-step], [aria-current='step']",
+    )).filter((element) => element.hasAttribute("data-pack-form-step")
+      ? getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden"
+      : visible(element)).slice(0, 24).map((element, index) => ({
+        stepId: element.getAttribute("data-pack-form-step") ||
+          element.getAttribute("data-wizard-step") || element.id || "step-" + (index + 1),
+        current: element.getAttribute("data-pack-form-step-current") === "true" ||
+          element.getAttribute("aria-current") === "step",
+        groupIds: (element.getAttribute("data-pack-form-step-groups") || "").split(",").filter(Boolean),
+        navigationActionPlacementIds: (element.getAttribute("data-pack-form-step-actions") || "")
+          .split(",").filter(Boolean),
       })),
   };
   return { regions, placements, form };
