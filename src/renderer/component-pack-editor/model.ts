@@ -28,6 +28,8 @@ export interface ComponentPackEditorState {
   navigatorOpen: boolean;
   visibleLimit: number;
   scrollTop: number;
+  captureHistoryOpen?: boolean;
+  expandedCaptures?: string[];
 }
 
 export interface ComponentPackDesignValue {

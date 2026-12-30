@@ -4313,7 +4313,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   function focusState(): { key: string; start: number | null; end: number | null } | null {
     const active = document.activeElement;
     if (!(active instanceof HTMLElement) || !root.contains(active)) return null;
-    const key = active.dataset.packFocus;
+    const key = active.dataset.packFocus ?? active.dataset.componentPackFocus;
     if (!key) return null;
     const canSelect = active instanceof HTMLTextAreaElement ||
       active instanceof HTMLInputElement && ["text", "search", "url", "tel", "password"].includes(active.type);
@@ -4389,8 +4389,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }
       }
       if (focus) {
-        const target = Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus]"))
-          .find((element) => element.dataset.packFocus === focus.key);
+        const target = Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus], [data-component-pack-focus]"))
+          .find((element) => (element.dataset.packFocus ?? element.dataset.componentPackFocus) === focus.key);
         if (target && document.activeElement !== target) target.focus();
         if ((target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) &&
             focus.start !== null && focus.end !== null) {
@@ -4526,9 +4526,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     updatePackPreviewLayout();
     if (focus) {
-      const target = Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus]"))
-        .find((element) => element.dataset.packFocus === focus.key);
+      const target = Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus], [data-component-pack-focus]"))
+        .find((element) => (element.dataset.packFocus ?? element.dataset.componentPackFocus) === focus.key);
       if (target) target.focus();
+      else if (focus.key.startsWith("capture-")) {
+        const next = root.querySelector<HTMLElement>("[data-component-pack-focus^='capture-accept-']:not(:disabled)") ??
+          root.querySelector<HTMLElement>("[data-component-pack-focus^='capture-reject-']") ??
+          root.querySelector<HTMLElement>("[data-component-pack-focus='capture-next']");
+        next?.focus();
+      }
       else root.querySelector<HTMLElement>("h1")?.focus();
       if ((target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) &&
           focus.start !== null && focus.end !== null) {
@@ -4579,7 +4585,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const empty = node("section", undefined, "pack-scope-empty");
       empty.append(
         node("h2", "What do you want to build?"),
-        node("p", "Choose a starting point. Pack Chat will shape the rest of the scope.", "pack-panel-hint"),
+        node("p", "Describe your Pack in Chat, or choose a starting point.", "pack-panel-hint"),
       );
       const prompts = node("div", undefined, "pack-starter-prompts");
       for (const [label, prompt] of [
@@ -4587,7 +4593,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ["Component Pack from a web app", "Create a component Pack from "],
         ["Pack from the browser tab I open", "Create a Pack from the browser tab I open"],
       ] as const) {
-        prompts.append(actionButton(label, () => {
+        const start = actionButton(label, () => {
           if (label === "Icon Pack from a website") {
             void options.onStartPackIntake?.("icons").then(() => {
               options.onFocusPackChat?.(prompt, false);
@@ -4598,7 +4604,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           } else {
             options.onFocusPackChat?.(prompt, false);
           }
-        }, { disabled: !copilotReady }));
+        }, { disabled: !copilotReady, appearance: label === "Icon Pack from a website" ? "primary" : "secondary" });
+        prompts.append(start);
       }
       empty.append(prompts);
       section.append(empty);
@@ -4702,6 +4709,21 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ? Boolean(visibleScope.productName.trim() && visibleScope.version?.trim() &&
           visibleScope.intendedContents?.trim())
         : Boolean(visibleScope.productName.trim() && visibleScope.surfaces.length);
+      if (!ready) {
+        const missing = selectedKind === "icons"
+          ? [
+              !visibleScope.productName.trim() ? "a Pack name" : "",
+              !visibleScope.version?.trim() ? "a version" : "",
+              !visibleScope.intendedContents?.trim() ? "the intended contents" : "",
+            ].filter(Boolean)
+          : [
+              !visibleScope.productName.trim() ? "a product name" : "",
+              !visibleScope.surfaces.length ? "at least one surface" : "",
+            ].filter(Boolean);
+        const next = node("p", `Next: describe ${missing.join(", ")} in Pack Chat.`, "pack-scope-next");
+        next.setAttribute("role", "status");
+        section.append(next);
+      }
       if (ready) {
         section.append(actionButton(
           selectedKind === "icons" ? "Build Icon Pack" : "Build Pack",
@@ -5294,28 +5316,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   function renderWorkspace(host: HTMLElement): void {
     if (!current) return;
     const snapshot = current;
-    const toolbar = node("section", undefined, "pack-workspace-toolbar");
-    const identity = node("div");
-    identity.append(node(
-      "p",
-      !snapshot.candidate
-        ? candidateSaved === "saved" ? "Brief saved." : "Brief not saved."
-        : candidateSaved === "saved"
-          ? "Candidate draft saved."
-          : candidateSaved === "unsaved"
-            ? "Candidate changes are not saved."
-            : "Save status is unknown. Save the candidate draft before closing to keep it.",
-      "pack-muted",
-    ));
-    toolbar.append(identity);
-    const toolbarActions = node("div", undefined, "pack-actions");
-    toolbarActions.append(actionButton("Refresh", () => { void refreshCurrent(); }, {
-      disabled: Boolean(busy),
-      focusKey: "refresh-workspace",
-    }));
-    toolbar.append(toolbarActions);
-    host.append(toolbar);
-
     const componentEditorHost = node("div", undefined, "component-pack-editor-host");
     host.append(componentEditorHost);
     const editor = renderComponentPackEditor(componentEditorHost, snapshot, {
@@ -5395,6 +5395,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       loadEvidence: options.api.readPackEvidence,
       ...(options.api.decidePackAgentEvidence ? { onReviewEvidence: decideAgentEvidence } : {}),
       loadArtifact: options.api.readPackArtifact,
+      acceptanceReady: Boolean(acceptancePreview?.canAccept && acceptancePreview.packageContentHash &&
+        sameBinding(acceptancePreview.binding, packWorkspaceBinding(snapshot))),
+      acceptanceBlocked: Boolean(acceptancePreview?.blockers.length),
+      acceptanceComplete: Boolean(acceptedPack && acceptedCandidate?.contentHash === snapshot.candidate?.contentHash),
     });
     componentEditorState = editor.state;
     previewLayoutTarget = editor.previewTarget;
@@ -5403,6 +5407,19 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const acceptance = node("div", undefined, "component-pack-acceptance");
     renderPackActions(acceptance, snapshot);
     host.append(acceptance);
+    const details = node("details", undefined, "pack-workspace-tools");
+    details.append(node("summary", "Workspace tools"));
+    const toolbar = node("div", undefined, "pack-workspace-toolbar");
+    toolbar.append(node("p", !snapshot.candidate
+      ? candidateSaved === "saved" ? "Brief saved." : "Brief not saved."
+      : candidateSaved === "saved" ? "Candidate draft saved."
+        : candidateSaved === "unsaved" ? "Candidate changes are not saved."
+          : "Save status is unknown. Save the candidate draft before closing to keep it.", "pack-muted"));
+    toolbar.append(actionButton("Refresh", () => { void refreshCurrent(); }, {
+      disabled: Boolean(busy), focusKey: "refresh-workspace",
+    }));
+    details.append(toolbar);
+    host.append(details);
     if (editor.legacyAuthoringDetails) {
       const legacy = node("div", undefined, "component-pack-authoring-details");
       legacy.hidden = true;
@@ -6604,6 +6621,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const preview = acceptancePreview;
     const canAccept = preview?.canAccept && Boolean(preview.packageContentHash);
     const ready = canAccept && sameBinding(preview.binding, packWorkspaceBinding(snapshot));
+    const coverage = componentPackCoverage(snapshot);
+    const overviewHasAction = componentEditorState?.view === "overview" &&
+      (Boolean(captureReviewBlocker(snapshot)) || coverage.blockers.length > 0 ||
+        coverage.residualGaps.length > 0 || coverage.fidelityMissing.length > 0 || !snapshot.candidate);
     const checksHeading = node("header", undefined, "pack-acceptance-checks-heading");
     checksHeading.append(node("h3", "Acceptance checks"));
     checksHeading.append(actionButton("Review Pack acceptance", () => { void reviewLibraryAcceptance(); }, {
@@ -6658,7 +6679,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     actions.append(actionButton("Validate candidate", () => { void validateCandidate(); }, {
       disabled: Boolean(busy) || !snapshot.candidate || !selectedModelId,
-      appearance: ready ? "secondary" : "primary",
+      appearance: ready || overviewHasAction ? "secondary" : "primary",
       focusKey: "validate-pack-candidate",
       title: !selectedModelId ? "Select an available model before validation." : undefined,
     }));

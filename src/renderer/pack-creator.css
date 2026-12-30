@@ -193,9 +193,19 @@
 
 .pack-workspace-toolbar {
   flex-wrap: wrap;
-  margin-bottom: var(--size120);
-  padding-bottom: var(--size120);
-  border-bottom: 1px solid var(--colorNeutralStroke2);
+  margin-top: var(--size80);
+}
+
+.pack-workspace-tools {
+  margin-top: var(--size160);
+}
+
+.pack-workspace-tools > summary {
+  min-height: 32px;
+  align-content: center;
+  color: var(--colorBrandForeground1);
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .component-pack-editor-host + * {
@@ -927,6 +937,11 @@ summary.pack-acceptance-build-summary {
 .pack-starter-prompts {
   justify-content: center;
   margin-top: var(--size160);
+}
+
+.pack-scope-next {
+  margin: 0;
+  font-weight: 600;
 }
 
 .pack-scope-identity {

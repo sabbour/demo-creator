@@ -25,6 +25,9 @@ Acceptance checks are Planned.
 **Status of the per-Pack visual option (PACK-59):** Proposed. Acceptance
 checks are Planned.
 
+**Status of the simplified creation and Canvas experience:** Proposed.
+Acceptance checks are Planned.
+
 ## Simplified Pack flow
 
 **Status:** Proposed. **Acceptance criteria:** Planned. See
@@ -51,6 +54,39 @@ checks are Planned.
    [PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed)
    plus [Pack browser access](./sandboxed-pack-agent-tools.md#all-sites-pack-browser-access-proposed)
    for the separate in-chat **Tool permissions → Allow all** control.
+
+### One next action in creation and the active Pack Canvas
+
+The Pack Canvas shows one next action in the context of the current task:
+describe the Pack in Chat, provide missing scope, review pending captures,
+resolve completion gaps, validate the candidate, or accept an exact reviewed
+version. Show progress and blockers beside that action. Do not repeat the
+same action in the header and body. Show optional tools on demand, including
+manual refresh, reviewed capture history, and technical details.
+
+During setup, keep the Chat-driven starting points and show the current scope
+in the Canvas. Keep the first starting point primary and the alternatives
+discoverable. After scope is supplied, show what remains and make the build
+action available when the existing requirements are met. Keep connection
+errors and the existing scope and exit approvals visible.
+
+In an active Component Pack, show pending user decisions first. Put captures
+that need review before captures already accepted, auto-masked, or rejected.
+Summarize reviewed history by status and disclose it on demand. Keep evidence
+and rejection available for reviewed captures without repeating a Reject
+button in every row. A rejected capture stays visible in history and remains
+outside coverage and fidelity. Preserve group review: Accept becomes available
+only after the required captured text and styles are available and reviewed.
+Show errors and recovery next to the affected item; do not repeat recovery
+controls for working or reviewed history. Keep Stop in the Chat composer and
+preserve the exact library acceptance gates and explicit version approval.
+
+Keep the existing Fluent visual identity, left navigator, and narrow
+**Browse Pack** entry point. Use the established title, section, and body
+hierarchy, generous separation between groups, and a compact action row.
+At narrower Canvas widths, wrap groups and controls without overlap or
+horizontal scrolling. Do not change global Canvas layout or unrelated
+workflows. See [the Component Pack editor](#component-pack-editor).
 
 The Pack has three states: **Building** (including discovery and download),
 **Ready**, and **Failed**. Show a short reason and next action on failure.
