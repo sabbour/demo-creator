@@ -13748,6 +13748,38 @@ test("workspace reads wait for a queued candidate mutation without blocking sche
   assert.deepEqual(writes, ["src/slow.tsx"]);
 });
 
+test("workspace records Main-observed response tuples and keeps them after a capture review", async () => {
+  const browserId = "44444444-4444-4444-8444-444444444444";
+  const url = "http://127.0.0.1:55997/items/new";
+  const harness = createHarness(async () => null, true, async () => ({
+    ...makeBrowserCapture(browserId), origin: { kind: "public-web", url },
+  }), realpathSync("."), () => ({ width: 1, height: 1 }));
+  const seen: string[] = [];
+  const service = new PackCreatorWorkspaceService({
+    ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
+    captureResponseIdentity: async (_window, groupId, address) => {
+      seen.push(groupId);
+      return { groupId, documentUrl: address, documentHash: "a".repeat(64),
+        resources: [{ url: "http://127.0.0.1:55997/app.js", hash: "b".repeat(64) }] };
+    },
+  });
+  const created = service.create(harness.window, makeBrief());
+  const referenceId = created.brief.sourceIds[0]!;
+  await harness.store.saveReference(created.workspaceId, referenceId, url);
+  const preview = await service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId, referenceId));
+  const item = service.reviewBrowserEvidence(harness.window, {
+    schemaVersion: 1, binding: makeBinding(service.currentSnapshot(harness.window)!),
+    captureId: preview.captureId, sha256: preview.sha256, contentReviewed: true,
+    redaction: "not-required", allowModelContext: false,
+  });
+  assert.deepEqual(seen, [item.receipt.evidenceId]);
+  const session = service.currentSnapshot(harness.window)!.captureSession!;
+  assert.equal(session.tuples[0]!.groupId, item.receipt.evidenceId);
+  assert.equal(session.tuples[0]!.documentHash, "a".repeat(64));
+  assert.equal(session.tuples[0]!.resources[0]!.hash, "b".repeat(64));
+  assert.equal(session.frozen, false);
+});
+
 test("pack_capture_evidence saves a redacted capture group with site build ID and requires group text review", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   const secretValue = "TopSecret-Value-9988";

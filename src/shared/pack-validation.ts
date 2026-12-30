@@ -1046,6 +1046,7 @@ export function packEvidenceGapsV1(
   const gaps: string[] = [];
   if (manifest.references.length === 0) return gaps;
   const build = manifest.productBuild.status === "captured" ? manifest.productBuild.value : null;
+  const fingerprint = manifest.productBuild.status === "captured" && manifest.productBuild.kind === "fingerprint";
   const productReceipts = manifest.references.filter((receipt) =>
     ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.renderProfile !== null);
   const publicOrigins = productReceipts
@@ -1054,7 +1055,11 @@ export function packEvidenceGapsV1(
   const originMismatch = publicOrigins.length > 0 &&
     (publicOrigins[0] === "" || publicOrigins.some((origin) => origin !== publicOrigins[0]));
   if (!build || build === "Product build not recorded." || !productReceipts.length ||
-      productReceipts.some((receipt) => receipt.productBuild.trim() !== build) ||
+      (fingerprint ? productReceipts.some((receipt) =>
+        receipt.captureIdentity?.digest !== build ||
+        receipt.captureIdentity.sessionId !== (manifest.productBuild.status === "captured" ? manifest.productBuild.sessionId : undefined) ||
+        (receipt.productBuild.trim() && receipt.productBuild !== "Product build not recorded.")) :
+        productReceipts.some((receipt) => receipt.captureIdentity !== undefined || receipt.productBuild.trim() !== build)) ||
       originMismatch) {
     gaps.push("Capture product evidence with one recorded product build.");
   }
@@ -1066,7 +1071,8 @@ export function packEvidenceGapsV1(
   }
   for (const profile of manifest.compatibility.renderProfiles) {
     const matching = manifest.references.filter((receipt) => isAcceptedPackEvidenceReview(receipt) &&
-      receipt.provenance?.kind === "public-web" && receipt.productBuild.trim() === build &&
+      receipt.provenance?.kind === "public-web" &&
+      (fingerprint ? receipt.captureIdentity?.digest === build : receipt.productBuild.trim() === build) &&
       receipt.renderProfile !== null && equalJson(receipt.renderProfile, profile));
     const groups = new Map<string, typeof matching>();
     for (const receipt of matching) {

@@ -156,6 +156,15 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
     return structuredClone(receipt);
   }
 
+  updateCaptureIdentity(evidenceId: string, identity: PackEvidenceReceiptV1["captureIdentity"]): void {
+    const stored = this.evidence.get(evidenceId);
+    if (!stored) return;
+    const { captureIdentity: _identity, ...receipt } = stored.receipt;
+    this.evidence.set(evidenceId, { ...stored, receipt: packEvidenceReceiptSchemaV1.parse({
+      ...receipt, ...(identity ? { captureIdentity: identity } : {}),
+    }) });
+  }
+
   clear(): void {
     this.evidence.clear();
     this.receipts.clear();

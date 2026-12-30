@@ -20,6 +20,7 @@ import {
   type PackChatStateV1,
 } from "../shared/pack-chat.js";
 import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
+import { captureIdentityGroupsMatch } from "../shared/pack-capture-identity.js";
 import {
   packHashSchema,
   packIdSchema,
@@ -983,11 +984,19 @@ export class PackStore {
       ? manifest.productBuild.value
       : null;
     if (capturedProductBuild) {
-      const productBuilds = manifest.references.filter((receipt) =>
-        ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.renderProfile !== null)
-        .map((receipt) => receipt.productBuild.trim());
-      if (!productBuilds.length || productBuilds.some((value) => value !== capturedProductBuild ||
-        value === "Product build not recorded.")) {
+      const receipts = manifest.references.filter((receipt) =>
+        ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.renderProfile !== null);
+      if (manifest.productBuild.status === "captured" && manifest.productBuild.kind === "fingerprint") {
+        const session = snapshot.captureSession;
+        const sessionId = manifest.productBuild.sessionId;
+        if (!session || !sessionId || session.sessionId !== sessionId ||
+            !captureIdentityGroupsMatch(session, receipts.map((receipt) => receipt.groupId ?? receipt.evidenceId), this.sha256) ||
+            !receipts.length || receipts.some((receipt) =>
+              receipt.captureIdentity?.sessionId !== sessionId || receipt.captureIdentity.digest !== capturedProductBuild)) {
+          throw new Error("The Pack fingerprint does not match its capture session and reviewed references.");
+        }
+      } else if (!receipts.length || receipts.some((receipt) =>
+        receipt.productBuild.trim() !== capturedProductBuild || receipt.productBuild === "Product build not recorded.")) {
         throw new Error("The Pack product build does not match its reviewed references.");
       }
     }

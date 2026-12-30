@@ -6,6 +6,7 @@ import {
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
 import { captureReviewBlocker, componentPackCoverage } from "../shared/pack-component-coverage.js";
+import { captureIdentityGap, packCaptureIdentityMessage } from "../shared/pack-capture-identity.js";
 import type { ComponentPackEditorState } from "./component-pack-editor/model.js";
 import {
   coverageReadyStatus,
@@ -5952,6 +5953,33 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     heading.append(evidenceTitle);
     heading.append(node("span", String(snapshot.selectedEvidence.length), "pack-muted"));
     section.append(heading);
+    const identity = snapshot.captureSession;
+    const productReceipts = snapshot.selectedEvidence.filter((receipt) =>
+      ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.provenance?.kind === "public-web");
+    const groups = [...new Set(productReceipts.map((receipt) => receipt.groupId ?? receipt.evidenceId))];
+    const siteBuilds = [...new Set(productReceipts.map((receipt) => receipt.productBuild))];
+    const sameSite = siteBuilds.length === 1 && siteBuilds[0] !== "Product build not recorded." &&
+      productReceipts.every((receipt) => !receipt.captureIdentity);
+    const sameFingerprint = identity?.frozen && identity.digest &&
+      productReceipts.length > 0 && productReceipts.every((receipt) =>
+        receipt.captureIdentity?.sessionId === identity.sessionId && receipt.captureIdentity.digest === identity.digest &&
+        receipt.productBuild === "Product build not recorded.");
+    if (sameSite) {
+      section.append(node("p", `Build ID: ${siteBuilds[0]}`, "pack-evidence-meta"));
+    } else if (sameFingerprint) {
+      section.append(node("p", `Fingerprint: ${identity.digest}`, "pack-evidence-meta"));
+    } else {
+      section.append(node("p", "Build not recorded", "pack-evidence-meta"));
+      if (groups.length && (identity?.frozen || siteBuilds.some((build) => build !== "Product build not recorded."))) {
+        section.append(node("p", `Capture evidence gap: ${groups.join(", ")}. Recapture these groups under one identity.`,
+          "pack-notice-warning"));
+      }
+    }
+    if (identity?.changed) section.append(node("p", packCaptureIdentityMessage, "pack-notice-warning"));
+    if (identity?.frozen && !identity.digest) {
+      const gap = captureIdentityGap(identity);
+      if (gap) section.append(node("p", gap, "pack-notice-warning"));
+    }
     section.append(actionButton(evidenceLoading ? "Refreshing evidence…" : "Refresh evidence", () => {
       void refreshEvidence();
     }, { disabled: evidenceLoading || Boolean(busy), focusKey: "refresh-evidence" }));
