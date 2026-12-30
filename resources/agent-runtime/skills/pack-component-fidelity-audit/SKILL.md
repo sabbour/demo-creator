@@ -13,7 +13,10 @@ Build the isolated preview with the Pack's reusable components and templates.
    `packFidelityPolicyDefaultsV1` from the shared policy. The host result
    records the policy version, limits, and measured values. Use the
    perceptual-color and mask rules supplied by the host. Do not average
-   cases or resize evidence.
+   cases or resize evidence. Strict visual checks default to on per Pack.
+   Only the author can disable them. The limits are 5% differing pixels and
+   4 CSS pixels for position or size; the boundaries pass. With strict checks
+   off, an otherwise valid over-limit result is a warning, never a match.
 2. **Check structure and behavior separately.** Verify exact content, tokens,
    icon identity, region and component order, required placements, focus,
    responsive overflow, and local control behavior. A passing pixel score
@@ -24,8 +27,9 @@ Build the isolated preview with the Pack's reusable components and templates.
    dependencies, and required region order.
 4. **Confirm and stop.** Run one confirmation pass for the repaired cases.
    Stop when the shared policy and the separate checks pass. Do not spend
-   another pass pixel-chasing a case that already passes. Keep unresolved
-   cases and missing evidence visible in Coverage.
+   another pass pixel-chasing a case that already passes. A warning alone
+   starts no repair. Keep unresolved cases and missing evidence visible in
+   Coverage.
 
 Use `browser_component_css` as reference input only when a real mismatch
 needs investigation; read an evidence or snapshot ID instead of a full state.

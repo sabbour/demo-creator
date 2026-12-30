@@ -452,7 +452,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         } else {
           componentCount++;
           usedEvidence.add(result.evidenceId);
-          if (result.status !== "matched") {
+          if (result.status === "differences-found" || result.status === "evidence-missing") {
             residualGaps.push(`${component.name}: ${result.reason ?? `the ${stateLabel(stateId)} state differs`}`);
           }
         }
@@ -487,7 +487,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         fidelityMissing.push(`${pattern.name}: add a current comparison for this page state.`);
       } else {
         patternCount++;
-        if (result.status !== "matched") residualGaps.push(`${pattern.name}: ${result.reason ?? "the page differs from the reviewed screenshot"}`);
+        if (result.status === "differences-found" || result.status === "evidence-missing") {
+          residualGaps.push(`${pattern.name}: ${result.reason ?? "the page differs from the reviewed screenshot"}`);
+        }
       }
     }
   }
@@ -631,6 +633,12 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   ];
   return {
     buildingBlocks, pages, design, componentStates, blockers, fidelityMissing, residualGaps, optionalGaps,
+    fidelityWarnings: [
+      ...(snapshot.fidelity ?? []).filter((result) =>
+        result.status === "warning" && result.inputKey === componentFidelityInputKey(snapshot, result)),
+      ...(snapshot.patternFidelity ?? []).filter((result) =>
+        result.status === "warning" && result.inputKey === componentFidelityInputKey(snapshot, result)),
+    ],
     gaps: nextGaps,
     states: { count: stateCount, total: componentStates.reduce((total, item) => total + item.total, 0) },
     components: { count: componentCount, total: componentTotal },

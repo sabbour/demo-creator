@@ -135,6 +135,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.getLibraryAcceptanceData(window, args[0]));
   handle(packCreatorIpcChannels.acceptLibrary, 2, (window, args) =>
     options.workspaces.acceptLibrary(window, args[0], packHashSchema.parse(args[1])));
+  handle(packCreatorIpcChannels.setStrictVisual, 2, (window, args) =>
+    options.workspaces.setStrictVisual(window, args[0], args[1]));
   handle(packCreatorIpcChannels.cancelBuild, 1, (window, args) =>
     options.workspaces.cancelBuild(window, args[0]));
   handle(packCreatorIpcChannels.chatToolStatus, 0, (window) =>

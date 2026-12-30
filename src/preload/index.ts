@@ -232,6 +232,8 @@ const api: DesktopApi = {
   getPackSendDisclosure: (modelId) => ipcRenderer.invoke(packChannels.sendDisclosure, modelId),
   getPackLibraryAcceptanceData: (binding) => ipcRenderer.invoke(packChannels.acceptanceData, binding),
   acceptPackLibrary: (binding, hash) => ipcRenderer.invoke(packChannels.acceptLibrary, binding, hash),
+  setPackStrictVisual: (binding, strictVisual) =>
+    ipcRenderer.invoke(packChannels.setStrictVisual, binding, strictVisual),
   cancelPackBuild: (binding) => ipcRenderer.invoke(packChannels.cancelBuild, binding),
   getPackChatToolStatus: async () => {
     const value = await ipcRenderer.invoke(packChannels.chatToolStatus);

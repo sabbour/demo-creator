@@ -56,13 +56,16 @@ the host's default build contract without asking the author to restate it.
 7. After a meaningful slice, run `pack_build` with `previewOnly: true`.
    Compare changed cases only. Batch root-cause repairs and confirm once; stop
    when the `packFidelityPolicyDefaultsV1` policy and separate checks pass.
+   Strict visual checks default to on per Pack. Only the author can turn
+   them off. Over-limit visual results then stay warnings, never matches;
+   do not repair a warning alone. Missing evidence and other failures still block.
    Keep the differing-pixel percentage for each measured state and profile in
    the detailed results. In chat, say which pages matched and which still
    need work. Give measurements when the author asks for them.
 8. Run `pack_build` without `previewOnly` to complete only when the host reports
    Coverage ready. Read the result before reporting. If capture fails, name
-   the page and say what that prevents. For example: "I opened the form but
-   couldn't save its screenshot, so I couldn't check the preview against it."
+   the page and say what that prevents. For example: "The form screenshot
+   is missing, so its preview cannot be compared."
    Report a missing screenshot as a capture failure, not a visual mismatch.
 
 Failure rules: retry a transient failure once only after a state and permission

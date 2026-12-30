@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { packFidelityPolicySchemaV1 } from "./pack-usability.js";
 import { isAllowedPublicReferenceUrl } from "./reference-browser.js";
 
 export const packLimitsV1 = Object.freeze({
@@ -644,6 +645,7 @@ export const packValidationRecordSchemaV1 = z.strictObject({
   evidencePaths: z.array(packPathSchema).max(packLimitsV1.files),
   scope: z.enum(["offline", "native", "product-capture"]),
   fidelityThreshold: z.number().min(0).max(1).nullable(),
+  fidelityPolicy: packFidelityPolicySchemaV1.optional(),
   reason: packTextSchema.nullable(), decisionRecordId: packIdSchema.nullable(),
 });
 export type PackValidationRecordV1 = z.infer<typeof packValidationRecordSchemaV1>;
@@ -657,6 +659,7 @@ export const packValidationArtifactSchemaV1 = z.strictObject({
   inputHashes: packValidationInputHashesSchemaV1,
   scope: z.enum(["offline", "native", "product-capture"]),
   fidelityThreshold: z.number().min(0).max(1).nullable(),
+  fidelityPolicy: packFidelityPolicySchemaV1.optional(),
   reason: packTextSchema.nullable(),
   effectiveMode: z.enum(["sandboxed", "split-sandboxed", "non-sandboxed"]).nullable(),
   evidence: z.array(z.strictObject({

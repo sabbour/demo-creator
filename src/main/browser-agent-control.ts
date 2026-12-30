@@ -237,7 +237,7 @@ export interface BrowserAgentControlOptions {
     profileId: string;
     stateId: string;
   }): Promise<{
-    status: "matched" | "differences-found" | "evidence-missing";
+    status: "matched" | "warning" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: Array<{ field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step" | "text"; expected: string; actual: string }>;
   }>;

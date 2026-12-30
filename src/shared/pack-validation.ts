@@ -653,7 +653,15 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
       if (["fidelity", "isolation", "evidence", "controls"].includes(record.check)) {
         requireThat(record.evidencePaths.length > 0, "validation.evidencePaths", "Measured evidence is required.");
       }
-      if (record.check === "fidelity") requireThat(record.fidelityThreshold !== null && record.scope === "product-capture", "validation.fidelityThreshold", "A fidelity threshold and product evidence are required.");
+      if (record.check === "fidelity") {
+        requireThat(record.fidelityThreshold !== null && record.scope === "product-capture",
+          "validation.fidelityThreshold", "A fidelity threshold and product evidence are required.");
+        requireThat(record.fidelityPolicy === undefined ||
+          (record.fidelityPolicy.policyVersion === "1.0.0" &&
+          record.fidelityPolicy.maxDifferingPixelRatio === record.fidelityThreshold &&
+          record.fidelityPolicy.maxPositionOrSizeDeltaCssPixels === 4),
+          "validation.fidelityPolicy", "The saved fidelity policy is missing or inconsistent.");
+      }
       if (record.check === "isolation") requireThat(record.scope === "native", "validation.scope", "Offline schemas do not prove isolation.");
       if (record.check === "evidence") requireThat(manifest.productBuild.status === "captured" && manifest.references.length > 0 &&
         manifest.components.every((c) => c.evidenceIds.length > 0) && manifest.references.every(isAcceptedPackEvidenceReview), "validation.evidence", "Required reviewed evidence is missing.");
@@ -1125,6 +1133,7 @@ function validatePackValidationArtifacts(
       artifact.testId === record.testId && artifact.testVersion === record.testVersion &&
       artifact.status === record.status && equalJson(artifact.inputHashes, record.inputHashes) &&
       artifact.scope === record.scope && artifact.fidelityThreshold === record.fidelityThreshold &&
+      equalJson(artifact.fidelityPolicy, record.fidelityPolicy) &&
       artifact.reason === record.reason, `validation.${record.check}`, "The check report does not match its validation record.");
     requireThat(equalJson(record.evidencePaths, [
       ...artifact.evidence.map((item) => item.path),

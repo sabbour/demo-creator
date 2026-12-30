@@ -454,6 +454,7 @@ export interface PackCreatorOptions {
     | "stopPackCreationTask"
     | "getPackLibraryAcceptanceData"
     | "acceptPackLibrary"
+    | "setPackStrictVisual"
     | "referenceBrowser"
   > & Partial<Pick<DesktopApi,
     "decidePackAgentEvidence" |
@@ -5349,6 +5350,30 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           render();
         }
       },
+      onSetStrictVisual: async (strictVisual) => {
+        const active = current;
+        if (!active) return;
+        busy = "Saving visual check setting…";
+        render();
+        try {
+          const updated = await options.api.setPackStrictVisual(
+            packWorkspaceBinding(active),
+            strictVisual,
+          );
+          installSnapshot(updated);
+          if (updated.candidate) await options.api.savePackCandidate(packWorkspaceBinding(updated));
+          else await options.api.savePackBrief(packWorkspaceBinding(updated));
+          installSnapshot(updated);
+          setNotice(strictVisual
+            ? "Strict visual checks are on."
+            : "Strict visual checks are off. Over-limit visual differences are warnings.");
+        } catch (error) {
+          setNotice(errorText(error), true);
+        } finally {
+          busy = "";
+          render();
+        }
+      },
       onOpenBrowser: () => {
         const reference = options.getPackReferences?.()[0];
         if (reference) openReferenceFromPack(reference.referenceId);
@@ -6438,7 +6463,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     for (const result of snapshot.fidelity) {
       const label = result.status === "matched"
         ? "Matched"
-        : result.status === "differences-found"
+        : result.status === "warning"
+          ? "Warning"
+          : result.status === "differences-found"
           ? "Differences found"
           : "Evidence missing";
       const ratio = result.differingPixelRatio === null
@@ -6470,7 +6497,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     for (const result of snapshot.patternFidelity) {
       const label = result.status === "matched"
         ? "Matched"
-        : result.status === "differences-found" ? "Differences found" : "Evidence missing";
+        : result.status === "warning"
+          ? "Warning"
+          : result.status === "differences-found" ? "Differences found" : "Evidence missing";
       const ratio = result.differingPixelRatio === null
         ? "" : ` · ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
       const structure = result.structureDifferences.length

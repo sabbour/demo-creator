@@ -888,6 +888,10 @@ function createMounted(options: {
   let iconAcceptanceProgressListener:
     Parameters<NonNullable<PackCreatorOptions["onPackIconAcceptanceProgress"]>>[0] | null = null;
   const api: PackCreatorOptions["api"] = {
+    setPackStrictVisual: async (binding, strictVisual) => ({
+      ...makeSnapshot(binding.workspaceId, binding.expectedWorkspaceRevision, null),
+      strictVisual,
+    }),
     listPackDependencies: options.listPackDependencies ?? (async () => []),
     listPackDependents: async () => [],
     acceptPackChatChangeSet: async (request) => makePackChatState(request.binding.workspaceId),
