@@ -2302,6 +2302,29 @@ test("page comparison resolves repeated component placements independently and k
   assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", "first-variant"), { title: "First" });
   assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", "second-variant"), { title: "Second" });
   assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", null), { title: "Fallback" });
+  component.testFixtures.push({
+    fixtureId: "capture-page", purpose: "test-data", values: { title: "Generic page" },
+  }, {
+    fixtureId: "capture-component-evidence-alternate", purpose: "test-data", values: { title: "Evidence variant" },
+  });
+  component.evidenceIds = ["component-evidence"];
+  snapshot.selectedEvidence = [{
+    ...makeReceipt("component-evidence"), representation: "screenshot",
+    renderProfile: { profileId: "desktop-light", width: 1280, height: 800, dpr: 1, uiScale: 100, theme: "light" },
+    provenance: {
+      kind: "public-web", url: "https://example.test/", workspaceId: snapshot.workspaceId,
+      workspaceRevision: 0, workspaceGeneration: 1, browserId: "browser", browserOwnerGeneration: 1,
+      navigationGeneration: 1, captureContext: {
+        referenceId: "source-main", surfaceId: "overview", profileId: "desktop-light",
+        stateId: "default", stateDescription: "Default",
+      },
+    },
+  }];
+  assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", "alternate"), { title: "Evidence variant" });
+  component.testFixtures.push({
+    fixtureId: "capture-page-alternate", purpose: "test-data", values: { title: "Page variant" },
+  });
+  assert.deepEqual(service.patternComparisonFixture(snapshot, component.componentId, "page", "desktop-light", "default", "alternate"), { title: "Page variant" });
 });
 
 test("element comparison crops the preview frame to the part of the element that the source viewport shows", async () => {

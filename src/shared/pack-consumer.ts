@@ -722,8 +722,8 @@ export function buildPackConsumerKit(
             `<div id=${JSON.stringify(semanticId("group", group.groupId))} ` +
             `data-pack-form-group=${JSON.stringify(group.groupId)} ` +
             `data-form-group=${JSON.stringify(group.groupId)} ` +
-            `data-pack-form-group-name=${JSON.stringify(group.name)} ` +
-            `aria-label=${JSON.stringify(group.name)} ` +
+            `data-pack-form-group-name={${JSON.stringify(group.name)}} ` +
+            `aria-label={${JSON.stringify(group.name)}} ` +
             `data-pack-form-fields=${JSON.stringify(group.fieldPlacementIds.join(","))} />`);
         const formSteps = (layout.form?.steps ?? [])
           .filter((step) => {
@@ -735,6 +735,9 @@ export function buildPackConsumerKit(
                   regionPlacements.some((placement) => placement.placementId === placementId)))) ||
               step.navigationActionPlacementIds.some((id) =>
                 regionPlacements.some((placement) => placement.placementId === id)) ||
+              (step.groupIds.some((id) => layout.form?.groups.some((group) =>
+                group.groupId === id && group.fieldPlacementIds.length === 0)) &&
+                region.regionId === firstRootRegion) ||
               (!step.groupIds.length && !step.navigationActionPlacementIds.length && region.regionId === firstRootRegion);
             if (belongs) emittedSteps.add(step.stepId);
             return belongs;
@@ -745,12 +748,12 @@ export function buildPackConsumerKit(
             `data-pack-form-step=${JSON.stringify(step.stepId)} ` +
             `data-wizard-step=${JSON.stringify(step.stepId)} ` +
             `role="step" ` +
-            `aria-label=${JSON.stringify(step.name)} ` +
-            `data-pack-form-step-name=${JSON.stringify(step.name)} ` +
+            `aria-label={${JSON.stringify(step.name)}} ` +
+            `data-pack-form-step-name={${JSON.stringify(step.name)}} ` +
             `data-pack-form-step-groups=${JSON.stringify(step.groupIds.join(","))} ` +
             `data-pack-form-step-actions=${JSON.stringify(step.navigationActionPlacementIds.join(","))} ` +
             `data-pack-form-step-current=${JSON.stringify(String(step.current))} ` +
-            `${step.current ? 'aria-current="step" ' : ""}/>)`);
+            `${step.current ? 'aria-current="step" ' : ""}/>` );
         const children = regionsByParent.get(region.regionId)?.map((child) =>
           renderRegion(child, `${indent}  `)) ?? [];
         const content = [...formGroups, ...formSteps, ...placements, ...children].join("");

@@ -827,13 +827,16 @@ test("generated form keeps repeated component ownership, current steps, and acti
   ];
   layout.form = {
     groups: ["first", "second", "third", "fourth"].map((field, order) => ({
-      groupId: order === 3 ? "basics" : `group-${order + 1}`, name: order === 3 ? "Basics" : `Group ${order + 1}`,
+      groupId: order === 3 ? "basics" : `group-${order + 1}`, name: order === 3 ? 'Choose "Basics"' : `Group ${order + 1}`,
       order, fieldPlacementIds: [field],
     })),
     steps: [{
-      stepId: "basics", name: "Basics", order: 0, current: true,
+      stepId: "basics", name: 'Choose "Basics"', order: 0, current: true,
       groupIds: ["group-1", "group-2", "group-3", "basics"],
       navigationActionPlacementIds: ["next"],
+    }, {
+      stepId: "empty-step", name: "Empty step", order: 1, current: false,
+      groupIds: ["empty"], navigationActionPlacementIds: [],
     }],
     fields: ["first", "second", "third", "fourth"].map((placementId) => ({
       placementId, labelPlacement: "top", requiredMarkerPosition: null, width: 400, column: 1,
@@ -843,6 +846,7 @@ test("generated form keeps repeated component ownership, current steps, and acti
       placementId, role: order === 2 ? "primary" : "secondary", order, placement: "action-area",
     })),
   };
+  layout.form.groups.push({ groupId: "empty", name: "Empty", order: 4, fieldPlacementIds: [] });
   patterns.patterns[0].componentIds = candidate.components.map((component) => component.componentId);
   patterns.patterns[0].tokenIds = [];
   patterns.patterns[0].type = "wizard";
@@ -892,15 +896,16 @@ test("generated form keeps repeated component ownership, current steps, and acti
     const form = await page.evaluate(previewStructureScript) as {
       regions: Array<{ regionId: string }>;
       placements: Array<{ placementId: string; componentId: string }>;
-      form: { groups: Array<{ groupId: string; fieldPlacementIds: string[] }>; steps: Array<{ stepId: string; current: boolean; groupIds: string[] }>; actions: Array<{ placementId: string; role: string }> };
+      form: { groups: Array<{ groupId: string; fieldPlacementIds: string[] }>; steps: Array<{ stepId: string; current: boolean; groupIds: string[]; navigationActionPlacementIds: string[] }>; actions: Array<{ placementId: string; role: string }> };
     };
     assert.deepEqual(form.regions.map((region) => region.regionId), ["basics"]);
     assert.equal(await page.locator("select").count(), 3);
     assert.equal(await page.locator("input").count(), 1);
     assert.deepEqual(await page.locator("label").allTextContents(), ["FirstOne", "SecondOne", "ThirdOne", "Fourth"]);
-    assert.deepEqual(form.form.groups.map((group) => group.fieldPlacementIds), [["first"], ["second"], ["third"], ["fourth"]]);
-    assert.equal(form.form.groups.length, 4);
-    assert.equal(form.form.steps.length, 1);
+    assert.doesNotMatch(await page.locator("#root").innerText(), /\)/u);
+    assert.deepEqual(form.form.groups.map((group) => group.fieldPlacementIds), [["first"], ["second"], ["third"], ["fourth"], []]);
+    assert.equal(form.form.groups.length, 5);
+    assert.equal(form.form.steps.length, 2);
     assert.equal(form.form.steps[0]!.stepId, "basics");
     assert.equal(form.form.steps[0]!.current, true);
     assert.deepEqual(form.form.actions, [
@@ -912,10 +917,17 @@ test("generated form keeps repeated component ownership, current steps, and acti
     assert.deepEqual(captured.form.groups.map((group: { groupId: string; fieldPlacementIds: string[] }) =>
       [group.groupId, group.fieldPlacementIds]), form.form.groups.map((group) => [group.groupId, group.fieldPlacementIds]));
     assert.deepEqual(captured.form.steps.map((step: { stepId: string; current: boolean }) =>
-      [step.stepId, step.current]), [["basics", true]]);
+      [step.stepId, step.current]), [["basics", true], ["empty-step", false]]);
     assert.deepEqual(captured.form.actions.map((action: { placementId: string; role: string }) =>
       [action.placementId, action.role]), [["back", "secondary"], ["cancel", "secondary"], ["next", "primary"]]);
     assert.equal(comparePatternStructure(layout, form).status, "matched", JSON.stringify(comparePatternStructure(layout, form)));
+    const swapped = structuredClone(form);
+    [swapped.form.groups[0]!.fieldPlacementIds, swapped.form.groups[1]!.fieldPlacementIds] =
+      [swapped.form.groups[1]!.fieldPlacementIds, swapped.form.groups[0]!.fieldPlacementIds];
+    assert.ok(comparePatternStructure(layout, swapped).differences.some((item) => item.field === "form-group"));
+    const wrongNavigation = structuredClone(form);
+    wrongNavigation.form.steps[0]!.navigationActionPlacementIds = ["cancel"];
+    assert.ok(comparePatternStructure(layout, wrongNavigation).differences.some((item) => item.field === "wizard-step"));
     for (const [field, mutate] of [
       ["form-group", (value: typeof form) => { value.form.groups.pop(); }],
       ["wizard-step", (value: typeof form) => { value.form.steps = []; }],
@@ -927,7 +939,7 @@ test("generated form keeps repeated component ownership, current steps, and acti
     }
     const semanticIds = await page.locator("[data-pack-form-group], [data-form-group], fieldset, [data-pack-form-step], [data-wizard-step], [role='step']").evaluateAll((elements) =>
       elements.map((element) => element.id));
-    assert.equal(new Set(["basics", ...semanticIds]).size, 6);
+    assert.equal(new Set(["basics", ...semanticIds]).size, 8);
   } finally {
     await browser.close();
   }
