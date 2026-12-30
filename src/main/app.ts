@@ -175,6 +175,11 @@ import { WorkspaceFilesService, registerWorkspaceFilesIpc } from "./workspace-fi
 import { bindProjectQuestionsToProjectStore, ProjectQuestionProducer } from "./project-questions.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
 import { PrototypeWorkspace, registerPrototypeIpc } from "./prototype-workspace.js";
+import {
+  registerPrototypeStageProtocol,
+  registerPrototypeStageScheme,
+  restrictPrototypeStageNavigation,
+} from "./prototype-stage.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
@@ -234,6 +239,7 @@ import {
 
 registerOutputStreamErrorHandlers();
 registerPackPreviewScheme(protocol);
+registerPrototypeStageScheme(protocol);
 
 const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");
@@ -2038,6 +2044,7 @@ function createWindow(): void {
     }
   });
   const windowContents = window.webContents;
+  restrictPrototypeStageNavigation(windowContents);
   if (mainWindow && mainWindow !== window) {
     sdkCanvasNavigationBroker.cancelWindow(mainWindow.webContents);
   }
@@ -4284,6 +4291,10 @@ if (hasSingleInstanceLock) {
     mainWindow.focus();
   });
   app.whenReady().then(async () => {
+    registerPrototypeStageProtocol(protocol, async (candidateId) => {
+      if (!projectStore.hasOpenProject()) return undefined;
+      return prototypeWorkspace.previewForStage(candidateId);
+    });
     await packDownloadSources.cleanupAtStartup().catch((error: unknown) => {
       console.error("Download scratch startup cleanup failed:", error);
     });

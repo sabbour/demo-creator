@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { packDependencyPinSchemaV1 } from "./packs.js";
+import { prototypeInteractionManifestSchemaV1 } from "./prototype-stage.js";
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u);
 const hash = z.string().regex(/^[a-f0-9]{64}$/u);
@@ -49,6 +50,7 @@ export const prototypeCandidateSchemaV1 = z.strictObject({
   prototypeRevision: z.number().int().positive(),
   packPins: z.array(packDependencyPinSchemaV1).max(32),
   files: z.array(prototypeFileSchemaV1).min(1).max(128),
+  manifest: prototypeInteractionManifestSchemaV1.optional(),
   previewHtml: z.string().min(1).max(2_000_000),
   checks: z.array(z.strictObject({
     id: z.string().min(1).max(80),

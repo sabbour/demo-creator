@@ -399,6 +399,8 @@ import {
   type WelcomeChatState
 } from "../shared/welcome-chat.js";
 import type { PrototypeStateV1 } from "../shared/prototype.js";
+import { prototypeStageUrl } from "../shared/prototype-stage.js";
+import { createPrototypeStageHost } from "./prototype-stage.js";
 
 type View =
   | { kind: "project" }
@@ -21311,7 +21313,57 @@ function renderProjectPrototypes(): HTMLElement {
       frame.className = "project-prototype-preview";
       frame.title = `${prototype.name} offline preview`;
       frame.sandbox.add("allow-scripts");
-      frame.srcdoc = prototype.candidate.previewHtml;
+      frame.src = prototypeStageUrl(prototype.candidate.id);
+      if (prototype.candidate.manifest) {
+        const manifest = prototype.candidate.manifest;
+        const status = textElement("p", "Interactive review: connecting…", "next-step-note");
+        status.setAttribute("aria-live", "polite");
+        const controls = document.createElement("div");
+        controls.className = "project-prototype-stage-controls";
+        const action = document.createElement("select");
+        action.setAttribute("aria-label", "Prototype interaction");
+        const value = document.createElement("input");
+        value.setAttribute("aria-label", "Interaction input");
+        value.placeholder = "Input";
+        let currentScreen = manifest.initialScreenId;
+        let host!: ReturnType<typeof createPrototypeStageHost>;
+        const update = (screen: string) => {
+          const previous = action.value;
+          currentScreen = screen;
+          action.replaceChildren();
+          for (const item of manifest.interactions.filter((item) => item.screenId === screen)) {
+            const option = document.createElement("option");
+            option.value = item.interactionId;
+            option.textContent = item.interactionId;
+            action.append(option);
+          }
+          if (Array.from(action.options).some((option) => option.value === previous)) action.value = previous;
+          dispatch.disabled = !action.options.length;
+          value.hidden = !manifest.interactions.find((item) => item.interactionId === action.value && item.screenId === screen)?.input;
+        };
+        const dispatch = button("Run interaction", () => {
+          const selected = manifest.interactions.find((item) => item.interactionId === action.value &&
+            item.screenId === currentScreen);
+          if (!selected) return;
+          const input = selected.input && value.value !== "" ? selected.input.type === "number" ? Number(value.value) :
+            selected.input.type === "boolean" ? value.value === "true" : value.value : undefined;
+          void host.dispatch({ interactionId: selected.interactionId, ...(input !== undefined ? { input } : {}) })
+            .then((snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ${snapshot.activeScreenId}`; })
+            .catch((error: unknown) => { status.textContent = `Interactive review: ${rendererErrorText(error, "The interaction failed.")}`; });
+        }, { disabled: true });
+        host = createPrototypeStageHost(frame, manifest, {
+          onReady: (snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ready · ${snapshot.activeScreenId}`; },
+          onSnapshot: (snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ${snapshot.activeScreenId}`; },
+          onClose: (reason) => { dispatch.disabled = true; status.textContent = `Interactive review: ${reason}`; },
+        });
+        update(currentScreen);
+        action.addEventListener("change", () => {
+          const selected = manifest.interactions.find((item) => item.interactionId === action.value && item.screenId === currentScreen);
+          value.hidden = !selected?.input;
+        });
+        controls.append(action, value, dispatch);
+        details.append(status, controls);
+      }
       details.append(
         frame,
         textElement("p", `${prototype.candidate.files.length} changed files · ${prototype.candidate.packPins.length} Pack pins`,

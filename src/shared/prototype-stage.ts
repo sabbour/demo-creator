@@ -1,0 +1,413 @@
+import { z } from "zod";
+
+const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u);
+export const prototypeInteractionKindSchemaV1 = z.enum([
+  "click", "type", "select", "scroll", "altTab", "zoom", "hover", "hold",
+]);
+export type PrototypeInteractionKindV1 = z.infer<typeof prototypeInteractionKindSchemaV1>;
+
+const stringInput = z.strictObject({
+  type: z.literal("string"), required: z.boolean().optional(),
+  enum: z.array(z.string().max(4096)).min(1).max(64).optional(),
+});
+const numberInput = z.strictObject({
+  type: z.literal("number"), required: z.boolean().optional(),
+  enum: z.array(z.number().finite()).min(1).max(64).optional(),
+});
+const booleanInput = z.strictObject({
+  type: z.literal("boolean"), required: z.boolean().optional(),
+  enum: z.array(z.boolean()).min(1).max(2).optional(),
+});
+export const prototypeInteractionInputSchemaV1 = z.discriminatedUnion("type", [
+  stringInput, numberInput, booleanInput,
+]);
+
+const unique = (values: string[]): boolean => new Set(values).size === values.length;
+export const prototypeInteractionManifestSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  initialScreenId: identifier,
+  screens: z.array(z.strictObject({
+    screenId: identifier,
+    controls: z.array(z.strictObject({
+      target: identifier,
+      kind: prototypeInteractionKindSchemaV1,
+    })).max(256),
+  })).min(1).max(128),
+  interactions: z.array(z.strictObject({
+    interactionId: identifier,
+    screenId: identifier,
+    target: identifier,
+    kind: prototypeInteractionKindSchemaV1,
+    input: prototypeInteractionInputSchemaV1.optional(),
+    destinationScreenId: identifier.optional(),
+  })).max(1024),
+}).superRefine((manifest, context) => {
+  const screens = new Map(manifest.screens.map((screen) => [screen.screenId, screen]));
+  if (screens.size !== manifest.screens.length) context.addIssue({ code: "custom", message: "Screen IDs must be unique." });
+  if (!screens.has(manifest.initialScreenId)) context.addIssue({ code: "custom", message: "The initial screen is missing." });
+  for (const screen of manifest.screens) {
+    if (!unique(screen.controls.map((control) => `${control.target}:${control.kind}`))) {
+      context.addIssue({ code: "custom", message: `Screen "${screen.screenId}" repeats a control.` });
+    }
+  }
+  if (!unique(manifest.interactions.map((interaction) => `${interaction.screenId}:${interaction.interactionId}`))) {
+    context.addIssue({ code: "custom", message: "Interaction IDs must be unique within a screen." });
+  }
+  for (const interaction of manifest.interactions) {
+    const screen = screens.get(interaction.screenId);
+    if (!screen || !screen.controls.some((control) =>
+      control.target === interaction.target && control.kind === interaction.kind)) {
+      context.addIssue({ code: "custom", message: `Interaction "${interaction.interactionId}" has no matching screen control.` });
+    }
+    if (interaction.destinationScreenId && !screens.has(interaction.destinationScreenId)) {
+      context.addIssue({ code: "custom", message: `Interaction "${interaction.interactionId}" names an unknown destination.` });
+    }
+  }
+});
+export type PrototypeInteractionManifestV1 = z.infer<typeof prototypeInteractionManifestSchemaV1>;
+
+export const prototypeStageScheme = "prototype-stage";
+export const prototypeStageChannel = "demo-creator:prototype-stage";
+export function prototypeStageUrl(candidateId: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(candidateId)) throw new Error("Invalid Prototype stage ID.");
+  return `${prototypeStageScheme}://preview/${candidateId}`;
+}
+
+export type PrototypeStageInputV1 = null | boolean | number | string | PrototypeStageInputV1[] |
+  { [key: string]: PrototypeStageInputV1 };
+export function boundedPrototypeStageInput(value: unknown): value is PrototypeStageInputV1 {
+  let bytes = 0;
+  const ancestors = new Set<object>();
+  const visit = (item: unknown, depth: number): boolean => {
+    if (depth > 16) return false;
+    if (item === null) { bytes += 4; return bytes <= 16_384; }
+    if (typeof item === "string") { bytes += new TextEncoder().encode(item).byteLength + 2; return bytes <= 16_384; }
+    if (typeof item === "boolean") { bytes += item ? 4 : 5; return bytes <= 16_384; }
+    if (typeof item === "number") { bytes += Number.isFinite(item) ? String(item).length : 16_385; return bytes <= 16_384; }
+    if (typeof item !== "object" || ancestors.has(item)) return false;
+    if (!Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) return false;
+    ancestors.add(item);
+    const entries = Array.isArray(item) ? item : Object.entries(item);
+    if (entries.length > 256) return false;
+    for (const entry of entries) {
+      if (Array.isArray(item)) { if (!visit(entry, depth + 1)) return false; }
+      else {
+        const [key, value] = entry as [string, unknown];
+        bytes += new TextEncoder().encode(key).byteLength + 4;
+        if (bytes > 16_384 || !visit(value, depth + 1)) return false;
+      }
+    }
+    ancestors.delete(item);
+    return true;
+  };
+  return visit(value, 0);
+}
+
+export const prototypeStageDispatchSchemaV1 = z.strictObject({
+  interactionId: identifier,
+  input: z.custom<PrototypeStageInputV1>(boundedPrototypeStageInput, "Interaction input exceeds the 16 KiB JSON limit.").optional(),
+});
+export type PrototypeStageDispatchV1 = z.infer<typeof prototypeStageDispatchSchemaV1>;
+
+const observed = z.strictObject({
+  interactionId: identifier,
+  screenId: identifier,
+  target: identifier,
+  kind: prototypeInteractionKindSchemaV1,
+});
+export const prototypeStageSnapshotSchemaV1 = z.strictObject({
+  activeScreenId: identifier,
+  settled: z.boolean(),
+  observedInteraction: observed.optional(),
+  controls: z.array(z.strictObject({
+    target: identifier, kind: prototypeInteractionKindSchemaV1, available: z.boolean(),
+  })).max(256).optional(),
+});
+export type PrototypeStageSnapshotV1 = z.infer<typeof prototypeStageSnapshotSchemaV1>;
+
+export const prototypeStageMessageSchemaV1 = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("hello"), channel: z.literal(prototypeStageChannel), instanceId: identifier }),
+  z.strictObject({ type: z.literal("ready"), instanceId: identifier, snapshot: prototypeStageSnapshotSchemaV1 }),
+  z.strictObject({ type: z.literal("getSnapshot"), instanceId: identifier, requestId: identifier }),
+  z.strictObject({ type: z.literal("dispatch"), instanceId: identifier, requestId: identifier, action: prototypeStageDispatchSchemaV1 }),
+  z.strictObject({ type: z.literal("snapshot"), instanceId: identifier, requestId: identifier.optional(), snapshot: prototypeStageSnapshotSchemaV1 }),
+  z.strictObject({ type: z.literal("result"), instanceId: identifier, requestId: identifier, snapshot: prototypeStageSnapshotSchemaV1 }),
+  z.strictObject({ type: z.literal("error"), instanceId: identifier, requestId: identifier.optional(), error: z.string().max(4000) }),
+  z.strictObject({ type: z.literal("close"), instanceId: identifier }),
+]);
+export type PrototypeStageMessageV1 = z.infer<typeof prototypeStageMessageSchemaV1>;
+
+export interface PrototypeStageHost {
+  readonly instanceId: string;
+  readonly ready: Promise<PrototypeStageSnapshotV1>;
+  getSnapshot(): Promise<PrototypeStageSnapshotV1>;
+  dispatch(action: PrototypeStageDispatchV1): Promise<PrototypeStageSnapshotV1>;
+  close(): void;
+}
+
+export function prototypeStageBridgeSource(manifest: PrototypeInteractionManifestV1 | {
+  readonly schemaVersion: 1; readonly initialScreenId: string;
+  readonly screens: readonly { readonly screenId: string; readonly controls: readonly {
+    readonly target: string; readonly kind: PrototypeInteractionKindV1;
+  }[] }[];
+  readonly interactions: readonly { readonly interactionId: string; readonly screenId: string;
+    readonly target: string; readonly kind: PrototypeInteractionKindV1; readonly destinationScreenId?: string;
+    readonly input?: { readonly type: "string"; readonly required?: boolean; readonly enum?: readonly string[] } |
+      { readonly type: "number"; readonly required?: boolean; readonly enum?: readonly number[] } |
+      { readonly type: "boolean"; readonly required?: boolean; readonly enum?: readonly boolean[] };
+  }[];
+}): string {
+  return `(()=>{const __name=(target)=>target;(${prototypeStageBridge.toString()})(${JSON.stringify(manifest).replaceAll("<", "\\u003c")});})();`;
+}
+
+function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSource>[0]): void {
+  type Action = { interactionId: string; input?: unknown };
+  type Snapshot = { activeScreenId: string; settled: boolean; observedInteraction?: {
+    interactionId: string; screenId: string; target: string; kind: PrototypeInteractionKindV1;
+  }; controls?: { target: string; kind: PrototypeInteractionKindV1; available: boolean }[] };
+  let port: MessagePort | undefined;
+  let instanceId = "";
+  let closed = false;
+  let mounted = false;
+  let observed: Snapshot["observedInteraction"];
+  let timer: number | undefined;
+  const channel = "demo-creator:prototype-stage";
+  const validId = (value: unknown): value is string =>
+    typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(value);
+  const send = (message: object) => { if (port && !closed) port.postMessage({ ...message, instanceId }); };
+  const fail = (requestId: string | undefined, error: unknown) =>
+    send({ type: "error", ...(requestId ? { requestId } : {}), error: error instanceof Error ? error.message : String(error) });
+  const marked = (name: string): HTMLElement[] =>
+    Array.from(document.querySelectorAll<HTMLElement>(name === "screen" ? "[data-prototype-screen],[data-screen-id]" : `[data-prototype-${name}]`));
+  const attr = (element: HTMLElement, name: string): string | null =>
+    element.getAttribute(`data-prototype-${name}`) ??
+      (name === "screen" ? element.getAttribute("data-screen-id") : null);
+  const visible = (element: HTMLElement): boolean => Boolean(element.getClientRects().length);
+  const current = (): string => {
+    const elements = marked("screen").filter(visible);
+    const matches = elements.filter((element) => manifest.screens.some((screen) => screen.screenId === attr(element, "screen")));
+    const found = matches.at(-1);
+    if (found) {
+      const id = attr(found, "screen")!;
+      if (matches.filter((element) => attr(element, "screen") === id).length !== 1) {
+        throw new Error(`The preview has duplicate active screen "${id}".`);
+      }
+      return id;
+    }
+    if (elements.length) throw new Error("The preview has an unknown active screen.");
+    throw new Error("The preview has no marked active screen.");
+  };
+  const snapshot = (): Snapshot => {
+    const activeScreenId = current();
+    const controls = manifest.screens.find((screen) => screen.screenId === activeScreenId)?.controls ?? [];
+    return {
+      activeScreenId, settled: true, ...(observed ? { observedInteraction: observed } : {}),
+      controls: controls.map((control) => {
+        try {
+          const element = target(activeScreenId, control.target, control.kind);
+          const available = !element.matches(":disabled") &&
+            (control.kind !== "type" || "value" in element) &&
+            (control.kind !== "select" || element instanceof HTMLSelectElement);
+          return { ...control, available };
+        } catch {
+          return { ...control, available: false };
+        }
+      }),
+    };
+  };
+  const wait = (): Promise<void> => new Promise((resolve) => {
+    const tick = () => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40)));
+    tick();
+  });
+  const target = (screenId: string, id: string, kind: PrototypeInteractionKindV1): HTMLElement => {
+    const screens = marked("screen").filter(visible).filter((element) => attr(element, "screen") === screenId);
+    const scope = screens.at(-1) ?? document.getElementById("root");
+    if (!scope) throw new Error("The preview root is missing.");
+    const elements = marked("target").filter((item) => attr(item, "target") === id &&
+      (item === scope || scope.contains(item)) && visible(item) &&
+      (!attr(item, "interaction") || manifest.interactions.some((interaction) =>
+        interaction.screenId === screenId && interaction.target === id &&
+        interaction.kind === kind && interaction.interactionId === attr(item, "interaction"))));
+    if (elements.length !== 1) throw new Error(`The preview target "${id}" is ${elements.length ? "ambiguous" : "not available"}.`);
+    return elements[0]!;
+  };
+  const validate = (action: Action) => {
+    const screenId = current();
+    const interaction = manifest.interactions.find((item) =>
+      item.screenId === screenId && item.interactionId === action.interactionId);
+    if (!interaction) throw new Error(`Interaction "${action.interactionId}" is not available on screen "${screenId}".`);
+    const input = action.input;
+    if (interaction.input) {
+      if (input === undefined && interaction.input.required) throw new Error("This interaction requires input.");
+      if (input !== undefined) {
+        const type = interaction.input.type;
+        if (type === "string" ? typeof input !== "string" : type === "number" ?
+          typeof input !== "number" || !Number.isFinite(input) : typeof input !== "boolean") {
+          throw new Error(`Interaction input must be ${type}.`);
+        }
+        if (interaction.input.enum && !(interaction.input.enum as unknown[]).includes(input)) {
+          throw new Error("Interaction input is not one of the declared values.");
+        }
+      }
+    } else if (input !== undefined) throw new Error("This interaction does not accept input.");
+    return interaction;
+  };
+  const write = (element: HTMLElement, value: string) => {
+    const field = element as HTMLInputElement | HTMLTextAreaElement;
+    if (!("value" in field) || field.disabled) throw new Error("The preview target is not an editable field.");
+    const prototype = Object.getPrototypeOf(field);
+    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+    if (!setter) throw new Error("The preview target does not support native input.");
+    setter.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    field.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  };
+  const perform = (element: HTMLElement, kind: PrototypeInteractionKindV1, input?: unknown) => {
+    if (kind === "click") {
+      if (element.matches(":disabled")) throw new Error("The preview target is disabled.");
+      element.click();
+      return;
+    }
+    if (kind === "type") { write(element, String(input ?? "")); return; }
+    if (kind === "select") {
+      if (!(element instanceof HTMLSelectElement)) throw new Error("The preview target is not a select field.");
+      if (element.disabled) throw new Error("The preview select field is disabled.");
+      const value = String(input ?? "");
+      if (!Array.from(element.options).some((option) => option.value === value)) throw new Error("The selected value is unavailable.");
+      write(element, value);
+      return;
+    }
+    if (kind === "hover") {
+      element.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      element.dispatchEvent(new MouseEvent("mouseenter"));
+      return;
+    }
+    if (kind === "hold") {
+      element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, pointerType: "mouse" }));
+      element.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      setTimeout(() => {
+        element.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, pointerType: "mouse" }));
+        element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      }, 150);
+      return;
+    }
+    if (kind === "scroll") {
+      const amount = input === undefined ? 0 : Number(input);
+      if (!Number.isFinite(amount)) throw new Error("Scroll input must be a finite number.");
+      element.scrollTop = amount;
+      element.dispatchEvent(new Event("scroll", { bubbles: true }));
+      return;
+    }
+    if (kind === "zoom" || kind === "altTab") throw new Error(`The preview does not support ${kind} interactions.`);
+  };
+  const note = (interaction: ReturnType<typeof validate>) => {
+    observed = { interactionId: interaction.interactionId, screenId: interaction.screenId, target: interaction.target, kind: interaction.kind };
+  };
+  const observe = (event: Event) => {
+    const element = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-prototype-target]") : null;
+    if (!element) return;
+    const id = attr(element, "target");
+    const explicit = attr(element, "interaction");
+    const kind = event.type === "click" ? "click" : event.type === "input" || event.type === "change" ?
+      (element instanceof HTMLSelectElement ? "select" : "type") : "hover";
+    let screenId: string;
+    try { screenId = current(); } catch { return; }
+    const interaction = manifest.interactions.find((item) => item.screenId === screenId &&
+      item.target === id && item.kind === kind && (!explicit || item.interactionId === explicit));
+    if (interaction) {
+      note(interaction);
+      void wait().then(() => { if (!closed) send({ type: "snapshot", snapshot: snapshot() }); }).catch(() => undefined);
+    }
+  };
+  const dispatch = async (action: Action) => {
+    const interaction = validate(action);
+    const element = target(interaction.screenId, interaction.target, interaction.kind);
+    note(interaction);
+    perform(element, interaction.kind, action.input);
+    if (interaction.kind === "hold") await new Promise((resolve) => setTimeout(resolve, 160));
+    await wait();
+    const result = snapshot();
+    if (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) {
+      throw new Error(`Interaction did not reach screen "${interaction.destinationScreenId}".`);
+    }
+    return result;
+  };
+  const start = () => {
+    if (closed || mounted) return;
+    try {
+      const value = snapshot();
+      mounted = true;
+      send({ type: "ready", snapshot: value });
+    } catch {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = window.setTimeout(start, 50);
+    }
+  };
+  window.addEventListener("message", (event) => {
+    if (closed || event.source !== parent ||
+        event.origin !== "null" && event.origin !== "file://" && event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data || data.channel !== channel || data.type !== "hello" || typeof data.instanceId !== "string" ||
+        !validId(data.instanceId) ||
+        event.ports.length !== 1) return;
+    if (port && instanceId !== data.instanceId) return;
+    if (port) port.close();
+    port = event.ports[0];
+    instanceId = data.instanceId;
+    port!.onmessage = (message) => {
+      if (closed || !message.data || message.data.instanceId !== instanceId) return;
+      const data = message.data;
+      if (data.type === "close") { closed = true; port?.close(); return; }
+      if (data.type === "getSnapshot" && validId(data.requestId) &&
+          Object.keys(data).every((key) => ["type", "instanceId", "requestId"].includes(key))) {
+        void wait().then(() => send({ type: "snapshot", requestId: data.requestId, snapshot: snapshot() }))
+          .catch((error) => fail(data.requestId, error));
+      } else if (data.type === "dispatch" && validId(data.requestId) &&
+          Object.keys(data).every((key) => ["type", "instanceId", "requestId", "action"].includes(key)) &&
+          data.action && typeof data.action === "object" && !Array.isArray(data.action) &&
+          Object.keys(data.action).every((key) => ["interactionId", "input"].includes(key)) &&
+          validId(data.action.interactionId) &&
+          (!("input" in data.action) || data.action.input === undefined || boundedInput(data.action.input))) {
+        void dispatch(data.action).then((snapshot) => send({ type: "result", requestId: data.requestId, snapshot }))
+          .catch((error) => fail(data.requestId, error));
+      } else if (data.type === "dispatch" && validId(data.requestId)) {
+        fail(data.requestId, new Error("Invalid interaction request."));
+      }
+    };
+    port!.start();
+    if (mounted) send({ type: "ready", snapshot: snapshot() });
+    else start();
+  });
+  function boundedInput(value: unknown): boolean {
+    let bytes = 0;
+    const seen = new Set<object>();
+    const visit = (item: unknown, depth: number): boolean => {
+      if (depth > 16) return false;
+      if (item === null) { bytes += 4; return bytes <= 16_384; }
+      if (typeof item === "string") { bytes += new TextEncoder().encode(item).byteLength + 2; return bytes <= 16_384; }
+      if (typeof item === "boolean") { bytes += item ? 4 : 5; return bytes <= 16_384; }
+      if (typeof item === "number") { bytes += Number.isFinite(item) ? String(item).length : 16_385; return bytes <= 16_384; }
+      if (typeof item !== "object" || seen.has(item)) return false;
+      if (!Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) return false;
+      seen.add(item);
+      const entries = Array.isArray(item) ? item : Object.entries(item);
+      if (entries.length > 256) return false;
+      for (const entry of entries) {
+        if (Array.isArray(item)) { if (!visit(entry, depth + 1)) return false; }
+        else {
+          const [key, value] = entry as [string, unknown];
+          bytes += new TextEncoder().encode(key).byteLength + 4;
+          if (bytes > 16_384 || !visit(value, depth + 1)) return false;
+        }
+      }
+      seen.delete(item);
+      return true;
+    };
+    return visit(value, 0);
+  }
+  document.addEventListener("click", observe, true);
+  document.addEventListener("input", observe, true);
+  document.addEventListener("change", observe, true);
+  document.addEventListener("mouseover", observe, true);
+  window.addEventListener("pagehide", () => { if (port) send({ type: "close" }); closed = true; port?.close(); });
+}
