@@ -72,7 +72,7 @@ try {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
     await mkdir(projectDir, { recursive: true });
-    project = { schemaVersion: 3, id: "rehearsal-project", name: "Rehearsal fixture", description: "Local fixture.",
+    project = { schemaVersion: 3, id: "rehearsal-project", revision: "rehearsal-fixture", name: "Rehearsal fixture", description: "Local fixture.",
       references: [], editionIds: [], packDependencies: [{ packId: "fixture", version: "1.0.0", contentHash: hash("fixture") }] };
   }
   const reviewHash = hash("review");
@@ -261,14 +261,14 @@ try {
     await split.focus();
     await page.keyboard.press("Home");
     await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-audience")?.getBoundingClientRect().width > width, before.audience.width);
+    await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-frames")?.getBoundingClientRect().width > width, before.frame.width);
     const wider = await canvasFit();
-    assert.ok(wider.frame.width > before.frame.width);
     assert.equal(wider.viewport, 1280);
     await split.focus();
     await page.keyboard.press("End");
     await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-audience")?.getBoundingClientRect().width < width, wider.audience.width);
+    await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-frames")?.getBoundingClientRect().width < width, wider.frame.width);
     const after = await canvasFit();
-    assert.ok(after.frame.width < wider.frame.width);
     assert.equal(after.viewport, 1280);
   }
   await page.evaluate(() => window.demoCreator.toggleWindowFullScreen());
