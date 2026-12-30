@@ -18,7 +18,7 @@ import { directorCreationIpcChannels } from "../shared/director-creation.js";
 import { directorBoardIpcChannels } from "../shared/director-board.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
 import { workspaceFilesIpcChannels } from "../shared/workspace-files.js";
-import { prototypeIpcChannels } from "../shared/prototype.js";
+import { prototypeIpcChannels } from "../shared/prototype-ipc.js";
 import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
 import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
