@@ -309,6 +309,7 @@ export class ChatService {
       ...(demo ? { demo: { manifest: demo.manifest, rewriteNarration: demo.rewrite } } : {}),
     });
     const prompt = JSON.stringify(promptPayload);
+    const taskName = demo ? "demo-action-mapping" : "demo-story-single";
     const contextWindowTokens = this.copilot.getModelChoice(modelId)?.maxContextWindowTokens;
     const prepared: PreparedRequest = {
       requestId: randomUUID(),
@@ -319,8 +320,8 @@ export class ChatService {
       projectVersion: context.version,
       modelId,
       prompt,
-      instructions: this.copilot.getTaskInstructions?.("demo-story-single", executionMode === "plan" ? { readOnly: true } : undefined) ??
-        formatAgentDisclosure(assembleAgentTaskRuntime("demo-story-single", {
+      instructions: this.copilot.getTaskInstructions?.(taskName, executionMode === "plan" ? { readOnly: true } : undefined) ??
+        formatAgentDisclosure(assembleAgentTaskRuntime(taskName, {
           agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
         })),
       responseSchema: (demo ? generatedDemoChatResponseSchema : generatedChatResponseSchema).toJSONSchema() as Record<string, unknown>,
@@ -1188,7 +1189,7 @@ export class ChatService {
       if (request.demo) await this.assertDemoCurrent(request.demo, edition);
       if (!request.descriptionOnly &&
           typeof this.copilot.getTaskInstructions === "function" &&
-          this.copilot.getTaskInstructions("demo-story-single", readOnlyPlan ? { readOnly: true } : undefined) !== request.instructions) {
+          this.copilot.getTaskInstructions(request.demo ? "demo-action-mapping" : "demo-story-single", readOnlyPlan ? { readOnly: true } : undefined) !== request.instructions) {
         throw new Error("The shared browser or agent instructions changed after request preparation. Review the request again before sending.");
       }
 

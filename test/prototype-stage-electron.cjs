@@ -32,15 +32,25 @@ async function run(window) {
   const details = await parent(`globalThis.stageHost.dispatch({interactionId:"open"})`);
   const title = await child(`document.querySelector("h1")?.textContent`);
   const changed = await parent(`globalThis.stageHost.dispatch({interactionId:"name",input:"Northwind"})`);
+  const retainedValue = changed.values?.name;
   const field = await child(`document.querySelector("input")?.value`);
   const output = await child(`document.querySelector("output")?.textContent`);
+  await parent(`globalThis.stageHost.dispatch({interactionId:"other",input:"Second"})`);
+  const second = await child(`document.querySelectorAll("input")[1]?.value`);
+  const retained = await child(`document.querySelector("input")?.value`);
+  await child(`document.querySelectorAll("input")[1].readOnly = true`);
+  const readOnly = await parent(`globalThis.stageHost.dispatch({interactionId:"other",input:"Blocked"}).then(() => "", error => error.message)`);
+  const readOnlySnapshot = await parent("globalThis.stageHost.getSnapshot()");
+  await child(`document.querySelectorAll("input")[1].readOnly = false`);
   const badInput = await parent(`globalThis.stageHost.dispatch({interactionId:"name",input:42}).then(() => "", error => error.message)`);
+  const selected = await parent(`globalThis.stageHost.dispatch({interactionId:"choice",input:"second"})`);
+  const selectedValue = await child(`document.querySelector("select")?.value`);
   const final = await parent("globalThis.stageHost.getSnapshot()");
   await child(`setTimeout(() => { location.href = 'http://127.0.0.1:${process.env.PROTOTYPE_STAGE_TEST_PORT}/navigation'; }, 0); true`);
   await new Promise((resolve) => setTimeout(resolve, 300));
   const afterNavigation = frame.url;
   await parent("globalThis.stageHost.close()");
-  const result = { initial, bridge, network, popup, rejected, failed, afterFailed, details, title, changed, field, output, badInput, final, afterNavigation };
+  const result = { initial, bridge, network, popup, rejected, failed, afterFailed, details, title, changed, retainedValue, field, output, second, retained, readOnly, readOnlySnapshot, badInput, selected, selectedValue, final, afterNavigation };
   process.stdout.write(`STAGE_RESULT:${JSON.stringify(result)}\n`);
 }
 

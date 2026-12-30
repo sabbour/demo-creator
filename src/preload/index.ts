@@ -85,8 +85,8 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 const api: DesktopApi = {
   loadPrototypes: () => ipcRenderer.invoke(prototypeIpcChannels.load),
   createPrototype: (request) => ipcRenderer.invoke(prototypeIpcChannels.create, request),
-  startPrototype: (prototypeId, message) =>
-    ipcRenderer.invoke(prototypeIpcChannels.start, prototypeId, message),
+  startPrototype: (prototypeId, message, goalEditionId) =>
+    ipcRenderer.invoke(prototypeIpcChannels.start, prototypeId, message, goalEditionId),
   refreshPrototype: (prototypeId) => ipcRenderer.invoke(prototypeIpcChannels.refresh, prototypeId),
   applyPrototype: (prototypeId, candidateId, candidateHash, instanceId) =>
     ipcRenderer.invoke(prototypeIpcChannels.apply, prototypeId, candidateId, candidateHash, instanceId),
@@ -97,8 +97,8 @@ const api: DesktopApi = {
   stopPrototype: (prototypeId) => ipcRenderer.invoke(prototypeIpcChannels.stop, prototypeId),
   loadAppliedPrototype: (prototypeId, revision, contentHash) =>
     ipcRenderer.invoke(prototypeIpcChannels.applied, prototypeId, revision, contentHash),
-  confirmPrototypeStage: (prototypeId, candidateId, candidateHash, instanceId, snapshot) =>
-    ipcRenderer.invoke(prototypeIpcChannels.confirmStage, prototypeId, candidateId, candidateHash, instanceId, snapshot),
+  confirmPrototypeStage: (prototypeId, candidateId, candidateHash, instanceId, snapshot, goalSnapshots) =>
+    ipcRenderer.invoke(prototypeIpcChannels.confirmStage, prototypeId, candidateId, candidateHash, instanceId, snapshot, goalSnapshots),
   closePrototypeStage: (prototypeId, candidateId, instanceId) =>
     ipcRenderer.invoke(prototypeIpcChannels.closeStage, prototypeId, candidateId, instanceId),
   getAgentAlerts: async () => appAlertSettingsStatusSchema.parse(

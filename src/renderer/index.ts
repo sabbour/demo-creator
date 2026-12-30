@@ -408,7 +408,7 @@ import {
   type DemoApplied, type DemoManifest,
 } from "./demo-editor.js";
 import { DemoRehearsal, type RehearsalState } from "./demo-rehearsal.js";
-import { demoActionReview } from "../shared/demo-actions.js";
+import { demoActionReview, prototypeGoalPath } from "../shared/demo-actions.js";
 
 type View =
   | { kind: "project" }
@@ -3205,6 +3205,7 @@ let demoRehearsal: {
 let demoAppliedErrorPin = "";
 const demoUnmappedInputs = new Map<string, import("../shared/model.js").PrototypeInteractionInput>();
 const selectedPrototypeReferenceIds = new Set<string>();
+const selectedPrototypeGoals = new Map<string, string>();
 let savedProject: DemoProject | null = null;
 let activeProjectFilePath: string | null = null;
 let activeProjectLayoutVersion: 1 | 2 | undefined;
@@ -5607,6 +5608,7 @@ function applySnapshot(
     prototypeError = "";
     prototypeBusy = false;
     selectedPrototypeReferenceIds.clear();
+    selectedPrototypeGoals.clear();
     actionFormDraft = null;
     reviewSavePendingEditionId = null;
     homeSelected = false;
@@ -21639,7 +21641,7 @@ function renderProjectPrototypes(): HTMLElement {
       "span",
       prototype.candidate ? "Needs review" :
         prototype.task?.status === "running" ? "Running" :
-          prototype.task?.status === "failed" ? "Failed" :
+          prototype.task?.status === "failed" ? "Failed" : prototype.task?.status === "needs-input" ? "Needs input" :
             prototype.versions.length ? `Version ${prototype.versions.at(-1)!.revision}` : "Draft",
       "state-badge",
     ));
@@ -21651,11 +21653,30 @@ function renderProjectPrototypes(): HTMLElement {
     }
     const controls = document.createElement("div");
     controls.className = "project-prototype-controls";
-    if (!prototype.task || ["failed", "interrupted"].includes(prototype.task.status)) {
-      controls.append(button("Build or revise", () => {
+    if (!prototype.task || ["failed", "interrupted", "needs-input"].includes(prototype.task.status)) {
+      const goal = document.createElement("select");
+      goal.setAttribute("aria-label", "Prototype goal Story");
+      for (const edition of [{ id: "", name: "Project description" }, ...(project?.editions ?? [])]) {
+        const option = document.createElement("option");
+        option.value = edition.id;
+        option.textContent = edition.name;
+        goal.append(option);
+      }
+      if (!selectedPrototypeGoals.has(prototype.id) && project?.editions.length === 1) {
+        selectedPrototypeGoals.set(prototype.id, project.editions[0]!.id);
+      }
+      goal.value = selectedPrototypeGoals.get(prototype.id) ?? "";
+      goal.addEventListener("change", () => {
+        selectedPrototypeGoals.set(prototype.id, goal.value);
+      });
+      controls.append(labelFor("Goal Story", goal));
+      controls.append(      button(prototype.task?.status === "needs-input" ? "Send a new request" : "Build or revise", () => {
+        const source = project?.editions.find((edition) => edition.id === goal.value);
         void runPrototypeAction(() => window.demoCreator.startPrototype(
           prototype.id,
-          `Build or revise this scenario from the exact reviewed inputs: ${prototype.scenario}`,
+          source ? `Build or revise the selected Story goal: ${source.name}. ${prototype.scenario}` :
+            `Build or revise this scenario from the exact reviewed inputs: ${prototype.scenario}`,
+          source?.id,
         ));
       }, { className: "button", disabled: prototypeBusy || Boolean(prototype.candidate) }));
     }
@@ -21737,7 +21758,27 @@ function renderProjectPrototypes(): HTMLElement {
           onReady: (snapshot) => {
             update(snapshot.activeScreenId);
             status.textContent = `Interactive review: checking controls · ${snapshot.activeScreenId}`;
-            void window.demoCreator.confirmPrototypeStage(prototype.id, candidate.id, candidate.contentHash, host.instanceId, snapshot)
+            const goal = prototype.task?.goal?.story;
+            const run = async () => {
+              if (!goal) return [];
+              const path = prototypeGoalPath(goal, manifest);
+              if (path.problem) throw new Error(path.problem);
+              const results: PrototypeStageSnapshotV1[] = [];
+              for (const interaction of path.interactions) {
+                const action = goal.cues.flatMap((cue) => cue.actions).find((item) =>
+                  item.prototypeInteraction?.interactionId === interaction.interactionId);
+                const explicit = action?.prototypeInteraction?.input;
+                const input = explicit ?? interaction.input?.enum?.[0] ??
+                  (interaction.input?.type === "string" ? "Prototype review" :
+                    interaction.input?.type === "number" ? 1 : interaction.input?.type === "boolean" ? true : undefined);
+                await host.dispatch({ interactionId: interaction.interactionId, ...(input !== undefined ? { input } : {}) });
+                results.push(await host.getSnapshot());
+              }
+              return results;
+            };
+            void run().then((goalSnapshots) =>
+              window.demoCreator.confirmPrototypeStage(prototype.id, candidate.id, candidate.contentHash, host.instanceId, snapshot,
+                goal ? goalSnapshots : undefined))
               .then((state) => {
                 if (hostClosed) return;
                 const check = state.prototypes.find((item) => item.id === prototype.id)?.candidate?.checks.find((item) => item.id === "stage-manifest");
@@ -21818,7 +21859,11 @@ function renderProjectPrototypes(): HTMLElement {
       details.append(reviewControls);
       card.append(details);
     }
+    if (prototype.task?.status === "needs-input") card.append(textElement("p", prototype.task.message, "section-description"));
     if (prototype.task?.error) card.append(textElement("p", prototype.task.error, "director-load-error"));
+    if (prototype.task?.correction) card.append(textElement("p",
+      prototype.task.correction.sent ? "One mechanical correction was sent to this active task." :
+        `The mechanical correction could not be sent: ${prototype.task.correction.problem}`, "section-description"));
     if (prototype.files.length && !prototype.candidate && prototype.task?.status !== "running") {
       const source = document.createElement("details");
       source.className = "project-prototype-source";

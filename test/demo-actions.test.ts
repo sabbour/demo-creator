@@ -6,7 +6,7 @@ import { ChatService } from "../src/main/chat-service.js";
 import type { CopilotService } from "../src/main/copilot.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import { buildStoryDiff, validateChatSinglePrompt } from "../src/shared/chat.js";
-import { demoActionReview, demoMappingProblems, normalizeDemoProposal, type DemoApplied } from "../src/shared/demo-actions.js";
+import { demoActionReview, demoMappingProblems, normalizeDemoProposal, prototypeGoalCoverageProblem, type DemoApplied } from "../src/shared/demo-actions.js";
 import type { Edition, Story } from "../src/shared/model.js";
 import { generatedDemoChatResponseSchema, normalizeGeneratedChatResponse, validateProject } from "../src/shared/validation.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
@@ -197,4 +197,26 @@ test("negative narration requests preserve narration and explicit manual unmappi
   delete unmapped.cues[0]!.actions[0]!.target;
   delete unmapped.cues[0]!.actions[0]!.prototypeInteraction;
   assert.equal(normalizeDemoProposal(mappedBefore, unmapped, applied.manifest, true, false).cues[0]!.actions[0]!.target, undefined);
+});
+
+test("goal coverage rejects missing typing and follows reachable screens, without requiring fixture names", () => {
+  const story: Story = { cues: [{ id: "first", narration: "Enter a sample name.", actions: [] }] };
+  assert.equal(prototypeGoalCoverageProblem(story, applied.manifest), undefined);
+  const noTyping = structuredClone(applied.manifest);
+  noTyping.interactions = noTyping.interactions.filter((item) => item.kind !== "type");
+  assert.match(prototypeGoalCoverageProblem(story, noTyping)!, /reachable type interaction/u);
+  const disconnected = structuredClone(applied.manifest);
+  disconnected.interactions = disconnected.interactions.filter((item) => item.interactionId !== "go");
+  disconnected.screens = [disconnected.screens[0]!, { screenId: "details", controls: [{ target: "second", kind: "type" }] }];
+  disconnected.interactions = [...disconnected.interactions, { interactionId: "second", screenId: "details", target: "second", kind: "type",
+    input: { type: "string", required: true } }];
+  assert.equal(prototypeGoalCoverageProblem(story, disconnected), undefined);
+  assert.match(prototypeGoalCoverageProblem({ cues: [{ id: "first", narration: "Open details.", actions: [] },
+    { id: "second", narration: "Enter a second value.", actions: [] }] }, disconnected)!, /reachable transition/u);
+  const onlyInitial = structuredClone(applied.manifest);
+  onlyInitial.interactions = onlyInitial.interactions.filter((item) => item.interactionId !== "back");
+  assert.match(prototypeGoalCoverageProblem({ cues: [{ id: "first", narration: "Open details.", actions: [] },
+    { id: "second", narration: "Enter a second value.", actions: [] }] }, onlyInitial)!, /reachable type interaction/u);
+  assert.match(prototypeGoalCoverageProblem({ cues: [{ id: "first", narration: "Open the next screen.", actions: [] },
+    { id: "second", narration: "Enter a second value.", actions: [] }] }, disconnected)!, /reachable transition/u);
 });

@@ -8,6 +8,8 @@
 
 **Status of generating a demo from written cues:** Proposed. **Acceptance:** Planned.
 
+**Status of goal-driven Prototype generation:** Proposed. **Acceptance:** Planned.
+
 This specification defines the first Prototype agent workflow for demo authors
 within a Project.
 
@@ -59,8 +61,12 @@ Demo authoring pipeline remains responsible for Projects and their delivery.
 2. The author asks the Project agent to build or revise an exact Prototype.
    Project Chat shows the target Prototype and saved revision, scenario,
    selected inputs, exact Pack pins, and expected output before the author
-   sends the request. If the target is missing or ambiguous, ask the author
-   to create or select it before starting.
+   sends the request. The author can select an actual Edition Story in the
+   Project as the build goal instead of relying on the Project description.
+   Main copies its immutable ID, revision, ordered cues, narration and action
+   intent with the approved Pack kit snapshot. The displayed goal and source
+   are distinct from the saved Prototype scenario. If the target is missing
+   or ambiguous, ask the author to create or select it before starting.
 3. Main, the app's main process, rechecks the target, inputs, and permissions.
    The Project agent starts the Prototype agent as a native Copilot SDK
    (software development kit) child task in the Project's parent session.
@@ -68,6 +74,10 @@ Demo authoring pipeline remains responsible for Projects and their delivery.
    task** to address that task and **Stop** to cancel it. See
    [ADR 0035](../architecture/decisions/0035-native-sdk-child-agent-tasks.md)
    and [ADR 0043](../architecture/decisions/0043-prototype-workspace-owner.md).
+   The actual child receives the packaged Prototype profile, build skill and
+   task instructions, not an inline duplicate. The profile and skill teach
+   derivation from goals and public Pack APIs; task instructions contain the
+   exact candidate contract and the input vocabulary.
 4. Chief Director worker owner types remain Project and Pack. Route a request
    for Prototype work to its Project under the existing routing rules.
    Director cannot select a Prototype as a worker owner or start a Prototype
@@ -224,6 +234,34 @@ decision; a rejected or stale proposal leaves the saved Story unchanged.
 Manual editing remains available when generation fails. See the
 [authoring contract](./demo-authoring-pipeline.md#generate-demo-actions-from-written-cues--proposed).
 
+**Build the goal into reachable screens.** The agent derives the screens and
+transitions that each selected cue needs. It reuses public Pack components
+and keeps their supported controls usable. A cue that calls for typing needs
+a writable field; the agent must not disable it, replace the Pack form, or
+substitute a click. It declares that field and its input in the manifest.
+Use `kind: "type"` for a typing action; `input.type` is `string`, `number`,
+or `boolean`. Start mapping from `initialScreenId`, then check all reachable
+screens, interactions and destinations as one continuous path in Story order.
+Before review, enter distinct values in writable controls through the public
+Pack interface and check that each survives rerender. Authors supply meaning, not IDs,
+selectors, coordinates, gestures, or site-specific directions.
+The packaged build skill applies reusable visual guidance to creation and
+revision: clear hierarchy and primary action, readable typography and
+contrast, consistent spacing and alignment, real scenario content, purposeful
+motion, viewport fit and working controls. The author brief and exact Pack
+or capture fidelity take precedence; generic dashboard cards and filler do
+not substitute for scenario content.
+
+**Correct a malformed candidate once.** A genuine question about meaning
+returns to the author without a correction. When a completed child reply is
+malformed or misses an explicitly required interaction, send one concise
+mechanical correction through `tasks.sendMessage` to that same active child
+when available. Record it in the task and disclose it in the Project. No
+duplicate correction is sent on refresh, invalid result, stale input or
+cancellation. Consume the shared budget before sending; if the child is
+terminal or messaging is unavailable or rejected, fail immediately. After the budget, fail safely and keep manual editing and the
+original Story available. The Stage Apply gate remains separate.
+
 **Run a forward-only rehearsal.** Preflight checks the exact reviewed Story
 against the verified preview. Start a disposable isolated instance at the
 initial screen. Dispatch the reviewed actions in Story order and wait for
@@ -340,7 +378,7 @@ fields. See the [Edition and Story models](./demo-authoring-pipeline.md#data-mod
 | Area | Contract |
 | --- | --- |
 | Owner | The Project owns its Prototypes. Main resolves the Project, its lifetime, the Project-local Prototype ID, and the saved draft revision. Each task writes to private staging. Main applies reviewed results to the bound draft. |
-| Inputs | Freeze the scenario, selected fixtures, profiles, draft revision, and Pack references at admission. A Pack pin identifies a Pack ID, exact accepted version, and package content hash. Require at least one Component Pack with a supported consumer manifest. Validate the package and its manifest before exposing the linked kit files read-only. |
+| Inputs | Freeze the scenario, selected fixtures, profiles, draft revision, and Pack references at admission. When selected, freeze the Edition ID, revision and Story snapshot and include them in the candidate review digest. A Pack pin identifies a Pack ID, exact accepted version, and package content hash. Require at least one Component Pack with a supported consumer manifest. Validate the package and its manifest before exposing the linked kit files read-only. |
 | Pack dependencies | Validate each Component Pack's declared dependency pins through the local Library under [PACK-55](./product-packs.md#pack-55--pack-to-pack-dependencies) and [ADR 0032](../architecture/decisions/0032-pin-local-pack-dependencies.md). Use its verified bundled icons. Keep each kit's imports and assets scoped to its pin. Do not resolve new dependencies, use a version range, or fall back to another version. |
 | Authority | The Project grants tools for the exact Prototype and reviewed inputs. The child cannot access sibling Prototypes, other Projects, captured pages, credentials, or live sites. The child can read the selected public Pack kits, but cannot edit Pack files or Project records. |
 | Outputs | Stage editable React source, local fixtures and flow state, the offline preview build, input pins, interaction manifest, and validation results. Keep the candidate separate from the saved draft. After Apply, the Project records an immutable Prototype version with the exact preview and manifest hashes. Share reviewed output by version reference, not by transcript or staging path. |

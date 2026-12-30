@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { packDependencyPinSchemaV1 } from "./packs.js";
 import { prototypeInteractionManifestSchemaV1, prototypeStageSnapshotSchemaV1 } from "./prototype-stage.js";
+import { storySchema } from "./validation.js";
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u);
 const hash = z.string().regex(/^[a-f0-9]{64}$/u);
@@ -50,6 +51,7 @@ export const prototypeStageReadinessSchemaV1 = z.strictObject({
   instanceId: id,
   contentHash: hash,
   snapshot: prototypeStageSnapshotSchemaV1,
+  goalSnapshots: z.array(prototypeStageSnapshotSchemaV1).max(256).optional(),
 });
 export type PrototypeStageReadinessV1 = z.infer<typeof prototypeStageReadinessSchemaV1>;
 
@@ -106,6 +108,9 @@ export const prototypeTaskSchemaV1 = z.strictObject({
   status: z.enum(["running", "needs-input", "done", "failed", "interrupted"]),
   message: z.string().max(4000),
   error: z.string().max(8000).optional(),
+  correction: z.strictObject({ sent: z.boolean(), problem: z.string().max(4000), outputHash: hash,
+    observedRunning: z.boolean().optional(), idleRepeats: z.number().int().nonnegative().optional() }).optional(),
+  goal: z.strictObject({ editionId: id, revision: hash, story: storySchema }).optional(),
 });
 export type PrototypeTaskV1 = z.infer<typeof prototypeTaskSchemaV1>;
 
@@ -176,10 +181,20 @@ export const prototypeCreateRequestSchemaV1 = z.strictObject({
   referenceIds: z.array(z.string().min(1).max(255)).max(128).optional(),
 });
 
+export const prototypeBuildGoalSchemaV1 = z.strictObject({
+  editionId: id, revision: hash, story: storySchema,
+});
+
+export const prototypeStartRequestSchemaV1 = z.strictObject({
+  message: z.string().trim().min(1).max(16_384),
+  goal: prototypeBuildGoalSchemaV1.optional(),
+});
+export type PrototypeStartRequestV1 = z.infer<typeof prototypeStartRequestSchemaV1>;
+
 export interface PrototypeApi {
   loadPrototypes(): Promise<PrototypeStateV1>;
   createPrototype(request: z.infer<typeof prototypeCreateRequestSchemaV1>): Promise<PrototypeStateV1>;
-  startPrototype(prototypeId: string, message: string): Promise<PrototypeStateV1>;
+  startPrototype(prototypeId: string, message: string, goalEditionId?: string): Promise<PrototypeStateV1>;
   refreshPrototype(prototypeId: string): Promise<PrototypeStateV1>;
   applyPrototype(prototypeId: string, candidateId: string, candidateHash: string, instanceId?: string): Promise<PrototypeStateV1>;
   discardPrototype(prototypeId: string, candidateId: string): Promise<PrototypeStateV1>;
@@ -192,6 +207,7 @@ export interface PrototypeApi {
   stopPrototype(prototypeId: string): Promise<PrototypeStateV1>;
   loadAppliedPrototype(prototypeId: string, revision: number, contentHash: string): Promise<PrototypeAppliedArtifactsV1>;
   confirmPrototypeStage(prototypeId: string, candidateId: string, candidateHash: string,
-    instanceId: string, snapshot: z.infer<typeof prototypeStageSnapshotSchemaV1>): Promise<PrototypeStateV1>;
+    instanceId: string, snapshot: z.infer<typeof prototypeStageSnapshotSchemaV1>,
+    goalSnapshots?: z.infer<typeof prototypeStageSnapshotSchemaV1>[]): Promise<PrototypeStateV1>;
   closePrototypeStage(prototypeId: string, candidateId: string, instanceId: string): Promise<void>;
 }
