@@ -36,6 +36,9 @@ export interface ComponentPackEditorOptions {
   onClosePreview?(): Promise<void>;
   loadEvidence(evidenceId: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
   onReviewEvidence?(evidenceId: string, decision: "accept" | "reject", groupTextReviewed?: boolean): Promise<void>;
+  acceptanceReady?: boolean;
+  acceptanceBlocked?: boolean;
+  acceptanceComplete?: boolean;
   loadArtifact?(filePath: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
   mountIsolatedPreview?(target: HTMLElement, item: {
     kind: "component" | "pattern";
@@ -493,6 +496,7 @@ function renderNavigator(
       state.scrollTop = host.scrollTop;
       render();
     }, `component-pack-nav-item${state.view === view ? " active" : ""}`, iconName);
+    item.dataset.componentPackFocus = `view-${view}`;
     if (state.view === view) item.setAttribute("aria-current", "page");
     navigation.append(item);
   }
@@ -514,6 +518,7 @@ function renderNavigator(
   const search = element("label", "component-pack-search");
   search.append(fluentIcon("search", "component-pack-icon"));
   const input = element("input");
+  input.dataset.componentPackFocus = "inventory-search";
   input.type = "search";
   input.placeholder = state.view === "patterns" ? "Find a pattern" : "Find a component";
   input.value = state.query;
@@ -621,36 +626,10 @@ function renderOverview(
   const heading = element("div");
   heading.append(
     element("h2", "", "Overview"),
-    element("p", "component-pack-muted", "See what the Pack can render and what still needs evidence."),
+    element("p", "component-pack-muted", "See what the Pack can render and what needs attention."),
   );
-  headingRow.append(heading, button("Open coverage", () => {
-    state.view = "coverage";
-    render();
-  }));
+  headingRow.append(heading);
   page.append(headingRow);
-
-  const settings = element("section", "component-pack-queue");
-  const settingsCopy = element("div", "component-pack-queue-copy");
-  settingsCopy.append(
-    element("strong", "", "Strict visual checks"),
-    element(
-      "span",
-      "component-pack-muted",
-      "5% pixels; 4 CSS pixels for position or size.",
-    ),
-  );
-  const toggle = button(
-    (model.snapshot.strictVisual ?? true) ? "On" : "Off",
-    () => { void options.onSetStrictVisual?.(!(model.snapshot.strictVisual ?? true)); },
-    "component-pack-link component-pack-queue-action",
-  );
-  toggle.disabled = !options.onSetStrictVisual;
-  toggle.setAttribute("aria-label", "Strict visual checks");
-  toggle.setAttribute("aria-pressed", String(model.snapshot.strictVisual ?? true));
-  const setting = element("div", "component-pack-queue-row");
-  setting.append(settingsCopy, toggle);
-  settings.append(setting);
-  page.append(element("h3", "", "Visual checks"), settings);
 
   const measured = model.coverage.design.filter((item) => item.count > 0).length;
   const pageExamples = model.patterns.reduce((total, pattern) => total + pattern.evidence.length, 0);
@@ -667,6 +646,94 @@ function renderOverview(
 
   const queue = element("div", "component-pack-queue");
   const reviewGap = model.coverage.gaps.find((gap) => gap.itemId === "capture-review");
+  const captures = model.snapshot.selectedEvidence.filter((receipt) =>
+    receipt.representation === "screenshot");
+  const groupReceipts = (receipt: typeof captures[number]) => {
+    const key = receipt.groupId ?? receipt.evidenceId;
+    return model.snapshot.selectedEvidence.filter((item) => item.groupId === key);
+  };
+  const pendingCapture = (receipt: typeof captures[number]) => {
+    const group = groupReceipts(receipt);
+    return receipt.review !== "rejected" && (receipt.review === "pending" || group.some((item) =>
+      item.representation !== "screenshot" && item.review === "pending"));
+  };
+  const pending = captures.filter(pendingCapture);
+  const history = captures.filter((receipt) => !pendingCapture(receipt));
+  const blockers = model.coverage.blockers.filter((gap) => gap !== reviewGap?.missing);
+  const progress = element("section", "component-pack-next");
+  progress.tabIndex = -1;
+  progress.dataset.componentPackFocus = "capture-next";
+  const openComparison = (gap: string) => {
+    const component = model.components.find((item) => gap.startsWith(`${item.name}:`) || gap.startsWith(`${item.componentId}:`));
+    const pattern = model.patterns.find((item) => gap.startsWith(`${item.name}:`) || gap.startsWith(`${item.patternId}:`));
+    const result = pattern
+      ? model.snapshot.patternFidelity?.find((item) => item.patternId === pattern.patternId &&
+        (item.status === "differences-found" || item.status === "warning"))
+      : component ? model.snapshot.fidelity?.find((item) => item.componentId === component.componentId &&
+        (item.status === "differences-found" || item.status === "warning")) : undefined;
+    if (pattern) {
+      state.patternId = pattern.patternId;
+      if (result) {
+        state.profileId = result.profileId;
+        state.patternStateId = result.stateId;
+      }
+      state.view = "patterns";
+    } else {
+      if (component) state.componentId = component.componentId;
+      if (result) {
+        state.profileId = result.profileId;
+        state.stateId = result.stateId;
+      }
+      state.view = "components";
+    }
+    render();
+  };
+  const next = pending.length
+    ? "Review pending captures"
+    : blockers.length
+      ? "Resolve completion gaps"
+      : model.coverage.residualGaps.length
+        ? "Review remaining differences"
+        : model.coverage.fidelityMissing.length
+          ? "Resolve missing comparisons"
+          : model.snapshot.creationTask?.status === "running"
+            ? "Building the Pack"
+            : model.snapshot.build?.status === "failed" || model.snapshot.build?.status === "timed-out"
+              ? "Fix the build errors"
+              : model.snapshot.build?.status === "blocked"
+                ? "Resolve the build blocker"
+                : model.snapshot.candidate
+                  ? options.acceptanceComplete ? "Pack accepted"
+                    : options.acceptanceReady ? "Accept the reviewed Pack version"
+                      : options.acceptanceBlocked ? "Resolve acceptance blockers" : "Review Pack acceptance"
+                  : "Continue in Pack Chat";
+  progress.append(element("h3", "", "Next"), element("strong", "", next));
+  if (pending.length) {
+    progress.append(element("p", "", `${pending.length} ${pending.length === 1 ? "capture needs" : "captures need"} a decision.`));
+  } else if (blockers.length) {
+    progress.append(element("p", "", blockers[0]!));
+    progress.append(button("Open coverage", () => { state.view = "coverage"; render(); }, "component-pack-button primary"));
+  } else if (model.coverage.residualGaps.length) {
+    progress.append(element("p", "", model.coverage.residualGaps[0]!));
+    progress.append(button("View comparison", () => openComparison(model.coverage.residualGaps[0]!),
+      "component-pack-button primary"));
+  } else if (model.coverage.fidelityMissing.length) {
+    progress.append(element("p", "", model.coverage.fidelityMissing[0]!));
+    progress.append(button("Open coverage", () => { state.view = "coverage"; render(); }, "component-pack-button primary"));
+  } else if (model.snapshot.creationTask?.status === "running") {
+    progress.append(element("p", "", model.snapshot.creationTask.message || "The Pack is building."));
+  } else if (model.snapshot.build?.status === "failed" || model.snapshot.build?.status === "timed-out" ||
+      model.snapshot.build?.status === "blocked") {
+    progress.append(element("p", "", model.snapshot.build.reason || "Review the build diagnostics below."));
+  } else if (model.snapshot.candidate) {
+    if (options.acceptanceComplete) progress.append(element("p", "", "The exact version is in the library."));
+    else if (options.acceptanceReady) progress.append(element("p", "", "Use the acceptance action below for this exact version."));
+  } else if (!model.snapshot.candidate) {
+    progress.append(button("Continue in Pack Chat", () => options.onDraftChat("Continue building this Pack."),
+      "component-pack-button primary"));
+  }
+  page.append(progress);
+
   const items: Array<{
     kind: string;
     tone: "positive" | "warning" | "danger";
@@ -675,7 +742,7 @@ function renderOverview(
     action: string;
     run(): void;
   }> = [
-    ...model.coverage.blockers.filter((gap) => gap !== reviewGap?.missing).slice(0, 2).map((gap) => ({
+    ...blockers.slice(1, 3).map((gap) => ({
       kind: "Blocks completion",
       tone: "warning" as const,
       title: gap,
@@ -683,22 +750,17 @@ function renderOverview(
       action: "Recapture",
       run: () => options.onDraftChat(gap.startsWith("Recapture") ? gap : `Recapture evidence for: ${gap}`),
     })),
-    ...model.coverage.residualGaps.slice(0, 1).map((gap) => ({
+    ...model.coverage.residualGaps.slice(1, 2).map((gap) => ({
       kind: "Difference",
       tone: "danger" as const,
       title: gap,
       detail: "Review the affected comparison",
       action: "View comparison",
-      run: () => {
-        state.view = model.patterns.some((pattern) => gap.startsWith(`${pattern.name}:`))
-          ? "patterns"
-          : "components";
-        render();
-      },
+      run: () => openComparison(gap),
     })),
   ];
   const reviewedAbsence = model.coverage.pages.find((item) => item.note?.startsWith("Not present"));
-  if (reviewedAbsence && items.length < 4) {
+  if (reviewedAbsence && !pending.length && !blockers.length && items.length < 4) {
     items.push({
       kind: "Not present",
       tone: "positive",
@@ -706,16 +768,6 @@ function renderOverview(
       detail: reviewedAbsence.note!,
       action: "View evidence",
       run: () => openSources(state, options, render),
-    });
-  }
-  if (!items.length && !reviewGap) {
-    items.push({
-      kind: "Complete",
-      tone: "positive" as const,
-      title: "No open capture gaps",
-      detail: "Reviewed evidence covers the current scope",
-      action: "Open coverage",
-      run: () => { state.view = "coverage"; render(); },
     });
   }
   for (const item of items) {
@@ -726,26 +778,21 @@ function renderOverview(
       button(item.action, item.run, "component-pack-link component-pack-queue-action"));
     queue.append(row);
   }
-  if (items.length) page.append(element("h3", "", "Review queue"), queue);
-
-  const captures = model.snapshot.selectedEvidence.filter((receipt) =>
-    receipt.representation === "screenshot");
   if (captures.length) {
     const capturesHeading = element("div", "component-pack-section-heading");
-    capturesHeading.append(element("h3", "", "Agent captures"));
-    page.append(capturesHeading);
-    if (reviewGap) page.append(element("p", "", "Accept or reject pending captures before the final build."));
+    if (pending.length) {
+      capturesHeading.append(element("h3", "", `Pending captures (${pending.length})`));
+      page.append(capturesHeading);
+    }
     const list = element("div", "component-pack-queue");
-    for (const receipt of captures) {
+    const renderCapture = (receipt: typeof captures[number], historyItem = false): HTMLElement => {
       const row = element("div", "component-pack-queue-row component-pack-agent-capture-row");
       const groupKey = receipt.groupId ?? receipt.evidenceId;
       const domReceipt = model.snapshot.selectedEvidence.find((item) =>
         item.groupId === groupKey && item.representation === "dom");
       const stylesReceipt = model.snapshot.selectedEvidence.find((item) =>
         item.groupId === groupKey && item.representation === "styles");
-      const groupPending = receipt.review === "pending" ||
-        domReceipt?.review === "pending" ||
-        stylesReceipt?.review === "pending";
+      const groupPending = pendingCapture(receipt);
       const masks = receipt.autoMask?.status === "masked" ? receipt.autoMask.masks.length : 0;
       const [label, tone, detail] = receipt.review === "auto-masked" && !groupPending
         ? [`Auto-masked`, "positive" as const,
@@ -771,16 +818,18 @@ function renderOverview(
               "accept",
               Boolean(domReceipt && stylesReceipt && textPayloadsLoaded),
             );
-          }, "component-pack-link")
+          }, `component-pack-button${pending[0] === receipt ? " primary" : ""}`)
         : null;
-      if (domReceipt && stylesReceipt) {
+      if (acceptButton) acceptButton.dataset.componentPackFocus = `capture-accept-${receipt.evidenceId}`;
+      const textSummary = domReceipt && stylesReceipt ? element("div") : null;
+      const loadText = () => {
+        if (!domReceipt || !stylesReceipt || !textSummary || textSummary.dataset.loaded) return;
+        textSummary.dataset.loaded = "true";
         if (acceptButton) acceptButton.disabled = true;
-        const textSummary = element("div");
         textSummary.append(
           element("h4", "", "Captured page text and styles"),
           element("p", "", "Loading captured page text…"),
         );
-        copy.append(textSummary);
         void Promise.all([
           options.loadEvidence(domReceipt.evidenceId),
           options.loadEvidence(stylesReceipt.evidenceId),
@@ -823,21 +872,111 @@ function renderOverview(
             element("p", "", "The captured page text cannot be shown."),
           );
         });
+      };
+      if (historyItem) {
+        copy.prepend(badge(label, tone));
+        row.append(copy);
+        const expanded = element("details", "component-pack-capture-details");
+        const summary = element("summary", "", "Inspect capture");
+        summary.dataset.componentPackFocus = `capture-inspect-${receipt.evidenceId}`;
+        expanded.open = state.expandedCaptures?.includes(receipt.evidenceId) ?? false;
+        expanded.append(summary);
+        let mounted = false;
+        const mount = () => {
+          if (!expanded.open) return;
+          if (!mounted) {
+            const content = element("div", "component-pack-capture-content");
+            content.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
+            if (textSummary) content.append(textSummary);
+            if (options.onReviewEvidence && receipt.review !== "rejected") {
+              const reject = button("Reject", () => {
+                void options.onReviewEvidence!(receipt.evidenceId, "reject");
+              }, "component-pack-link");
+              reject.dataset.componentPackFocus = `capture-reject-${receipt.evidenceId}`;
+              content.append(reject);
+            }
+            expanded.append(content);
+            mounted = true;
+            loadText();
+          }
+        };
+        expanded.addEventListener("toggle", () => {
+          const ids = new Set(state.expandedCaptures ?? []);
+          if (expanded.open) ids.add(receipt.evidenceId);
+          else ids.delete(receipt.evidenceId);
+          state.expandedCaptures = [...ids];
+          mount();
+        });
+        mount();
+        row.append(expanded);
+        return row;
       }
+      if (textSummary) { copy.append(textSummary); loadText(); }
       const thumbnail = element("div", "component-pack-thumbnail");
       thumbnail.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
       const actions = element("div", "component-pack-queue-actions");
       if (options.onReviewEvidence) {
         if (groupPending && acceptButton) actions.append(acceptButton);
         if (receipt.review !== "rejected") {
-          actions.append(button("Reject", () => { void options.onReviewEvidence!(receipt.evidenceId, "reject"); },
-            "component-pack-link"));
+          const reject = button("Reject", () => { void options.onReviewEvidence!(receipt.evidenceId, "reject"); },
+            "component-pack-link");
+          reject.dataset.componentPackFocus = `capture-reject-${receipt.evidenceId}`;
+          actions.append(reject);
         }
       }
       row.append(badge(label, tone), copy, thumbnail, actions);
-      list.append(row);
+      return row;
+    };
+    for (const receipt of pending) list.append(renderCapture(receipt));
+    if (pending.length) page.append(list);
+    if (history.length) {
+      const historyDetails = element("details", "component-pack-capture-history");
+      const summary = element("summary", "", `Reviewed captures (${history.length})`);
+      summary.dataset.componentPackFocus = "capture-history";
+      historyDetails.open = state.captureHistoryOpen ?? false;
+      historyDetails.addEventListener("toggle", () => { state.captureHistoryOpen = historyDetails.open; });
+      historyDetails.append(summary);
+      const statuses = [
+        ["auto-masked", "Auto-masked"],
+        ["reviewed", "Accepted"],
+        ["rejected", "Rejected"],
+      ] as const;
+      const counts = statuses.map(([status, label]) => {
+        const count = history.filter((receipt) => receipt.review === status).length;
+        return count ? `${count} ${label.toLowerCase()}` : "";
+      }).filter(Boolean);
+      if (counts.length) historyDetails.append(element("p", "component-pack-muted", counts.join(" · ")));
+      const historyList = element("div", "component-pack-queue");
+      historyDetails.append(historyList);
+      let mounted = false;
+      const mount = () => {
+        if (mounted || !historyDetails.open) return;
+        for (const receipt of history) historyList.append(renderCapture(receipt, true));
+        mounted = true;
+      };
+      historyDetails.addEventListener("toggle", mount);
+      mount();
+      page.append(historyDetails);
     }
-    page.append(list);
+  }
+
+  if (items.length) page.append(element("h3", "", "More to resolve"), queue);
+
+  if (options.onSetStrictVisual) {
+    const settings = element("details", "component-pack-optional");
+    settings.append(element("summary", "", "Visual check settings"));
+    const row = element("div", "component-pack-heading-row");
+    row.append(element("p", "component-pack-muted", "5% pixels; 4 CSS pixels for position or size."));
+    const toggle = button(
+      (model.snapshot.strictVisual ?? true) ? "On" : "Off",
+      () => { void options.onSetStrictVisual?.(!(model.snapshot.strictVisual ?? true)); },
+      "component-pack-link component-pack-queue-action",
+    );
+    toggle.setAttribute("aria-label", "Strict visual checks");
+    toggle.setAttribute("aria-pressed", String(model.snapshot.strictVisual ?? true));
+    row.append(toggle);
+    settings.append(row);
+    page.append(settings);
   }
 
   const pagesHeading = element("div", "component-pack-section-heading");
@@ -1471,6 +1610,8 @@ export function renderComponentPackEditor(
   const render = () => {
     const active = document.activeElement as HTMLElement | null;
     const focusKey = active?.dataset.componentPackFocus;
+    const selection = active instanceof HTMLInputElement && active.type === "search"
+      ? [active.selectionStart, active.selectionEnd] : null;
     host.replaceChildren();
     const browse = button("Browse Pack", () => {
       state.navigatorOpen = !state.navigatorOpen;
@@ -1508,7 +1649,11 @@ export function renderComponentPackEditor(
     else renderCoverage(content, model, state, editorOptions, render);
     layout.append(content);
     host.append(layout);
-    if (focusKey) host.querySelector<HTMLElement>(`[data-component-pack-focus="${focusKey}"]`)?.focus();
+    if (focusKey) {
+      const target = host.querySelector<HTMLElement>(`[data-component-pack-focus="${focusKey}"]`);
+      target?.focus();
+      if (target instanceof HTMLInputElement && selection) target.setSelectionRange(selection[0] ?? 0, selection[1] ?? 0);
+    }
   };
   render();
   return { state, previewTarget };

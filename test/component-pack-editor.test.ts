@@ -786,7 +786,7 @@ test("Component Pack editor does not request review for auto-masked captures", (
   });
 });
 
-test("Component Pack editor exposes Reject for auto-masked agent captures", async () => {
+test("Component Pack editor discloses reviewed captures and keeps their rejection available", async () => {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -846,18 +846,27 @@ test("Component Pack editor exposes Reject for auto-masked agent captures", asyn
           },
         },
       );
-      const row = document.querySelector(".component-pack-agent-capture-row")!;
-      const rowButtons = Array.from(row.querySelectorAll("button"));
-      const buttons = rowButtons.map((b) => b.textContent?.trim() ?? "");
-      const rejectBtn = rowButtons.find((b) => b.textContent?.trim() === "Reject");
-      rejectBtn?.click();
-      const secondRow = document.querySelectorAll(".component-pack-agent-capture-row")[1]!;
-      const secondReject = Array.from(secondRow.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Reject");
-      secondReject?.click();
-      return { buttons, decisions, expectedId: first.evidenceId, secondId: second.evidenceId };
+      const buttons = Array.from(document.querySelectorAll("button")).map((button) => button.textContent?.trim());
+      const history = document.querySelector<HTMLDetailsElement>(".component-pack-capture-history")!;
+      const initiallyClosed = !history.open;
+      history.open = true;
+      const toggle = new Event("toggle");
+      history.dispatchEvent(toggle);
+      const rows = history.querySelectorAll<HTMLElement>(".component-pack-agent-capture-row");
+      const details = rows[0]!.querySelector<HTMLDetailsElement>("details")!;
+      details.open = true;
+      details.dispatchEvent(toggle);
+      const reject = details.querySelector<HTMLButtonElement>("button")!;
+      reject.click();
+      const secondDetails = rows[1]!.querySelector<HTMLDetailsElement>("details")!;
+      secondDetails.open = true;
+      secondDetails.dispatchEvent(toggle);
+      secondDetails.querySelector<HTMLButtonElement>("button")!.click();
+      return { buttons, decisions, expectedId: first.evidenceId, secondId: second.evidenceId, initiallyClosed };
     });
     assert.equal(result.buttons.includes("Accept"), false);
-    assert.equal(result.buttons.includes("Reject"), true);
+    assert.equal(result.buttons.includes("Reject"), false);
+    assert.equal(result.initiallyClosed, true);
     assert.deepEqual(result.decisions, [
       { evidenceId: result.expectedId, decision: "reject" },
       { evidenceId: result.secondId, decision: "reject" },
@@ -865,6 +874,133 @@ test("Component Pack editor exposes Reject for auto-masked agent captures", asyn
   } finally {
     await browser.close();
   }
+});
+
+test("Component Pack editor puts pending groups first and only loads images for their visible rows", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const bundle = await build({
+      stdin: { contents: `
+        export { renderComponentPackEditor } from "./src/renderer/component-pack-editor/editor.ts";
+        export { componentPackEditorFixture } from "./test/component-pack-editor-fixture.ts";
+      `, loader: "ts", resolveDir: process.cwd() },
+      bundle: true, format: "iife", globalName: "packPending", platform: "browser", target: "es2022", write: false,
+    });
+    await page.setContent("<div id='host'></div>");
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    const result = await page.evaluate(async () => {
+      const fixture = (window as unknown as { packPending: {
+        componentPackEditorFixture(): ReturnType<typeof import("./component-pack-editor-fixture.js").componentPackEditorFixture>;
+        renderComponentPackEditor: typeof import("../src/renderer/component-pack-editor/editor.js").renderComponentPackEditor;
+      } }).packPending;
+      const snapshot = fixture.componentPackEditorFixture();
+      const captures = snapshot.selectedEvidence.filter((item) => item.representation === "screenshot");
+      const target = captures[1]!;
+      target.review = "auto-masked";
+      target.autoMask = { version: 1, status: "masked", reason: null, framesChecked: 1, masks: [] };
+      target.groupId = "pending-group";
+      snapshot.selectedEvidence.push(
+        { ...target, evidenceId: "dom", groupId: "pending-group", representation: "dom", review: "pending" },
+        { ...target, evidenceId: "styles", groupId: "pending-group", representation: "styles", review: "pending" },
+      );
+      const first = captures[0]!;
+      first.review = "reviewed";
+      const decisions: Array<[string, string, boolean | undefined]> = [];
+      fixture.renderComponentPackEditor(document.querySelector<HTMLElement>("#host")!, snapshot, {
+        onDraftChat() {}, onOpenBrowser() {}, async onPreview() {}, async onRetryPreview() {},
+        async loadEvidence(evidenceId) {
+          if (evidenceId === "dom") return { mimeType: "application/json", bytes: new TextEncoder().encode('{"nodes":[{"text":"Example"}]}') };
+          if (evidenceId === "styles") return { mimeType: "application/json", bytes: new TextEncoder().encode('{"styles":[]}') };
+          return { mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) };
+        },
+        async onReviewEvidence(id, decision, textReviewed) { decisions.push([id, decision, textReviewed]); },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const rows = Array.from(document.querySelectorAll<HTMLElement>(".component-pack-agent-capture-row"));
+      const history = document.querySelector<HTMLDetailsElement>(".component-pack-capture-history")!;
+      const buttons = Array.from(rows[0]!.querySelectorAll<HTMLButtonElement>("button"));
+      buttons.find((button) => button.textContent === "Accept")!.click();
+      return {
+        pending: rows.length, first: rows[0]!.textContent, history: history.querySelectorAll(".component-pack-agent-capture-row").length,
+        next: document.querySelector(".component-pack-next")!.textContent, decisions,
+      };
+    });
+    assert.equal(result.pending, 1);
+    assert.match(result.first, /Needs review/u);
+    assert.equal(result.history, 0);
+    assert.match(result.next, /Review pending captures/u);
+    assert.deepEqual(result.decisions, [["evidence-resource-group-picker-hover-desktop", "accept", true]]);
+  } finally { await browser.close(); }
+});
+
+test("Pack acceptance stays available across real editor navigation and capture focus advances", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const bundle = await build({
+      stdin: { contents: `
+        export { mountPackCreator } from "./src/renderer/pack-creator.ts";
+        export { componentPackEditorFixture } from "./test/component-pack-editor-fixture.ts";
+      `, loader: "ts", resolveDir: process.cwd() },
+      bundle: true, format: "iife", globalName: "packIntegration", platform: "browser", target: "es2022", write: false,
+    });
+    await page.setContent("<main id='host'></main>");
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    const result = await page.evaluate(async () => {
+      const fixture = (window as unknown as { packIntegration: {
+        componentPackEditorFixture(): ReturnType<typeof import("./component-pack-editor-fixture.js").componentPackEditorFixture>;
+        mountPackCreator: typeof import("../src/renderer/pack-creator.js").mountPackCreator;
+      } }).packIntegration;
+      const snapshot = fixture.componentPackEditorFixture();
+      snapshot.selectedEvidence[0]!.review = "pending";
+      snapshot.selectedEvidence[1]!.review = "pending";
+      const api = new Proxy({
+        getPackWorkspace: async () => snapshot,
+        getPackIconCollection: async () => null,
+        listPackWorkspaces: async () => [],
+        listPackIconCollectionDrafts: async () => [],
+        listAcceptedPacks: async () => [],
+        listPackEvidence: async () => [],
+        getPackPreviewSettings: async () => ({ schemaVersion: 1, mode: "isolated", revision: 0,
+          capability: { state: "unsupported", reason: "fixture" }, effectiveMode: null }),
+        packWorkspace: { owner: async () => ({ workspaceId: snapshot.workspaceId, revision: snapshot.revision }) },
+        onPackWorkspaceChanged: () => () => undefined,
+        onPackIconCollectionChanged: () => () => undefined,
+        onPackPreviewSettingsChanged: () => () => undefined,
+        setPackPreviewLayout: async () => undefined,
+        readPackEvidence: async () => ({ mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) }),
+        decidePackAgentEvidence: async () => snapshot,
+      }, { get: (target, key) => Reflect.get(target, key) ?? (async () => null) });
+      const host = document.querySelector<HTMLElement>("#host")!;
+      const mounted = fixture.mountPackCreator(host, {
+        api: api as unknown as Parameters<typeof fixture.mountPackCreator>[1]["api"],
+        getCopilotState: () => ({ state: "ready", ready: true, message: "", models: [], selectedModelId: "model" }),
+        refreshCopilot: async () => undefined, getDemoTarget: () => null, addPackToDemo: async () => undefined,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const review = () => Array.from(host.querySelectorAll<HTMLButtonElement>("button")).filter((button) =>
+        button.textContent?.trim() === "Review Pack acceptance").length;
+      const navigation = (name: string) => Array.from(host.querySelectorAll<HTMLButtonElement>("button"))
+        .find((button) => button.textContent?.trim() === name)!.click();
+      const initial = review();
+      navigation("Coverage");
+      const coverage = review();
+      navigation("Overview");
+      const overview = review();
+      const first = host.querySelector<HTMLElement>("[data-component-pack-focus^='capture-reject-']")!;
+      first.focus();
+      first.click();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const focus = (document.activeElement as HTMLElement)?.dataset.componentPackFocus;
+      mounted();
+      return { initial, coverage, overview, focus };
+    });
+    assert.deepEqual(result, { initial: 1, coverage: 1, overview: 1,
+      focus: "capture-reject-evidence-resource-group-picker-default-desktop" });
+  } finally { await browser.close(); }
 });
 
 test("Component Pack coverage groups missing work and uses display names", () => {

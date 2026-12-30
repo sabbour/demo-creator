@@ -217,6 +217,80 @@
   line-height: var(--lineHeightSubtitle2);
 }
 
+.component-pack-next {
+  display: grid;
+  gap: var(--size40);
+  margin: var(--size160) 0 var(--size240);
+  padding: var(--size120) 0;
+  border-block: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-next h3 {
+  margin: 0;
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBody);
+  font-weight: 600;
+}
+
+.component-pack-next strong {
+  font-size: var(--fontSizeSubtitle);
+  line-height: var(--lineHeightSubtitle);
+}
+
+.component-pack-next p {
+  margin: 0;
+  max-width: 65ch;
+}
+
+.component-pack-next .component-pack-button {
+  justify-self: start;
+  margin-top: var(--size40);
+}
+
+.component-pack-capture-history,
+.component-pack-optional {
+  margin-block: var(--size160) var(--size240);
+}
+
+.component-pack-capture-history > summary,
+.component-pack-optional > summary,
+.component-pack-capture-details > summary {
+  min-height: 32px;
+  align-content: center;
+  color: var(--colorBrandForeground1);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.component-pack-capture-history > p {
+  margin: var(--size40) 0 var(--size80);
+}
+
+.component-pack-capture-details {
+  grid-column: 2 / -1;
+  min-width: 0;
+}
+
+.component-pack-capture-content {
+  display: grid;
+  gap: var(--size80);
+  justify-items: start;
+  padding-top: var(--size80);
+}
+
+.component-pack-capture-content .component-pack-evidence-frame {
+  width: min(100%, 560px);
+  min-height: 0;
+}
+
+.component-pack-capture-history .component-pack-agent-capture-row {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.component-pack-capture-history .component-pack-capture-details {
+  grid-column: 1;
+}
+
 .component-pack-heading-row,
 .component-pack-section-heading,
 .component-pack-detail-heading,
@@ -782,6 +856,20 @@
   .component-pack-design-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
+  .component-pack-agent-capture-row {
+    grid-template-columns: minmax(0, 1fr) minmax(72px, 120px);
+  }
+
+  .component-pack-agent-capture-row > .component-pack-badge {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+
+  .component-pack-agent-capture-row > .component-pack-queue-actions {
+    grid-column: 1 / -1;
+    justify-self: end;
+  }
 }
 
 @container component-pack-canvas (max-width: 560px) {
@@ -853,8 +941,21 @@
     flex: 0 1 120px;
   }
 
+  .component-pack-agent-capture-row > .component-pack-queue-copy {
+    flex: 1 1 160px;
+  }
+
+  .component-pack-agent-capture-row > .component-pack-queue-actions {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+
   .component-pack-queue-actions {
     margin-left: auto;
+  }
+
+  .component-pack-capture-history .component-pack-queue-copy {
+    flex-basis: 100%;
   }
 }
 
