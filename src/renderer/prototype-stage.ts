@@ -14,6 +14,7 @@ interface PrototypeStageHostOptions {
   onReady?: (snapshot: PrototypeStageSnapshotV1) => void;
   onClose?: (reason: string) => void;
   onSnapshot?: (snapshot: PrototypeStageSnapshotV1) => void;
+  onNavigationBlocked?: () => void;
 }
 
 const frames = new WeakMap<HTMLIFrameElement, PrototypeStageHost>();
@@ -53,6 +54,7 @@ export function createPrototypeStageHost(
     observer.disconnect();
     window.removeEventListener("pagehide", pagehide);
     frame.removeEventListener("load", hello);
+    frame.removeEventListener("prototype-stage-navigation-blocked", navigationBlocked);
     if (sent) {
       try { channel.port1.postMessage({ type: "close", instanceId }); } catch { /* The frame already closed. */ }
     }
@@ -69,6 +71,7 @@ export function createPrototypeStageHost(
     options.onClose?.(reason);
   };
   const pagehide = () => close("The Prototype preview closed with the window.");
+  const navigationBlocked = () => options.onNavigationBlocked?.();
   const request = (message: "getSnapshot" | "dispatch", action?: PrototypeStageDispatchV1): Promise<PrototypeStageSnapshotV1> => {
     if (closed) return Promise.reject(new Error("The Prototype preview is closed."));
     if (!state) return Promise.reject(new Error("The Prototype preview is not ready."));
@@ -150,6 +153,7 @@ export function createPrototypeStageHost(
   instances.set(instanceId, host);
   window.addEventListener("pagehide", pagehide);
   frame.addEventListener("load", hello);
+  frame.addEventListener("prototype-stage-navigation-blocked", navigationBlocked);
   if (frame.contentWindow && frame.src) {
     // The frame may already be loaded when an existing review is connected.
     if (frame.contentDocument?.readyState === "complete") hello();

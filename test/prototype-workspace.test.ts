@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { PrototypeWorkspace } from "../src/main/prototype-workspace.js";
 import { makeTestDirectory } from "./helpers.js";
+import { stageFixtureManifest, stageFixturePack, stageFixtureSource } from "./prototype-stage-fixture.js";
 
 function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -97,7 +98,7 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
     },
     {
       path: "consumer/resource-list.tsx",
-      bytes: new TextEncoder().encode("export function ResourceList(){ return null; }"),
+      bytes: new TextEncoder().encode(stageFixturePack),
     },
     {
       path: "consumer/examples/resource-list.tsx",
@@ -119,14 +120,9 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
   const candidate = JSON.stringify({
     files: [{
       path: "src/App.tsx",
-      content: [
-        'import React, { useState } from "react";',
-        "export default function App() {",
-        '  const [items, setItems] = useState(["Northwind", "Contoso"]);',
-        '  return <main style={{ padding: 24 }}><h1>Resource list</h1><button onClick={() => setItems([...items, "Fabrikam"])}>Add resource</button><ul>{items.map(item => <li key={item}>{item}</li>)}</ul></main>;',
-        "}",
-      ].join("\n"),
+      content: stageFixtureSource,
     }],
+    manifest: stageFixtureManifest,
     basePackId: pin.packId,
     compositions: [{
       packId: pin.packId,
@@ -190,8 +186,10 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
     true,
     JSON.stringify(review.candidate?.checks),
   );
-  assert.match(review.candidate!.previewHtml, /Resource list/u);
+  assert.match(review.candidate!.previewHtml, /Resources/u);
   assert.match(review.candidate!.previewHtml, /Content-Security-Policy/u);
+  assert.deepEqual(review.candidate!.manifest, stageFixtureManifest);
+  assert.match(review.candidate!.previewHtml, /data-prototype-target/u);
 
   version = hash("project-v2");
   await assert.rejects(
@@ -388,6 +386,8 @@ test("Prototype refresh builds a candidate from an idle native child response", 
   const refreshed = await workspace.refresh(created.prototypes[0]!.id);
   assert.equal(refreshed.prototypes[0]!.task?.status, "done");
   assert.match(refreshed.prototypes[0]!.candidate!.previewHtml, /Idle result/u);
+  assert.equal(refreshed.prototypes[0]!.candidate!.manifest, undefined);
+  assert.doesNotMatch(refreshed.prototypes[0]!.candidate!.previewHtml, /demo-creator:prototype-stage/u);
 });
 
 test("Prototype refresh keeps an idle question as needs input", async (t) => {

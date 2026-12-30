@@ -1526,11 +1526,11 @@ export function registerPackPreviewScheme(protocol: {
     supportFetchAPI: boolean;
     corsEnabled: boolean;
   } }>): void;
-}): void {
-  protocol.registerSchemesAsPrivileged([{
-    scheme: packPreviewScheme,
+}, additionalSchemes: readonly string[] = []): void {
+  protocol.registerSchemesAsPrivileged([packPreviewScheme, ...additionalSchemes].map((scheme) => ({
+    scheme,
     privileges: { standard: true, secure: true, supportFetchAPI: false, corsEnabled: false },
-  }]);
+  })));
 }
 
 function resourceUrl(scopeId: string, resourcePath: string): string {

@@ -21355,6 +21355,7 @@ function renderProjectPrototypes(): HTMLElement {
           onReady: (snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ready · ${snapshot.activeScreenId}`; },
           onSnapshot: (snapshot) => { update(snapshot.activeScreenId); status.textContent = `Interactive review: ${snapshot.activeScreenId}`; },
           onClose: (reason) => { dispatch.disabled = true; status.textContent = `Interactive review: ${reason}`; },
+          onNavigationBlocked: () => { status.textContent = "Interactive review: Prototype preview navigation was blocked."; },
         });
         update(currentScreen);
         action.addEventListener("change", () => {
