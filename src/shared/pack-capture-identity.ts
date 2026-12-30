@@ -11,6 +11,7 @@ export const packCaptureResourceSchema = z.strictObject({ url: packTextSchema, h
 const captureTupleSchema = z.strictObject({
   groupId: packIdSchema, documentUrl: packTextSchema, documentHash: packHashSchema.nullable(),
   resources: z.array(packCaptureResourceSchema).max(4096), missingResources: z.boolean().optional(),
+  obsolete: z.boolean().optional(),
 });
 export type PackCaptureTuple = z.infer<typeof captureTupleSchema>;
 export const packCaptureSessionSchema = z.strictObject({
@@ -48,11 +49,12 @@ function ordinal(left: string, right: string): number {
 }
 
 export function captureIdentityGap(session: PackCaptureSession): string | null {
-  if (!session.tuples.length) return "Build not recorded.";
+  const tuples = activeCaptureTuples(session);
+  if (!tuples.length) return "Build not recorded.";
   const documents = new Map<string, string | null>();
   const resourceLists = new Map<string, string>();
   const resources = new Map<string, string>();
-  for (const tuple of session.tuples) {
+  for (const tuple of tuples) {
     if (!tuple.documentHash) return "Build not recorded: a navigation response body is missing.";
     if (tuple.missingResources) return "Build not recorded: a resource response body is missing.";
     if (sanitizedCaptureUrl(tuple.documentUrl) !== tuple.documentUrl ||
@@ -81,16 +83,21 @@ export function captureIdentityGap(session: PackCaptureSession): string | null {
 
 export function captureIdentityDigest(session: PackCaptureSession, sha256: (bytes: Uint8Array) => string): string | null {
   if (captureIdentityGap(session)) return null;
-  const tuples = [...session.tuples].sort((a, b) =>
+  const tuples = activeCaptureTuples(session).sort((a, b) =>
     ordinal(JSON.stringify(a), JSON.stringify(b)));
   return sha256(new TextEncoder().encode(JSON.stringify([session.origin, tuples])));
+}
+
+export function activeCaptureTuples(session: PackCaptureSession): PackCaptureTuple[] {
+  return session.tuples.filter((tuple) => !tuple.obsolete);
 }
 
 export function captureIdentityGroupsMatch(
   session: PackCaptureSession, groupIds: readonly string[], sha256: (bytes: Uint8Array) => string,
 ): boolean {
+  const tuples = activeCaptureTuples(session);
   return session.frozen && session.digest !== null && captureIdentityDigest(session, sha256) === session.digest &&
-    new Set(session.tuples.map((tuple) => tuple.groupId)).size === session.tuples.length &&
-    groupIds.every((id) => session.tuples.filter((tuple) => tuple.groupId === id).length === 1);
+    new Set(tuples.map((tuple) => tuple.groupId)).size === tuples.length &&
+    groupIds.every((id) => tuples.filter((tuple) => tuple.groupId === id).length === 1);
 }
 

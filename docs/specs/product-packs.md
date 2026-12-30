@@ -864,6 +864,9 @@ different document hashes or resource lists for the same sanitized document
 URL, or different resource hashes for the same sanitized resource URL
 anywhere in the session. Require one session ID and digest for all selected
 groups. Do not mix release IDs with fingerprints or combine sessions.
+Keep a rejected group's tuple in the draft as obsolete. Exclude it from
+conflict checks and from the fingerprint. Rejecting a group after the freeze
+reopens collection and clears results tied to the old fingerprint.
 
 Adding a capture after the freeze reopens collection under the same session
 ID and adds a tuple. The new group ID changes the inventory even if the

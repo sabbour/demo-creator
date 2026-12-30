@@ -1841,6 +1841,18 @@ test("capture sessions freeze, bind exact groups, persist and invalidate a prior
       store,
     }, draft);
     assert.equal(reopened.currentSnapshot().captureSession?.frozen, true);
+    const rejection = new PackCreatorService(frozen, {
+      model: { isModelAvailable: () => true, generatePackCandidate: async () => null },
+      evidenceReader: { read: async () => ({ mimeType: "image/png", bytes: evidenceBytes() }) },
+      store,
+    }, draft);
+    const afterFrozenRejection = rejection.setDraftEvidenceReview("evidence-two", "rejected",
+      makeBinding(rejection.currentSnapshot()));
+    assert.equal(afterFrozenRejection.captureSession?.frozen, false);
+    assert.equal(afterFrozenRejection.captureSession?.changed, true);
+    assert.equal(afterFrozenRejection.captureSession?.digest, null);
+    assert.ok(afterFrozenRejection.selectedEvidence.every((item) => !item.captureIdentity));
+    assert.ok(afterFrozenRejection.findings.some((item) => item.message === packCaptureIdentityMessage));
     reopened.recordCaptureIdentity("evidence-three", captureIdentityTuple("evidence-three", {
       documentUrl: url, documentHash: sha256(evidenceBytes("document")),
       resources: [{ url: `${origin}/app.js`, hash: sha256(evidenceBytes("script")) }],
@@ -1853,6 +1865,42 @@ test("capture sessions freeze, bind exact groups, persist and invalidate a prior
     assert.equal(changed.consumerCheck, null);
     assert.ok(changed.findings.some((item) => item.message === packCaptureIdentityMessage));
     assert.ok(changed.selectedEvidence.every((item) => !item.captureIdentity));
+    const conflicted = captureIdentityTuple("evidence-three", {
+      documentUrl: url, documentHash: sha256(evidenceBytes("different document")),
+      resources: [],
+    });
+    const conflictService = new PackCreatorService({
+      ...frozen, candidate: null, selectedEvidence: frozen.selectedEvidence.map((item) => {
+        const { captureIdentity: _identity, ...rest } = item;
+        return rest;
+      }), captureSession: { ...frozen.captureSession!, frozen: false, digest: null,
+        tuples: [frozen.captureSession!.tuples[0]!, conflicted!] },
+    }, {
+      model: { isModelAvailable: () => true, generatePackCandidate: async () => null },
+      evidenceReader: { read: async () => ({ mimeType: "image/png", bytes: evidenceBytes() }) },
+      store,
+    });
+    const old = group("evidence-three");
+    for (const receipt of old) conflictService.attachDraftEvidence(receipt, {
+      bytes: evidenceBytes("Selected evidence only."), mimeType: "image/png",
+    }, makeBinding(conflictService.currentSnapshot()));
+    const rejected = conflictService.setDraftEvidenceReview("evidence-three", "rejected",
+      makeBinding(conflictService.currentSnapshot()));
+    assert.equal(rejected.captureSession?.tuples.find((item) => item.groupId === "evidence-three")?.obsolete, true);
+    assert.equal(captureIdentityDigest(rejected.captureSession!, sha256),
+      captureIdentityDigest({ ...rejected.captureSession!, tuples: [rejected.captureSession!.tuples[0]!] }, sha256));
+    assert.equal(rejected.captureSession?.sessionId, frozen.captureSession?.sessionId);
+    assert.ok(rejected.selectedEvidence.filter((item) => item.groupId === "evidence-three")
+      .every((item) => item.review === "rejected" && !item.captureIdentity));
+    const replacement = "evidence-replacement";
+    for (const receipt of group(replacement)) conflictService.attachDraftEvidence(receipt, {
+      bytes: evidenceBytes("Selected evidence only."), mimeType: "image/png",
+    }, makeBinding(conflictService.currentSnapshot()));
+    conflictService.recordCaptureIdentity(replacement, captureIdentityTuple(replacement, {
+      documentUrl: url, documentHash: sha256(evidenceBytes("document")),
+      resources: [{ url: `${origin}/app.js`, hash: sha256(evidenceBytes("script")) }],
+    }), url);
+    assert.ok(captureIdentityDigest(conflictService.currentSnapshot().captureSession!, sha256));
   await reopened.saveDraft(makeBinding(changed));
   const invalidated = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(invalidated?.snapshot.captureSession?.frozen, false);

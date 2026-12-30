@@ -114,7 +114,7 @@ import {
   type PackConsumerSmokeAdapter,
 } from "./pack-consumer-smoke-test.js";
 import { packConsumerManifestSchemaV2 } from "../shared/pack-consumer.js";
-import { captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, sanitizedCaptureUrl,
+import { activeCaptureTuples, captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, sanitizedCaptureUrl,
   packCaptureIdentityMessage, type PackCaptureTuple, type PackCaptureSession } from "../shared/pack-capture-identity.js";
 import {
   isPackPatternTextPositionDifference,
@@ -413,9 +413,9 @@ function productBuildFromEvidence(
       !captureIdentityGap(session) &&
       productReceipts.every((receipt) => {
         const groupId = receipt.groupId ?? receipt.evidenceId;
-        return session.tuples.filter((tuple) => tuple.groupId === groupId).length === 1;
+        return activeCaptureTuples(session).filter((tuple) => tuple.groupId === groupId).length === 1;
       }) &&
-      new Set(session.tuples.map((tuple) => tuple.groupId)).size === session.tuples.length &&
+      new Set(activeCaptureTuples(session).map((tuple) => tuple.groupId)).size === activeCaptureTuples(session).length &&
       builds.every((build) => !build || build === "Product build not recorded.") &&
       origins.length && origins.every((origin) => origin === session.origin)) {
       return { status: "captured", value: identity.digest, kind: "fingerprint", sessionId: identity.sessionId };
@@ -1183,7 +1183,6 @@ export class PackCreatorService {
       const productBuild = productBuildFromEvidence(manifest.references, this.snapshot.captureSession);
       if (JSON.stringify(productBuild) !== JSON.stringify(manifest.productBuild)) {
         this.draftPackage = finishDraftPackage({ ...manifest, productBuild }, initialDraftPackage.files, this.sha256);
-
       }
     }
   }
@@ -1233,6 +1232,24 @@ export class PackCreatorService {
     });
   }
 
+  private retireCaptureIdentity(groupId: string): PackCaptureSession | undefined {
+    const previous = this.snapshot.captureSession;
+    if (!previous?.tuples.some((tuple) => tuple.groupId === groupId && !tuple.obsolete)) return previous;
+    const session = { ...previous, tuples: previous.tuples.map((tuple) =>
+      tuple.groupId === groupId ? { ...tuple, obsolete: true } : tuple),
+      frozen: false, digest: null, ...(previous.frozen ? { changed: true } : {}) };
+    if (previous.frozen) {
+      this.validationFingerprint = null;
+      this.lastValidationBinding = null;
+      for (const [id, item] of this.evidenceMaterials) {
+        if (!item.receipt.captureIdentity) continue;
+        const { captureIdentity: _identity, ...receipt } = item.receipt;
+        this.evidenceMaterials.set(id, { ...item, receipt });
+      }
+    }
+    return session;
+  }
+
   private freezeCaptureIdentity(): void {
     const session = this.snapshot.captureSession;
     if (!session) return;
@@ -1251,7 +1268,7 @@ export class PackCreatorService {
       receipt.productBuild !== "Product build not recorded.");
     const bind = <T extends CaptureReference>(receipt: T): T => {
       const groupId = receipt.groupId ?? receipt.evidenceId;
-      if (!digest || siteBuilds.length || !session.tuples.some((tuple) => tuple.groupId === groupId) ||
+      if (!digest || siteBuilds.length || !activeCaptureTuples(session).some((tuple) => tuple.groupId === groupId) ||
           !["screenshot", "dom", "styles"].includes(receipt.representation)) return receipt;
       const identity = { sessionId: session.sessionId, digest };
       const prepared = this.evidenceMaterials.get(receipt.evidenceId);
@@ -1421,6 +1438,7 @@ export class PackCreatorService {
       throw new PackCreatorError("required-evidence", "This Pack capture cannot take that review decision.");
     }
     const groupKey = current.groupId ?? current.evidenceId;
+    const captureSession = review === "rejected" ? this.retireCaptureIdentity(groupKey) : this.snapshot.captureSession;
     const targetIds = new Set<string>([evidenceId]);
     if (review === "rejected" || options?.groupTextReviewed) {
       for (const item of this.snapshot.selectedEvidence) {
@@ -1439,10 +1457,17 @@ export class PackCreatorService {
       }
     }
     const selectedEvidence = this.snapshot.selectedEvidence.map((item) => {
-      if (!targetIds.has(item.evidenceId)) return item;
+      if (!targetIds.has(item.evidenceId)) {
+        if (captureSession?.frozen !== false || !item.captureIdentity) return item;
+        const { captureIdentity: _identity, ...rest } = item;
+        return rest;
+      }
       if (item.review === "rejected") return item;
       const itemPrepared = this.evidenceMaterials.get(item.evidenceId) ?? evidenceMaterial(item);
-      const nextReceipt = packEvidenceReceiptSchemaV1.parse({ ...item, review });
+      const { captureIdentity, ...rest } = item;
+      const nextReceipt = packEvidenceReceiptSchemaV1.parse({
+        ...rest, ...(captureSession?.frozen && captureIdentity ? { captureIdentity } : {}), review,
+      });
       this.evidenceMaterials.set(item.evidenceId, { ...itemPrepared, receipt: nextReceipt });
       this.changedEvidence.add(item.evidenceId);
       return nextReceipt;
@@ -1471,13 +1496,17 @@ export class PackCreatorService {
         nextCandidate.revision,
         this.evidenceMaterials,
         this.sha256,
-        this.snapshot.captureSession,
+        captureSession,
       );
     }
     this.setSnapshot({
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
       selectedEvidence,
+      ...(captureSession ? { captureSession } : {}),
+      ...(captureSession && !captureSession.frozen && this.snapshot.captureSession?.frozen ? {
+        consumerCheck: null, build: null, findings: [finding("stale-identity", packCaptureIdentityMessage)],
+      } : {}),
       ...(review === "rejected" && this.snapshot.plan ? {
         plan: {
           ...this.snapshot.plan,
@@ -1518,8 +1547,8 @@ export class PackCreatorService {
         build: null,
         preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       } : {}),
-      fidelity,
-      patternFidelity,
+      fidelity: captureSession && !captureSession.frozen && this.snapshot.captureSession?.frozen ? [] : fidelity,
+      patternFidelity: captureSession && !captureSession.frozen && this.snapshot.captureSession?.frozen ? [] : patternFidelity,
     });
     return this.currentSnapshot();
   }
@@ -1992,7 +2021,7 @@ export class PackCreatorService {
     if (session?.frozen && session.digest && !hasSiteBuild) {
       for (const [index, receipt] of receipts.entries()) {
         const groupId = receipt.groupId ?? receipt.evidenceId;
-        if (!session.tuples.some((tuple) => tuple.groupId === groupId) ||
+        if (!activeCaptureTuples(session).some((tuple) => tuple.groupId === groupId) ||
             !["screenshot", "dom", "styles"].includes(receipt.representation)) continue;
         receipts[index] = { ...receipt, captureIdentity: { sessionId: session.sessionId, digest: session.digest } };
         const prepared = this.evidenceMaterials.get(receipt.evidenceId);
