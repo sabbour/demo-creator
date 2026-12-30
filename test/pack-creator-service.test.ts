@@ -127,6 +127,79 @@ function createService(options: {
   };
 }
 
+test("visual option keeps missing and stale fidelity cases blocked", async () => {
+  const workspace = makeWorkspace();
+  const { service } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  const stale = {
+    componentId: generated.candidate!.output.components[0]!.componentId,
+    evidenceId: generated.selectedEvidence[0]!.evidenceId,
+    profileId: generated.candidate!.output.compatibility.renderProfiles[0]!.profileId,
+    stateId: generated.candidate!.output.components[0]!.supportedStates[0]!.stateId,
+    status: "matched" as const,
+    threshold: 0.05,
+    differingPixelRatio: 0,
+    differingPixels: 0,
+    comparedPixels: 1,
+    maskedPixelRatio: 0,
+    dimensionDelta: { width: 0, height: 0 },
+    evidencePaths: [],
+    reason: null,
+    comparedAt: "2026-01-01T00:00:00.000Z",
+    inputKey: "stale",
+  };
+  (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...generated,
+    fidelity: [stale],
+  };
+
+  const changed = service.setStrictVisual(makeBinding(generated), false);
+  assert.equal(changed.strictVisual, false);
+  assert.equal(changed.fidelity?.[0]?.status, "evidence-missing");
+  assert.equal(changed.fidelity?.[0]?.inputKey, "stale");
+  const draft = (service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
+  const fidelity = draft.manifest.validation.find((record) => record.check === "fidelity");
+  assert.equal(fidelity?.status, "blocked");
+});
+
+test("legacy component failures need structured text evidence before becoming warnings", async () => {
+  const workspace = makeWorkspace();
+  const { service } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  const component = generated.candidate!.output.components[0]!;
+  const result = {
+    componentId: component.componentId,
+    evidenceId: generated.selectedEvidence[0]!.evidenceId,
+    profileId: generated.candidate!.output.compatibility.renderProfiles[0]!.profileId,
+    stateId: component.supportedStates[0]!.stateId,
+    status: "differences-found" as const,
+    threshold: 0.05,
+    differingPixelRatio: 0.08,
+    differingPixels: 8,
+    comparedPixels: 100,
+    maskedPixelRatio: 0,
+    dimensionDelta: { width: 0, height: 0 },
+    evidencePaths: [],
+    reason: "The text check found 1 difference: missing Name.",
+    comparedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const keyed = { ...result, inputKey: componentFidelityInputKey(generated, result) };
+  (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...generated, fidelity: [keyed],
+  };
+  const changed = service.setStrictVisual(makeBinding(generated), false);
+  assert.equal(changed.fidelity?.[0]?.status, "evidence-missing");
+  (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...changed, fidelity: [{ ...keyed, textDifferences: [] }],
+  };
+  const strict = service.setStrictVisual(makeBinding(changed), true);
+  assert.equal(strict.fidelity?.[0]?.status, "differences-found");
+  const relaxed = service.setStrictVisual(makeBinding(strict), false);
+  assert.equal(relaxed.fidelity?.[0]?.status, "warning");
+});
+
 test("consumer smoke render identifies the synthetic component as missing evidence", async () => {
   const workspace = makeWorkspace();
   const { service, saved } = createService({

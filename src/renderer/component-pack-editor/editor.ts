@@ -25,6 +25,7 @@ export interface ComponentPackEditorOptions {
   onDraftChat(text: string): void;
   listDependencies?(query: string): Promise<PackDependencyChoiceV1[]>;
   onSetDependencies?(dependencies: PackDependencyPinV1[]): Promise<void>;
+  onSetStrictVisual?(strictVisual: boolean): Promise<void>;
   getReferences?(): Array<{ referenceId: string; url: string }>;
   onOpenReference?(referenceId: string): void;
   onOpenReferences?(): void;
@@ -627,6 +628,29 @@ function renderOverview(
     render();
   }));
   page.append(headingRow);
+
+  const settings = element("section", "component-pack-queue");
+  const settingsCopy = element("div", "component-pack-queue-copy");
+  settingsCopy.append(
+    element("strong", "", "Strict visual checks"),
+    element(
+      "span",
+      "component-pack-muted",
+      "5% pixels; 4 CSS pixels for position or size.",
+    ),
+  );
+  const toggle = button(
+    (model.snapshot.strictVisual ?? true) ? "On" : "Off",
+    () => { void options.onSetStrictVisual?.(!(model.snapshot.strictVisual ?? true)); },
+    "component-pack-link component-pack-queue-action",
+  );
+  toggle.disabled = !options.onSetStrictVisual;
+  toggle.setAttribute("aria-label", "Strict visual checks");
+  toggle.setAttribute("aria-pressed", String(model.snapshot.strictVisual ?? true));
+  const setting = element("div", "component-pack-queue-row");
+  setting.append(settingsCopy, toggle);
+  settings.append(setting);
+  page.append(element("h3", "", "Visual checks"), settings);
 
   const measured = model.coverage.design.filter((item) => item.count > 0).length;
   const pageExamples = model.patterns.reduce((total, pattern) => total + pattern.evidence.length, 0);
@@ -1329,6 +1353,20 @@ function renderCoverage(
     }
     page.append(section);
   }
+  if (coverage.fidelityWarnings.length) {
+    const section = element("section", "component-pack-coverage-group");
+    section.append(
+      element("h3", "", "Visual warnings"),
+      element("p", "component-pack-muted", "These results do not block completion."),
+    );
+    for (const result of coverage.fidelityWarnings) {
+      const label = "componentId" in result ? result.componentId : result.patternId;
+      const score = result.differingPixelRatio === null ? "No pixel score"
+        : `${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
+      section.append(element("div", "component-pack-coverage-gap", `${label}: ${score}.`));
+    }
+    page.append(section);
+  }
   if (coverage.optionalGaps.length) {
     const section = element("details", "component-pack-coverage-group");
     section.append(element("summary", "", `Show ${coverage.optionalGaps.length} optional breadth items`));
@@ -1390,6 +1428,7 @@ export function coverageNextAction(
   if (coverage.residualGaps.length) {
     return "Review the remaining differences after comparison.";
   }
+  if (coverage.fidelityWarnings.length) return "Review the visual warnings before accepting the Pack.";
   return buildSucceeded
     ? "Review the completed Pack."
     : "Build the Pack preview.";

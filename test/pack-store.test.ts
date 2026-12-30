@@ -1025,12 +1025,29 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
       maskedPixelRatio: 0,
       dimensionDelta: { width: 0, height: 0 },
       gap: "The text check found 1 difference: \"Name\" is missing.",
+      textDifferences: [{ text: "Name", property: "missing", source: "Name", preview: null }],
       overlayPng: null,
     },
   });
   await service.saveDraft(makeBinding(textFailed));
   assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.fidelity?.[0]?.status,
     "differences-found", "a text-check failure within the pixel limit is saved");
+  const position = await service.recordFidelityComparison(makeBinding(textFailed), {
+    evidenceId: receipt.evidenceId,
+    componentId: "overview",
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array(png),
+    comparison: {
+      status: "differences-found", threshold: 0.05, colorThreshold: 0.1, width: 1, height: 1,
+      comparedPixels: 100, differingPixels: 2, differingPixelRatio: 0.02, maskedPixels: 0,
+      maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
+      textDifferences: [{ text: "Name", property: "position", source: "1,2", preview: "6,2" }],
+    },
+  });
+  await service.saveDraft(makeBinding(position));
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.fidelity?.[0]?.status,
+    "differences-found", "a strict position failure within the pixel limit is saved");
 });
 
 test("reopening a saved screenshot capture restores its source receipt and packaged bytes", async () => {

@@ -46,10 +46,13 @@ to restate it in Pack Chat:
   required. Capture dynamic or sensitive content through the host's automatic
   masking path.
 - Build the Pack and compare every captured case. Apply the host's shared
-  fidelity policy. Repair a material failure once and run one confirmation
-  pass. Stop when the policy and the separate structure, content, token,
-  icon, and behavior checks pass. The differing-pixel result must be below 1%.
-  Do not improve a passing pixel score.
+  fidelity policy. Strict visual checks default to on for each Pack; only
+  the author can turn them off in the editor. The limits are 5% differing
+  pixels and 4 CSS pixels for position or size; the boundaries pass.
+  With strict checks off, over-limit visual results are warnings, not matches.
+  Do not repair a warning alone. Repair blocking failures once and run one
+  confirmation pass. Structure, content, tokens, icons, controls, and missing
+  evidence still block completion.
 - Report every state and profile result as a percentage. Do not collapse the
   matrix into one unqualified result.
 - Treat every Component Pack as input for the next-stage prototype-building

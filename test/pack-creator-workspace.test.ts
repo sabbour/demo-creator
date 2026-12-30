@@ -2618,10 +2618,54 @@ test("reviewing evidence clears stale component and pattern fidelity", async () 
   );
   assert.equal(compared.fidelity?.length, 1);
   assert.equal(compared.patternFidelity?.length, 1);
+  const relaxed = service.setStrictVisual(makeBinding(compared), false);
+  const visual = await service.recordPatternFidelityComparison(makeBinding(relaxed), {
+    patternId: "overview-pattern",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array([1, 2, 3]),
+    comparison: { ...comparison, status: "differences-found", differingPixelRatio: 0.08, differingPixels: 8 },
+    status: "differences-found",
+    structureDifferences: [],
+  });
+  assert.equal(visual.patternFidelity?.[0]?.status, "warning");
+  assert.deepEqual(visual.patternFidelity?.[0]?.dimensionDelta, { width: 0, height: 0 });
+  assert.equal(visual.patternFidelity?.[0]?.fidelityPolicy?.strictVisual, false);
+  const draft = (service as unknown as { draftPackage: { manifest: {
+    validation: Array<{ check: string; status: string }>;
+  } } }).draftPackage;
+  assert.equal(draft.manifest.validation.find((item) => item.check === "fidelity")?.status, "passing");
+  const strict = service.setStrictVisual(makeBinding(visual), true);
+  assert.equal(strict.patternFidelity?.[0]?.status, "differences-found");
+  const position = await service.recordPatternFidelityComparison(makeBinding(strict), {
+    patternId: "overview-pattern",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array([1, 2, 3]),
+    comparison,
+    status: "differences-found",
+    structureDifferences: [{ field: "text", expected: "Title: position 1,2", actual: "6,2" }],
+  });
+  assert.equal(position.patternFidelity?.[0]?.status, "differences-found");
+  const relaxedPosition = service.setStrictVisual(makeBinding(position), false);
+  assert.equal(relaxedPosition.patternFidelity?.[0]?.status, "warning");
+  const blocking = await service.recordPatternFidelityComparison(makeBinding(relaxedPosition), {
+    patternId: "overview-pattern",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array([1, 2, 3]),
+    comparison,
+    status: "differences-found",
+    structureDifferences: [{ field: "text", expected: "Title: missing 1,2", actual: "(missing)" }],
+  });
+  assert.equal(blocking.patternFidelity?.[0]?.status, "differences-found");
   const reviewed = service.setDraftEvidenceReview(
     receipt.evidenceId,
     "rejected",
-    makeBinding(compared),
+    makeBinding(blocking),
   );
   assert.deepEqual(reviewed.fidelity, []);
   assert.deepEqual(reviewed.patternFidelity, []);

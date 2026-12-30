@@ -151,7 +151,7 @@ async function boundedCdpCommand<T>(command: Promise<T>, method: string): Promis
 }
 
 export interface ComponentScreenshotComparison {
-  status: "matched" | "differences-found" | "evidence-missing";
+  status: "matched" | "warning" | "differences-found" | "evidence-missing";
   threshold: number;
   /** The pixelmatch-style YIQ color threshold (0 to 1) above which a pixel differs. */
   colorThreshold: number;
@@ -369,7 +369,7 @@ export interface ComponentCaptureToolOptions {
     profileId: string;
     stateId: string;
   }): Promise<{
-    status: "matched" | "differences-found" | "evidence-missing";
+    status: "matched" | "warning" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: PatternStructureComparison["differences"];
   }>;
@@ -523,7 +523,7 @@ export interface LiveComponentCaptureToolDefinition extends ComponentCaptureTool
 export interface SavedEvidenceComponentCaptureToolDefinition extends ComponentCaptureToolDefinitionBase {
   source: "saved-evidence";
   runSaved(args: Record<string, unknown>): Promise<ComponentScreenshotComparison | {
-    status: "matched" | "differences-found" | "evidence-missing";
+    status: "matched" | "warning" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: PatternStructureComparison["differences"];
   }>;
@@ -2996,7 +2996,12 @@ export function compareTextRuns(
   candidates.forEach((candidate, index) => {
     if (!used.has(index)) differences.push({ text: normalize(candidate.text), property: "extra", source: null, preview: at(candidate.box) });
   });
-  return differences.slice(0, limit).map((item) => ({
+  const listed = differences.slice(0, limit);
+  if (limit > 0 && listed.length === limit && listed.every((item) => item.property === "position")) {
+    const blocking = differences.slice(limit).find((item) => item.property !== "position");
+    if (blocking) listed[limit - 1] = blocking;
+  }
+  return listed.map((item) => ({
     ...item,
     text: item.text.slice(0, 120),
     source: item.source?.slice(0, 200) ?? null,

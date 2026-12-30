@@ -14,7 +14,7 @@ export type ComponentPackPreviewSide = "original" | "rebuild";
 export interface ComponentPackEditorState {
   view: ComponentPackEditorView;
   query: string;
-  result: "all" | "matched" | "differences-found" | "evidence-missing";
+  result: "all" | "matched" | "warning" | "differences-found" | "evidence-missing";
   category: string;
   componentId: string;
   stateId: string;
@@ -52,8 +52,8 @@ export interface ComponentPackEditorModel {
   coverage: ReturnType<typeof componentPackCoverage>;
   componentResults: Map<string, NonNullable<PackWorkspaceSnapshotV1["fidelity"]>[number]>;
   patternResults: Map<string, NonNullable<PackWorkspaceSnapshotV1["patternFidelity"]>[number]>;
-  componentResultStatuses: Map<string, "matched" | "differences-found" | "evidence-missing">;
-  patternResultStatuses: Map<string, "matched" | "differences-found" | "evidence-missing">;
+  componentResultStatuses: Map<string, "matched" | "warning" | "differences-found" | "evidence-missing">;
+  patternResultStatuses: Map<string, "matched" | "warning" | "differences-found" | "evidence-missing">;
   evidenceById: Map<string, PackWorkspaceSnapshotV1["selectedEvidence"][number]>;
   sampleValue: boolean;
   dependencies: PackDependencyPinV1[];
@@ -182,11 +182,12 @@ export function createComponentPackEditorState(
 const componentPackEditorModels = new WeakMap<PackWorkspaceSnapshotV1, ComponentPackEditorModel>();
 
 function mergeResultStatus(
-  current: "matched" | "differences-found" | "evidence-missing" | undefined,
-  next: "matched" | "differences-found" | "evidence-missing",
-): "matched" | "differences-found" | "evidence-missing" {
+  current: "matched" | "warning" | "differences-found" | "evidence-missing" | undefined,
+  next: "matched" | "warning" | "differences-found" | "evidence-missing",
+): "matched" | "warning" | "differences-found" | "evidence-missing" {
   if (current === "differences-found" || next === "differences-found") return "differences-found";
   if (current === "evidence-missing" || next === "evidence-missing") return "evidence-missing";
+  if (current === "warning" || next === "warning") return "warning";
   return "matched";
 }
 
@@ -259,19 +260,22 @@ export function componentPackEditorModel(snapshot: PackWorkspaceSnapshotV1): Com
 export function componentResultStatus(
   model: ComponentPackEditorModel,
   componentId: string,
-): "matched" | "differences-found" | "evidence-missing" {
-  return model.componentResultStatuses.get(componentId) ?? "evidence-missing";
+): "matched" | "warning" | "differences-found" | "evidence-missing" {
+  const status = model.componentResultStatuses.get(componentId);
+  return status ?? "evidence-missing";
 }
 
 export function patternResultStatus(
   model: ComponentPackEditorModel,
   patternId: string,
-): "matched" | "differences-found" | "evidence-missing" {
-  return model.patternResultStatuses.get(patternId) ?? "evidence-missing";
+): "matched" | "warning" | "differences-found" | "evidence-missing" {
+  const status = model.patternResultStatuses.get(patternId);
+  return status ?? "evidence-missing";
 }
 
 export function resultLabel(status: ReturnType<typeof componentResultStatus>): string {
   return status === "matched" ? "Matched"
+    : status === "warning" ? "Warning"
     : status === "differences-found" ? "Differences found"
       : "Evidence missing";
 }

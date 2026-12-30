@@ -9,6 +9,7 @@ import {
   packComponentBuildingBlockTaxonomy,
   packConsumerCheckResultSchemaV1,
   packComponentCoverageEntrySchemaV1,
+  packFidelityPolicySchemaV1,
 } from "./pack-usability.js";
 export * from "./pack-usability.js";
 
@@ -109,7 +110,7 @@ export const packComponentFidelityResultSchemaV1 = z.strictObject({
   evidenceId: packIdSchema,
   profileId: packIdSchema,
   stateId: packIdSchema,
-  status: z.enum(["matched", "differences-found", "evidence-missing"]),
+  status: z.enum(["matched", "warning", "differences-found", "evidence-missing"]),
   threshold: z.number().min(0).max(1),
   differingPixelRatio: z.number().min(0).max(1).nullable(),
   differingPixels: z.number().int().nonnegative(),
@@ -119,6 +120,13 @@ export const packComponentFidelityResultSchemaV1 = z.strictObject({
     width: z.number().int().nonnegative().nullable(),
     height: z.number().int().nonnegative().nullable(),
   }),
+  textDifferences: z.array(z.strictObject({
+    text: z.string().max(4096),
+    property: z.enum(["missing", "extra", "font-family", "font-size", "font-weight", "color", "line-height", "position"]),
+    source: z.string().max(4096).nullable(),
+    preview: z.string().max(4096).nullable(),
+  })).max(128).optional(),
+  fidelityPolicy: packFidelityPolicySchemaV1.optional(),
   evidencePaths: z.array(packPathSchema).max(128),
   reason: packTextSchema.nullable(),
   comparedAt: z.iso.datetime({ offset: true }),
@@ -135,10 +143,15 @@ export const packPatternFidelityResultSchemaV1 = z.strictObject({
   evidenceId: packIdSchema,
   profileId: packIdSchema,
   stateId: packIdSchema,
-  status: z.enum(["matched", "differences-found", "evidence-missing"]),
+  status: z.enum(["matched", "warning", "differences-found", "evidence-missing"]),
   threshold: z.number().min(0).max(1),
   differingPixelRatio: z.number().min(0).max(1).nullable(),
+  dimensionDelta: z.strictObject({
+    width: z.number().int().nonnegative().nullable(),
+    height: z.number().int().nonnegative().nullable(),
+  }).optional(),
   structureDifferences: z.array(packPatternStructureDifferenceSchemaV1).max(128),
+  fidelityPolicy: packFidelityPolicySchemaV1.optional(),
   evidencePaths: z.array(packPathSchema).max(128),
   reason: packTextSchema.nullable(),
   comparedAt: z.iso.datetime({ offset: true }),
@@ -220,6 +233,7 @@ export const packCreatorCommandSchemaV1 = z.discriminatedUnion("kind", [
 export type PackCreatorCommandV1 = z.infer<typeof packCreatorCommandSchemaV1>;
 export const packWorkspaceSnapshotSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), workspaceId: packIdSchema, revision: packRevisionSchema,
+  strictVisual: z.boolean().optional(),
   request: z.strictObject({
     requestId: packIdSchema, sessionId: packIdSchema.nullable(), modelId: packIdSchema,
     status: z.enum(["idle", "planning", "generating", "completed", "blocked", "failed", "cancelled"]),

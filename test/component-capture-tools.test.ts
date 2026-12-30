@@ -649,6 +649,17 @@ test("checks text runs by text, computed style, and a four CSS pixel position to
   assert.equal(withTextCheck(pixels, { differences: [] }).status, "matched");
 });
 
+test("truncated text diagnostics retain a blocking difference after position-only differences", () => {
+  const runs = Array.from({ length: 31 }, (_, index) => ({
+    text: `Text ${index}`, box: { x: 0, y: index * 20, width: 10, height: 10 },
+  }));
+  const shifted = runs.map((run) => ({ ...run, box: { ...run.box, x: 5 } }));
+  const differences = compareTextRuns(runs, shifted.slice(0, 30));
+  assert.equal(differences.length, 30);
+  assert.ok(differences.some((item) => item.text === "Text 30" && item.property === "missing"));
+  assert.ok(differences.some((item) => item.property === "position"));
+});
+
 test("captureComponentSnapshot keeps form fields with full styles and neutral synthetic values while scrubbing secrets", async () => {
   const browser = await chromium.launch({ headless: true });
   try {

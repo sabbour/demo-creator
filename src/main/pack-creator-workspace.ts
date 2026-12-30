@@ -1177,6 +1177,7 @@ export function advanceFidelityRepair(
   previous: FidelityRepairEntry | undefined,
   turn: string | null,
   matched: boolean,
+  warning = false,
 ): { entry: FidelityRepairEntry; note: FidelityRepairNote } {
   const entry = previous
     ? { ...previous }
@@ -1184,6 +1185,13 @@ export function advanceFidelityRepair(
   if (entry.turn !== turn) {
     entry.turn = turn;
     entry.attemptsThisTurn = 0;
+  }
+  if (warning) {
+    return { entry, note: {
+      repaired: false, repairAttempt: 0,
+      attemptsLeft: Math.max(0, fidelityRepairAttemptsPerTurn - entry.attemptsThisTurn),
+      nextStep: "None.",
+    } };
   }
   const repairAttempt = entry.failures > 0 && !entry.repaired;
   if (repairAttempt) entry.attemptsThisTurn++;
@@ -5877,13 +5885,18 @@ export class PackCreatorWorkspaceService {
           workspaceBinding(updated),
         ),
       ).catch(() => undefined);
+      const status = updated.fidelity?.find((result) =>
+        result.componentId === args.componentId && result.profileId === args.profileId &&
+        result.stateId === args.stateId)?.status ?? comparison.status;
       return {
         ...comparison,
+        status,
         repair: this.noteFidelityOutcome(
           window,
           `component ${args.componentId} ${args.profileId} ${args.stateId}`,
-          comparison.status === "matched",
+          status === "matched",
           comparison.differingPixelRatio,
+          status === "warning",
         ),
       };
     }));
@@ -5893,7 +5906,7 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     args: { evidenceId: string; patternId: string; profileId: string; stateId: string },
   ): Promise<{
-    status: "matched" | "differences-found" | "evidence-missing";
+    status: "matched" | "warning" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     unmaskedShare: number | null;
     structureDifferences: ReturnType<typeof comparePatternStructure>["differences"];
@@ -6018,8 +6031,11 @@ export class PackCreatorWorkspaceService {
           workspaceBinding(updated),
         ),
       ).catch(() => undefined);
+      const savedStatus = updated.patternFidelity?.find((result) =>
+        result.patternId === args.patternId && result.evidenceId === args.evidenceId &&
+        result.profileId === args.profileId && result.stateId === args.stateId)?.status ?? status;
       return {
-        status,
+        status: savedStatus,
         differingPixelRatio: pixels.differingPixelRatio,
         unmaskedShare: pixels.unmaskedShare ?? null,
         structureDifferences: structure.differences,
@@ -6027,8 +6043,9 @@ export class PackCreatorWorkspaceService {
         repair: this.noteFidelityOutcome(
           window,
           `pattern ${args.patternId} ${args.profileId} ${args.stateId} ${args.evidenceId}`,
-          status === "matched",
+          savedStatus === "matched",
           pixels.differingPixelRatio,
+          savedStatus === "warning",
         ),
       };
     }));
@@ -6043,6 +6060,7 @@ export class PackCreatorWorkspaceService {
     key: string,
     matched: boolean,
     differingPixelRatio: number | null,
+    warning = false,
   ): FidelityRepairNote {
     const turn = this.activePackChatRequests.get(window)?.review.reviewId ?? null;
     let cases = this.fidelityRepairs.get(window);
@@ -6050,7 +6068,7 @@ export class PackCreatorWorkspaceService {
       cases = new Map();
       this.fidelityRepairs.set(window, cases);
     }
-    const { entry, note } = advanceFidelityRepair(cases.get(key), turn, matched);
+    const { entry, note } = advanceFidelityRepair(cases.get(key), turn, matched, warning);
     cases.set(key, entry);
     this.options.recordLifecycle?.("fidelity-result", {
       case: key,
@@ -11626,6 +11644,18 @@ export class PackCreatorWorkspaceService {
   ) {
     const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
     return this.requireWorkspace(window).service.acceptLibrary(binding, packageContentHash);
+  }
+
+  setStrictVisual(
+    window: ReferenceBrowserWindow,
+    bindingValue: unknown,
+    strictVisualValue: unknown,
+  ): PackWorkspaceSnapshotV1 {
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    if (typeof strictVisualValue !== "boolean") {
+      throw new Error("The visual check option must be true or false.");
+    }
+    return this.requireWorkspace(window).service.setStrictVisual(binding, strictVisualValue);
   }
 
   cancelBuild(window: ReferenceBrowserWindow, bindingValue: unknown): void {

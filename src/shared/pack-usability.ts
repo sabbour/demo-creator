@@ -93,15 +93,58 @@ export type PackRenderedIdentityMapRecordV1 = z.infer<typeof packRenderedIdentit
 
 export const packFidelityPolicyVersionV1 = "1.0.0" as const;
 export const packFidelityPolicyDefaultsV1 = Object.freeze({
+  strictVisual: true,
   maxDifferingPixelRatio: 0.05,
   maxPositionOrSizeDeltaCssPixels: 4,
 } as const);
 export const packFidelityPolicySchemaV1 = z.strictObject({
   policyVersion: z.literal(packFidelityPolicyVersionV1),
+  strictVisual: z.boolean(),
   maxDifferingPixelRatio: z.number().min(0).max(1),
   maxPositionOrSizeDeltaCssPixels: z.number().finite().nonnegative(),
 });
 export type PackFidelityPolicyV1 = z.infer<typeof packFidelityPolicySchemaV1>;
+
+export function packFidelityPolicyV1(
+  strictVisual: boolean = packFidelityPolicyDefaultsV1.strictVisual,
+): PackFidelityPolicyV1 {
+  return {
+    policyVersion: packFidelityPolicyVersionV1,
+    strictVisual,
+    maxDifferingPixelRatio: packFidelityPolicyDefaultsV1.maxDifferingPixelRatio,
+    maxPositionOrSizeDeltaCssPixels:
+      packFidelityPolicyDefaultsV1.maxPositionOrSizeDeltaCssPixels,
+  };
+}
+
+export function packVisualFidelityOutcomeV1(input: {
+  strictVisual: boolean;
+  evidenceMissing: boolean;
+  differingPixelRatio: number | null;
+  dimensionDelta: { width: number | null; height: number | null };
+  hasBlockingFailure: boolean;
+  hasPositionOrSizeDifference?: boolean;
+}): "matched" | "warning" | "differences-found" | "evidence-missing" {
+  if (input.evidenceMissing || input.differingPixelRatio === null ||
+      input.dimensionDelta.width === null || input.dimensionDelta.height === null ||
+      input.dimensionDelta.width > 0 || input.dimensionDelta.height > 0) {
+    return "evidence-missing";
+  }
+  if (input.hasBlockingFailure) return "differences-found";
+  const pixelOverLimit =
+    input.differingPixelRatio > packFidelityPolicyDefaultsV1.maxDifferingPixelRatio;
+  if (!pixelOverLimit && !input.hasPositionOrSizeDifference) return "matched";
+  return input.strictVisual ? "differences-found" : "warning";
+}
+
+export function isPackPatternTextPositionDifference(item: {
+  field: string;
+  expected: string;
+  actual: string;
+}): boolean {
+  return item.field === "text" && /: position -?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(item.expected) &&
+    /^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(item.actual);
+}
 
 export const packResolvedKitDigestSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),

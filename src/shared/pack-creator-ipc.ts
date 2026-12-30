@@ -27,6 +27,7 @@ export const packCreatorIpcChannels = {
   sendDisclosure: "pack-creator:send-disclosure",
   acceptanceData: "pack-creator:acceptance-data",
   acceptLibrary: "pack-creator:accept-library",
+  setStrictVisual: "pack-creator:set-strict-visual",
   cancelBuild: "pack-creator:cancel-build",
   chatToolStatus: "pack-creator:chat-tool-status",
   chatToolStatusChanged: "pack-creator:chat-tool-status-changed",
