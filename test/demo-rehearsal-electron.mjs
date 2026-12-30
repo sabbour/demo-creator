@@ -128,6 +128,7 @@ try {
     args: [...(packaged ? [] : [root]), `--user-data-dir=${userData}`],
     env: { ...process.env, ...(packaged ? { USERPROFILE: userData, APPDATA: path.join(userData, "AppData", "Roaming"),
       LOCALAPPDATA: path.join(userData, "AppData", "Local") } : {}), TEMP: scratch, TMP: scratch } });
+  app.process().stderr.on("data", (data) => { if (String(data).includes("preload") || String(data).includes("Error")) console.error(String(data)); });
   const page = await app.firstWindow();
   page.on("pageerror", (error) => console.error(error.message));
   await page.getByRole("button", { name: `Open ${project.name}` }).click();
@@ -237,13 +238,17 @@ try {
   if (await split.isVisible()) {
     const before = await canvasFit();
     await split.focus();
-    await page.keyboard.press("End");
-    await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-audience")?.getBoundingClientRect().width < width, before.audience.width);
-    const after = await canvasFit();
-    assert.ok(after.frame.width < before.frame.width);
-    assert.equal(after.viewport, 1280);
-    await split.focus();
     await page.keyboard.press("Home");
+    await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-audience")?.getBoundingClientRect().width > width, before.audience.width);
+    const wider = await canvasFit();
+    assert.ok(wider.frame.width > before.frame.width);
+    assert.equal(wider.viewport, 1280);
+    await split.focus();
+    await page.keyboard.press("End");
+    await page.waitForFunction((width) => document.querySelector(".demo-rehearsal-audience")?.getBoundingClientRect().width < width, wider.audience.width);
+    const after = await canvasFit();
+    assert.ok(after.frame.width < wider.frame.width);
+    assert.equal(after.viewport, 1280);
   }
   await page.evaluate(() => window.demoCreator.toggleWindowFullScreen());
   await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => state.fullScreen));
