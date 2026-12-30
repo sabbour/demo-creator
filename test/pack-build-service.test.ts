@@ -372,10 +372,10 @@ test("requestPreview passes only the selected hash-checked build and rejects sta
   if (built.build?.status !== "succeeded") assert.fail("The fixture build must succeed.");
   assert.equal(opened[0]!.binding.buildHash, built.build.buildHash);
   assert.equal(opened[0]!.entryPath, "build/overview.js");
+  assert.ok(outcome.draftPackage.files.some((file) => file.path === "build/overview.js.map"));
   assert.deepEqual(opened[0]!.resources.map((resource) => resource.path).sort(), [
     "build/overview.css",
     "build/overview.js",
-    "build/overview.js.map",
   ]);
   assert.equal(opened[0]!.assets.length, 0);
   assert.deepEqual(opened[0]!.snapshot.fixture, {});
