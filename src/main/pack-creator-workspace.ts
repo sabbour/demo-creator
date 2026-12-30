@@ -6281,6 +6281,26 @@ export class PackCreatorWorkspaceService {
     const component = snapshot.candidate?.output.components.find((item) =>
       item.componentId === componentId);
     if (!component) return undefined;
+    const pageVariantFixture = variantId && component.testFixtures.find((fixture) =>
+      fixture.fixtureId === `capture-${pageEvidenceId}-${variantId}`);
+    if (pageVariantFixture) {
+      return this.resolveComparisonFixture(component, pageVariantFixture, pageEvidenceId);
+    }
+    const componentEvidenceIds = component.evidenceIds.filter((evidenceId) =>
+      evidenceId !== pageEvidenceId &&
+      snapshot.selectedEvidence.some((receipt) =>
+        receipt.evidenceId === evidenceId &&
+        receipt.renderProfile?.profileId === profileId &&
+        receipt.provenance && "captureContext" in receipt.provenance &&
+        (!receipt.provenance.captureContext?.stateId || !componentStateId ||
+          receipt.provenance.captureContext.stateId === componentStateId)));
+    if (variantId) {
+      for (const evidenceId of componentEvidenceIds) {
+        const fixture = component.testFixtures.find((item) =>
+          item.fixtureId === `capture-${evidenceId}-${variantId}`);
+        if (fixture) return this.resolveComparisonFixture(component, fixture, evidenceId);
+      }
+    }
     const variantFixtureIds = variantId
       ? [
         `capture-${variantId}`,
@@ -6299,20 +6319,9 @@ export class PackCreatorWorkspaceService {
     if (pageFixture) {
       return this.resolveComparisonFixture(component, pageFixture, pageEvidenceId);
     }
-    const componentEvidenceIds = component.evidenceIds.filter((evidenceId) =>
-      evidenceId !== pageEvidenceId &&
-      snapshot.selectedEvidence.some((receipt) =>
-        receipt.evidenceId === evidenceId &&
-        receipt.renderProfile?.profileId === profileId &&
-        receipt.provenance && "captureContext" in receipt.provenance &&
-        (!receipt.provenance.captureContext?.stateId || !componentStateId ||
-          receipt.provenance.captureContext.stateId === componentStateId)));
     for (const evidenceId of componentEvidenceIds) {
       const fixture = component.testFixtures.find((item) =>
-        item.fixtureId === (variantId
-          ? `capture-${evidenceId}-${variantId}`
-          : `capture-${evidenceId}`)) ??
-        component.testFixtures.find((item) => item.fixtureId === `capture-${evidenceId}`);
+        item.fixtureId === `capture-${evidenceId}`);
       if (fixture) return this.resolveComparisonFixture(component, fixture, evidenceId);
     }
     const generic = component.testFixtures.find((fixture) => fixture.fixtureId === "capture");

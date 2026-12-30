@@ -275,7 +275,7 @@ export function comparePatternStructure(
   const actualPlacements = list(actual.placements);
   const usedPlacements = new Set<StructureRecord>();
   const actualRegionOf = (item: StructureRecord) => regionAlias.get(text(item.regionId)) ?? text(item.regionId);
-  const placementComponent = new Map<string, string>();
+  const actualPlacement = new Map<string, string>();
   for (const placement of expectedPlacements) {
     const componentId = text(placement.componentId);
     const regionId = text(placement.regionId);
@@ -292,7 +292,7 @@ export function comparePatternStructure(
       continue;
     }
     usedPlacements.add(match);
-    placementComponent.set(text(placement.placementId), componentId);
+    actualPlacement.set(text(match.placementId), text(placement.placementId));
     const got = `${text(match.componentId)} in region ${actualRegionOf(match) || "none"}, ` +
       `box ${describeBox(structureBox(match.bounds))}`;
     if (actualRegionOf(match) !== regionId) {
@@ -312,10 +312,13 @@ export function comparePatternStructure(
     add("component-placement", `order ${expectedMatched.join(", ")}`, `order ${actualOrder.join(", ")} (misordered)`);
   }
 
-  // Form items name placements; compare the components that they hold, not the generated IDs.
+  // Match repeated instances by placement, while native capture IDs can differ from saved IDs.
   const actualComponent = new Map(actualPlacements.map((item) => [text(item.placementId), text(item.componentId)]));
   const components = (ids: unknown, names: Map<string, string>) =>
     (Array.isArray(ids) ? ids : [ids]).map((id) => names.get(text(id)) ?? text(id)).join("+");
+  const expectedNames = new Map(expectedPlacements.map((item) => [text(item.placementId), text(item.placementId)]));
+  const actualNames = new Map(actualPlacements.map((item) => [text(item.placementId),
+    actualPlacement.get(text(item.placementId)) ?? actualComponent.get(text(item.placementId)) ?? text(item.placementId)]));
   const current = (item: StructureRecord) => item.current === true ? "true" : "false";
   const forms = [
     ["groups", "form-group", (item: StructureRecord, names: Map<string, string>) =>
@@ -330,8 +333,8 @@ export function comparePatternStructure(
   for (const [key, field, describe] of forms) {
     const expectedForm = (expected.form ?? {}) as StructureRecord;
     const actualForm = (actual.form ?? {}) as StructureRecord;
-    const want = list(expectedForm[key]).map((item) => describe(item, placementComponent));
-    const got = list(actualForm[key]).map((item) => describe(item, actualComponent));
+    const want = list(expectedForm[key]).map((item) => describe(item, expectedNames));
+    const got = list(actualForm[key]).map((item) => describe(item, actualNames));
     if (want.join("|") !== got.join("|")) {
       const missing = want.filter((item) => !got.includes(item));
       const extra = got.filter((item) => !want.includes(item));
