@@ -653,6 +653,15 @@ group for each required case and profile. It does not combine receipts from
 different groups. Keep capture payloads local. See the
 [format 3 metadata contract](./product-pack-format.md#component-pack-format-3-evidence--proposed).
 
+An author can reject a screenshot when its local payload is missing, including
+an already reviewed screenshot and a standalone capture. Rejection removes the
+capture and its DOM and styles from candidate references, linked components,
+design evidence, and coverage references; it clears their comparison results.
+Later saves do not link rejected IDs again. Rejection remains saved, while
+approval requires the screenshot and any group text being approved to be
+available locally. To replace obsolete evidence, reject it, capture the same
+scope again, and review the new group before using it for validation.
+
 Filter data at capture. Keep the full structure, styling, and visible state
 of every field in a selected form, including editable text regions. Never
 omit a field because it contains sensitive data. Leave empty fields empty.

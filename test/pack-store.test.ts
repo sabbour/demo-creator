@@ -562,6 +562,37 @@ test("saves and restores selected evidence with a brief workspace", async () => 
   assert.deepEqual(restoredEvidence[0]?.licenseBytes, evidence[0]?.licenseBytes);
 });
 
+test("brief saves retain missing capture receipts and persist standalone rejection", async () => {
+  const receipt = { ...makeReceipt("brief-missing"), representation: "screenshot" as const };
+  const workspace = makeWorkspace([receipt]);
+  const store = new PackStore("C:\\pack-missing-brief-root", new MemoryFileSystem());
+  const evidence = new PackCreatorEvidenceStore();
+  const model = { isModelAvailable: () => false, generatePackCandidate: async () => null };
+  await store.saveBrief(workspace, {
+    workspaceRevision: 0, candidateId: null, candidateRevision: null, candidateHash: null,
+  });
+  const reopened = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(reopened);
+  assert.deepEqual(reopened.evidence, []);
+  evidence.restoreReceipts(reopened.snapshot.selectedEvidence);
+  const service = new PackCreatorService(reopened.snapshot, { model, store, evidenceReader: evidence },
+    null, true, reopened.evidence);
+  assert.throws(() => service.setDraftEvidenceReview(receipt.evidenceId, "reviewed", makeBinding(service.currentSnapshot())),
+    /cannot take that review decision/u);
+  const rejected = service.setDraftEvidenceReview(receipt.evidenceId, "rejected", makeBinding(service.currentSnapshot()));
+  await service.saveBrief(makeBinding(rejected));
+  const saved = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(saved?.snapshot.selectedEvidence[0]?.review, "rejected");
+  assert.deepEqual(saved?.evidence, []);
+  const reopenedService = new PackCreatorService(saved!.snapshot, { model, store, evidenceReader: evidence }, null, true);
+  const withReference = await reopenedService.saveReference("replacement-reference", "https://example.test/new",
+    makeBinding(reopenedService.currentSnapshot()));
+  assert.ok(withReference.brief.sourceIds.includes("replacement-reference"));
+  const afterReference = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(afterReference?.snapshot.selectedEvidence[0]?.review, "rejected");
+  assert.deepEqual(afterReference?.evidence, []);
+});
+
 test("serializes a complete evidence subset for format 3 draft saves", () => {
   const store = new PackStore("C:\\pack-evidence-subset-test-root", new MemoryFileSystem());
   const workspace = makeWorkspace();
@@ -1122,6 +1153,115 @@ test("reopening a saved screenshot capture restores its source receipt and packa
   const restored = await evidence.read(receipt);
   assert.deepEqual(restored.bytes, new Uint8Array(png));
   assert.deepEqual(evidence.reviewItems([receipt.evidenceId])[0]?.receipt, receipt);
+});
+
+test("rejects missing grouped and standalone captures, persists detachment, and links only replacement evidence", async () => {
+  const screenshot = (id: string, groupId?: string): PackEvidenceReceiptV1 => ({
+    ...makeReceipt(id), representation: "screenshot", filePath: `references/${id}.png`,
+    ...(groupId ? { groupId } : {}),
+  });
+  const text = (id: string, groupId: string, representation: "dom" | "styles"): PackEvidenceReceiptV1 => ({
+    ...makeReceipt(id), representation, groupId, filePath: `references/${id}.json`,
+  });
+  const old = screenshot("old-shot", "old-shot");
+  const oldDom = text("old-dom", old.evidenceId, "dom");
+  const oldStyles = text("old-styles", old.evidenceId, "styles");
+  const standalone = screenshot("standalone");
+  const workspace = makeWorkspace([old, oldDom, oldStyles, standalone]);
+  const store = new PackStore("C:\\pack-missing-captures-root", new MemoryFileSystem());
+  const evidence = new PackCreatorEvidenceStore();
+  const model = { isModelAvailable: () => false, generatePackCandidate: async () => null };
+  const service = new PackCreatorService(workspace, { model, store, evidenceReader: evidence }, null, false);
+  const candidate = makeCandidate(workspace, undefined, old.evidenceId);
+  candidate.selectedEvidenceIds = workspace.selectedEvidence.map((item) => item.evidenceId);
+  candidate.components[0]!.evidenceIds = [old.evidenceId, standalone.evidenceId];
+  candidate.files.push({
+    path: "design/patterns.json", role: "design",
+    content: JSON.stringify({ schemaVersion: 1, patterns: [{
+      patternId: "overview-pattern", name: "Overview", type: "detail-overview", componentIds: ["overview"],
+      tokenIds: [], evidence: [{ sourceUrl: "https://example.test/", evidenceId: old.evidenceId,
+        profileId: "desktop-light", stateId: "default" }],
+      layouts: [{ profileId: "desktop-light", stateId: "default",
+        breakpoint: { minWidth: 320, maxWidth: 1280 }, regions: [], placements: [], form: null }],
+    }] }),
+  }, {
+    path: "DESIGN.md", role: "design", content: "# Design\n\n## Page and form patterns\n\n- Overview.",
+  }, {
+    path: "design/values.json", role: "design",
+    content: JSON.stringify({ schemaVersion: 1, categories: {
+      "color-brand": [{ role: "Primary", value: "#123456", evidenceId: oldDom.evidenceId }],
+    } }),
+  });
+  const initial = service.replaceCandidate(candidate, makeBinding(service.currentSnapshot()));
+  await service.saveDraft(makeBinding(initial));
+  const reopened = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(reopened?.draftPackage);
+  assert.deepEqual(reopened.evidence, []);
+  evidence.restoreReceipts(reopened.snapshot.selectedEvidence);
+  const restored = new PackCreatorService(reopened.snapshot, { model, store, evidenceReader: evidence },
+    reopened.draftPackage, true, reopened.evidence);
+  assert.throws(() => restored.setDraftEvidenceReview(old.evidenceId, "reviewed", makeBinding(restored.currentSnapshot()),
+    { groupTextReviewed: true }),
+    /capture is not available/u);
+  const groupRejected = restored.setDraftEvidenceReview(old.evidenceId, "rejected", makeBinding(restored.currentSnapshot()));
+  for (const id of [old.evidenceId, oldDom.evidenceId, oldStyles.evidenceId]) {
+    assert.equal(groupRejected.selectedEvidence.find((item) => item.evidenceId === id)?.review, "rejected");
+    assert.equal(groupRejected.candidate!.output.selectedEvidenceIds.includes(id), false);
+  }
+  assert.deepEqual(groupRejected.candidate!.output.components[0]!.evidenceIds, [standalone.evidenceId]);
+  assert.deepEqual(JSON.parse(groupRejected.candidate!.output.files.find((file) => file.path === "design/patterns.json")!.content)
+    .patterns[0].evidence, []);
+  assert.equal(JSON.parse(groupRejected.candidate!.output.files.find((file) => file.path === "design/values.json")!.content)
+    .categories["color-brand"][0].evidenceId, null);
+  await restored.saveDraft(makeBinding(groupRejected));
+  const groupReloaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(groupReloaded?.draftPackage);
+  const second = new PackCreatorService(groupReloaded.snapshot, { model, store, evidenceReader: evidence },
+    groupReloaded.draftPackage, true, groupReloaded.evidence);
+  const standaloneRejected = second.setDraftEvidenceReview(standalone.evidenceId, "rejected", makeBinding(second.currentSnapshot()));
+  assert.deepEqual(standaloneRejected.candidate!.output.selectedEvidenceIds, []);
+  assert.deepEqual(standaloneRejected.candidate!.output.components[0]!.evidenceIds, []);
+  await second.saveDraft(makeBinding(standaloneRejected));
+  const finalReload = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(finalReload?.draftPackage);
+  const third = new PackCreatorService(finalReload.snapshot, { model, store, evidenceReader: evidence },
+    finalReload.draftPackage, true, finalReload.evidence);
+  const relinked = third.replaceCandidate(initial.candidate!.output, makeBinding(third.currentSnapshot()));
+  assert.deepEqual(relinked.candidate!.output.selectedEvidenceIds, []);
+  assert.deepEqual(relinked.candidate!.output.components[0]!.evidenceIds, []);
+  const replacement = { ...screenshot("new-shot", "new-shot"), review: "pending" as const };
+  const replacementDom = { ...text("new-dom", replacement.evidenceId, "dom"), review: "pending" as const };
+  const replacementStyles = { ...text("new-styles", replacement.evidenceId, "styles"), review: "pending" as const };
+  for (const receipt of [replacement, replacementDom, replacementStyles]) {
+    third.attachDraftEvidence(receipt, { bytes: new TextEncoder().encode("Selected evidence only."),
+      mimeType: receipt.representation === "screenshot" ? "image/png" : "application/json" }, makeBinding(third.currentSnapshot()));
+  }
+  const linked = third.replaceCandidate({
+    ...third.currentSnapshot().candidate!.output,
+    selectedEvidenceIds: [replacement.evidenceId, replacementDom.evidenceId, replacementStyles.evidenceId],
+    components: third.currentSnapshot().candidate!.output.components.map((component) =>
+      ({ ...component, evidenceIds: [replacement.evidenceId] })),
+  }, makeBinding(third.currentSnapshot()));
+  await third.saveDraft(makeBinding(linked));
+  const pending = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(pending?.draftPackage);
+  assert.equal(pending.evidence?.length, 3);
+  const approving = new PackCreatorService(pending.snapshot, { model, store, evidenceReader: evidence },
+    pending.draftPackage, true, pending.evidence);
+  const reviewed = approving.setDraftEvidenceReview(replacement.evidenceId, "reviewed", makeBinding(approving.currentSnapshot()),
+    { groupTextReviewed: true });
+  assert.equal(reviewed.candidate?.contentHash, pending.snapshot.candidate?.contentHash);
+  assert.ok(reviewed.selectedEvidence.filter((item) => item.groupId === replacement.evidenceId)
+    .every((item) => item.review === "reviewed"));
+  await approving.saveDraft(makeBinding(reviewed));
+  const saved = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(saved?.draftPackage);
+  assert.ok(saved.draftPackage.manifest.references.every((item) => item.review === "reviewed"));
+  assert.deepEqual(saved.draftPackage.manifest.references.map((item) => item.evidenceId),
+    [replacement.evidenceId, replacementDom.evidenceId, replacementStyles.evidenceId]);
+  assert.deepEqual(saved.evidence?.map((item) => item.receipt.evidenceId),
+    [replacement.evidenceId, replacementDom.evidenceId, replacementStyles.evidenceId]);
+  assert.ok(saved.evidence?.every((item) => item.receipt.review === "reviewed"));
 });
 
 test("persists page-pattern fidelity around 1% only when pixels and structure match", async () => {

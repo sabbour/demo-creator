@@ -8959,6 +8959,52 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   harness.destroy();
 });
 
+test("reopened missing capture groups and standalone references can be rejected and saved without approval", async () => {
+  const screenshot = { ...makeReceipt("missing-shot"), representation: "screenshot" as const,
+    groupId: "missing-shot", review: "reviewed" as const };
+  const dom = { ...makeReceipt("missing-dom"), representation: "dom" as const,
+    groupId: screenshot.evidenceId, review: "pending" as const };
+  const styles = { ...makeReceipt("missing-styles"), representation: "styles" as const,
+    groupId: screenshot.evidenceId, review: "pending" as const };
+  const standalone = { ...makeReceipt("missing-standalone"), representation: "screenshot" as const,
+    review: "reviewed" as const };
+  let stored: PackStoredWorkspaceV1 = {
+    snapshot: makeWorkspace([screenshot, dom, styles, standalone]), draftPackage: null, evidence: [],
+  };
+  const harness = createHarness(async (id) => id === stored.snapshot.workspaceId ? structuredClone(stored) : null);
+  harness.store.saveBrief = async (snapshot) => { stored = { snapshot: structuredClone(snapshot), draftPackage: null, evidence: [] }; };
+  await harness.service.load(harness.window, stored.snapshot.workspaceId);
+  assert.deepEqual(harness.service.listEvidence(harness.window).map((item) => item.receipt.evidenceId),
+    [screenshot.evidenceId, dom.evidenceId, styles.evidenceId, standalone.evidenceId]);
+  await assert.rejects(harness.service.decideAgentEvidence(harness.window, {
+    schemaVersion: 1, binding: makeBinding(stored.snapshot), evidenceId: screenshot.evidenceId,
+    sha256: screenshot.sha256, decision: "accept", groupTextReviewed: true,
+  }), /capture is not available/u);
+  const rejected = await harness.service.decideAgentEvidence(harness.window, {
+    schemaVersion: 1, binding: makeBinding(stored.snapshot), evidenceId: screenshot.evidenceId,
+    sha256: screenshot.sha256, decision: "reject",
+  });
+  assert.ok(rejected.selectedEvidence.slice(0, 3).every((item) => item.review === "rejected"));
+  assert.equal(harness.service.listEvidence(harness.window)[0]!.selected, false);
+  assert.equal(harness.service.listEvidence(harness.window)[1]!.receipt.review, "rejected");
+  const disclosure = await harness.service.getSendDisclosure(harness.window, "model-live");
+  assert.equal(disclosure.selectedEvidenceIds.includes(screenshot.evidenceId), false);
+  assert.equal(disclosure.selectedEvidenceIds.includes(dom.evidenceId), false);
+  assert.equal(disclosure.selectedEvidenceIds.includes(styles.evidenceId), false);
+  harness.service.close(harness.window);
+  await harness.service.load(harness.window, stored.snapshot.workspaceId);
+  const final = await harness.service.decideAgentEvidence(harness.window, {
+    schemaVersion: 1, binding: makeBinding(stored.snapshot), evidenceId: standalone.evidenceId,
+    sha256: standalone.sha256, decision: "reject",
+  });
+  assert.ok(final.selectedEvidence.every((item) => item.review === "rejected"));
+  await assert.rejects(harness.service.decideAgentEvidence(harness.window, {
+    schemaVersion: 1, binding: makeBinding(final), evidenceId: standalone.evidenceId,
+    sha256: standalone.sha256, decision: "accept",
+  }), /cannot take that review decision/u);
+  harness.destroy();
+});
+
 test("capture cancellation waits for a durable evidence save already in progress", async () => {
   const browserId = "77777777-7777-4777-8777-777777777777";
   const harness = createHarness(
@@ -13790,6 +13836,13 @@ test("pack_capture_evidence saves a redacted capture group with site build ID an
   assert.equal(groupItems.length, 3);
   assert.equal(groupItems.find((item) => item.receipt.representation === "dom")!.receipt.review, "pending");
   assert.equal(groupItems.find((item) => item.receipt.representation === "styles")!.receipt.review, "pending");
+  const selectedManual = serviceWithPaired.selectEvidence(harness.window,
+    makeBinding(serviceWithPaired.currentSnapshot(harness.window)!), [screenshotOnly.receipt.evidenceId]);
+  const reviewedManual = await serviceWithPaired.decideAgentEvidence(harness.window, {
+    schemaVersion: 1, binding: makeBinding(selectedManual), evidenceId: screenshotOnly.receipt.evidenceId,
+    sha256: screenshotOnly.receipt.sha256, decision: "accept", groupTextReviewed: true,
+  });
+  assert.ok(reviewedManual.selectedEvidence.every((item) => item.review === "reviewed"));
 
   // Reviewing with groupTextReviewed: true approves all three
   const preview2 = await serviceWithPaired.captureBrowserEvidence(

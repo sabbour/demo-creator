@@ -51,3 +51,19 @@ test("rejects license text that is not valid UTF-8", () => {
     /valid UTF-8/i,
   );
 });
+
+test("missing receipt metadata is reviewable for rejection but not approval", async () => {
+  const receipt = { ...makeReceipt(), representation: "screenshot" as const };
+  const store = new PackCreatorEvidenceStore();
+  store.restoreReceipts([receipt]);
+  assert.equal(store.reviewItems([receipt.evidenceId])[0]?.selected, true);
+  assert.equal(store.reviewItems()[0]?.modelEligible, false);
+  assert.ok(store.reviewItems()[0]?.blockers.includes("The reference bytes are not available for review."));
+  assert.throws(() => store.updateReview(receipt.evidenceId, "reviewed"), /not available/u);
+  assert.equal(store.updateReview(receipt.evidenceId, "rejected").review, "rejected");
+  assert.equal(store.reviewItems()[0]?.receipt.review, "rejected");
+  await assert.rejects(store.read(receipt), /not available/u);
+  assert.throws(() => store.register(receipt, {
+    bytes: new TextEncoder().encode("Selected evidence only."), mimeType: "image/png",
+  }), /cannot be replaced/u);
+});

@@ -826,7 +826,11 @@ test("Component Pack editor exposes Reject for auto-masked agent captures", asyn
       const first = snapshot.selectedEvidence[0]!;
       first.representation = "screenshot";
       first.review = "auto-masked";
-      first.autoMask = { status: "masked", masks: [{ x: 0, y: 0, width: 10, height: 10, reason: "test" }] };
+      first.autoMask = { version: 1, status: "masked", masks: [], reason: null, framesChecked: 1 };
+      const second = snapshot.selectedEvidence[1]!;
+      second.representation = "screenshot";
+      second.review = "reviewed";
+      second.autoMask = undefined;
       const decisions: Array<{ evidenceId: string; decision: string }> = [];
       fixture.renderComponentPackEditor(
         document.querySelector<HTMLElement>("#host")!,
@@ -847,11 +851,17 @@ test("Component Pack editor exposes Reject for auto-masked agent captures", asyn
       const buttons = rowButtons.map((b) => b.textContent?.trim() ?? "");
       const rejectBtn = rowButtons.find((b) => b.textContent?.trim() === "Reject");
       rejectBtn?.click();
-      return { buttons, decisions, expectedId: first.evidenceId };
+      const secondRow = document.querySelectorAll(".component-pack-agent-capture-row")[1]!;
+      const secondReject = Array.from(secondRow.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Reject");
+      secondReject?.click();
+      return { buttons, decisions, expectedId: first.evidenceId, secondId: second.evidenceId };
     });
     assert.equal(result.buttons.includes("Accept"), false);
     assert.equal(result.buttons.includes("Reject"), true);
-    assert.deepEqual(result.decisions, [{ evidenceId: result.expectedId, decision: "reject" }]);
+    assert.deepEqual(result.decisions, [
+      { evidenceId: result.expectedId, decision: "reject" },
+      { evidenceId: result.secondId, decision: "reject" },
+    ]);
   } finally {
     await browser.close();
   }

@@ -249,6 +249,7 @@ import {
 import {
   PackCreatorError,
   PackCreatorService,
+  stripEvidenceFromCandidateOutput,
   type PackCreatorModel,
   type PackAcceptanceCheckRunnersV1,
 } from "./pack-creator-service.js";
@@ -505,6 +506,7 @@ function withReferencedEvidence(
       .filter((receipt) => receipt.review === "rejected")
       .map((receipt) => receipt.evidenceId),
   );
+  output = stripEvidenceFromCandidateOutput(output, rejected);
   const available = new Set(
     snapshot.selectedEvidence
       .filter((receipt) => receipt.review !== "rejected")
@@ -3948,6 +3950,7 @@ export class PackCreatorWorkspaceService {
           }
         }
         if (loaded.evidence?.length) evidenceStore.restoreEvidence(loaded.evidence);
+        evidenceStore.restoreReceipts(loaded.snapshot.selectedEvidence);
         return this.attach(
           window,
           loaded.snapshot,
@@ -11088,7 +11091,8 @@ export class PackCreatorWorkspaceService {
   listEvidence(window: ReferenceBrowserWindow): PackEvidenceReviewItemV1[] {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
-    return workspace.evidenceStore.reviewItems(snapshot.selectedEvidence.map((receipt) => receipt.evidenceId));
+    return workspace.evidenceStore.reviewItems(snapshot.selectedEvidence
+      .filter((receipt) => receipt.review !== "rejected").map((receipt) => receipt.evidenceId));
   }
 
   async readEvidence(
@@ -11518,6 +11522,7 @@ export class PackCreatorWorkspaceService {
       }
     }
     if (updated.candidate) await workspace.service.saveDraft(workspaceBinding(updated));
+    else await workspace.service.saveBrief(workspaceBinding(updated));
     return workspace.service.currentSnapshot();
   }
 
@@ -11530,7 +11535,7 @@ export class PackCreatorWorkspaceService {
     const snapshot = workspace.service.currentSnapshot();
     const binding = workspaceBinding(snapshot);
     const briefHash = packBriefHash(snapshot.brief);
-    const receipts = snapshot.selectedEvidence;
+    const receipts = snapshot.selectedEvidence.filter((receipt) => receipt.review !== "rejected");
     const review = {
       schemaVersion: 1 as const,
       binding,

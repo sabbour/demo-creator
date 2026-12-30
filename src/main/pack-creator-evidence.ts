@@ -20,11 +20,17 @@ interface StoredEvidence extends PackEvidenceContentV1 {
 
 export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
   private readonly evidence = new Map<string, StoredEvidence>();
+  private readonly receipts = new Map<string, PackEvidenceReceiptV1>();
 
   reviewItems(selectedIds: readonly string[] = []): PackEvidenceReviewItemV1[] {
     const selected = new Set(selectedIds);
-    return [...this.evidence.values()].map(({ receipt, bytes, mimeType }) => {
-      const blockers = evidenceModelBlockers(receipt, mimeType, bytes);
+    return [...this.receipts.values()].map((receipt) => {
+      const stored = this.evidence.get(receipt.evidenceId);
+      const blockers = stored
+        ? evidenceModelBlockers(receipt, stored.mimeType, stored.bytes)
+        : ["The reference bytes are not available for review.",
+            ...evidenceModelBlockers(receipt, "text/plain", new Uint8Array()).filter((message) =>
+              message !== "This image reference has an unsupported format.")];
       return packEvidenceReviewItemSchemaV1.parse({
         receipt: structuredClone(receipt),
         selected: selected.has(receipt.evidenceId),
@@ -37,6 +43,9 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
 
   register(receiptValue: PackEvidenceReceiptV1, content: PackEvidenceContentV1): void {
     const receipt = packEvidenceReceiptSchemaV1.parse(receiptValue);
+    if (this.receipts.get(receipt.evidenceId)?.review === "rejected" && receipt.review !== "rejected") {
+      throw new Error("A rejected Pack evidence ID cannot be replaced.");
+    }
     if (!(content.bytes instanceof Uint8Array) ||
         content.bytes.byteLength !== receipt.byteCount ||
         hash(content.bytes) !== receipt.sha256) {
@@ -54,6 +63,16 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
       return;
     }
     this.evidence.set(receipt.evidenceId, next);
+    this.receipts.set(receipt.evidenceId, structuredClone(receipt));
+  }
+
+  restoreReceipts(receipts: readonly PackEvidenceReceiptV1[]): void {
+    for (const value of receipts) {
+      const receipt = packEvidenceReceiptSchemaV1.parse(value);
+      if (!this.receipts.has(receipt.evidenceId)) {
+        this.receipts.set(receipt.evidenceId, structuredClone(receipt));
+      }
+    }
   }
 
   restoreDraft(
@@ -111,20 +130,35 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
     };
   }
 
+  peek(receipt: PackEvidenceReceiptV1): PackEvidenceContentV1 | undefined {
+    const stored = this.evidence.get(receipt.evidenceId);
+    if (!stored || JSON.stringify(stored.receipt) !== JSON.stringify(receipt) ||
+        hash(stored.bytes) !== receipt.sha256 || stored.bytes.byteLength !== receipt.byteCount) return undefined;
+    return {
+      bytes: new Uint8Array(stored.bytes),
+      mimeType: stored.mimeType,
+      ...(stored.licenseBytes ? { licenseBytes: new Uint8Array(stored.licenseBytes) } : {}),
+    };
+  }
+
   remove(evidenceId: string): void {
     this.evidence.delete(evidenceId);
+    this.receipts.delete(evidenceId);
   }
 
   updateReview(evidenceId: string, review: "reviewed" | "rejected"): PackEvidenceReceiptV1 {
+    const current = this.receipts.get(evidenceId);
     const stored = this.evidence.get(evidenceId);
-    if (!stored) throw new Error("The Pack capture is not available.");
-    const receipt = packEvidenceReceiptSchemaV1.parse({ ...stored.receipt, review });
-    this.evidence.set(evidenceId, { ...stored, receipt });
+    if (!current || (!stored && review === "reviewed")) throw new Error("The Pack capture is not available.");
+    const receipt = packEvidenceReceiptSchemaV1.parse({ ...current, review });
+    if (stored) this.evidence.set(evidenceId, { ...stored, receipt });
+    this.receipts.set(evidenceId, receipt);
     return structuredClone(receipt);
   }
 
   clear(): void {
     this.evidence.clear();
+    this.receipts.clear();
   }
 }
 

@@ -1871,7 +1871,7 @@ test("rejecting a capture removes it from component links and references, and re
   });
   for (const receipt of [oldNoBuildReceipt, ...passingGroup]) {
     service.attachDraftEvidence(receipt, {
-      bytes: evidenceBytes("Evidence."),
+      bytes: evidenceBytes(),
       mimeType: receipt.representation === "screenshot" ? "image/png" : "application/json",
     }, makeBinding(service.currentSnapshot()));
   }

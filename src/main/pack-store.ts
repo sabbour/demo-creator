@@ -333,7 +333,8 @@ export class PackStore {
     const snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
     if (snapshot.workspaceId !== workspaceId) throw new Error("The saved Pack workspace identity changed.");
     if (!snapshot.candidate) {
-      const evidence = this.parseStoredEvidence(stored.evidence ?? [], snapshot.selectedEvidence);
+      const evidence = this.parseStoredEvidence(stored.evidence ?? [], snapshot.selectedEvidence
+        .filter((receipt) => stored.evidence?.some((item) => item.receipt.evidenceId === receipt.evidenceId)));
       return {
         snapshot,
         draftPackage: null,
@@ -507,10 +508,9 @@ export class PackStore {
     }
     packIdSchema.parse(referenceId);
     const url = parseReferenceAddress(address);
-    const shouldSerializeNonStrict = Boolean(snapshot.candidate && draftPackage?.manifest.schemaVersion === 3);
     const evidence = snapshot.candidate && draftPackage?.manifest.schemaVersion === 3 && !evidenceValue.length
       ? []
-      : this.serializeEvidence(evidenceValue, snapshot.selectedEvidence, !shouldSerializeNonStrict);
+      : this.serializeEvidence(evidenceValue, snapshot.selectedEvidence, false);
     const saveKey = this.beginWorkspaceSave(snapshot.workspaceId);
     let referenceCreated = false;
     const directory = this.workspaceDirectory(snapshot.workspaceId);
@@ -664,7 +664,7 @@ export class PackStore {
   ): Promise<void> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (snapshot.candidate) throw new Error("A candidate workspace requires candidate persistence.");
-    const evidence = this.serializeEvidence(evidenceValue, snapshot.selectedEvidence);
+    const evidence = this.serializeEvidence(evidenceValue, snapshot.selectedEvidence, false);
     const saveKey = this.beginWorkspaceSave(snapshot.workspaceId);
     try {
       await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent, directorCreation);
@@ -793,6 +793,14 @@ export class PackStore {
       if (directorCreation && currentEnvelope.directorCreation &&
           JSON.stringify(currentEnvelope.directorCreation) !== JSON.stringify(directorCreation)) {
         throw new Error("The saved Pack creation binding changed.");
+      }
+      if (currentEnvelope.evidence?.length) {
+        const stored = new Map(currentEnvelope.evidence.map((item) => [item.receipt.evidenceId, item]));
+        for (const item of evidence) stored.set(item.receipt.evidenceId, item);
+        evidence = snapshot.selectedEvidence.flatMap((receipt) => {
+          const item = stored.get(receipt.evidenceId);
+          return item && JSON.stringify(item.receipt) === JSON.stringify(receipt) ? [item] : [];
+        });
       }
     } else if (expected.workspaceRevision !== 0 || expected.candidateId !== null ||
         expected.candidateRevision !== null || expected.candidateHash !== null) {
