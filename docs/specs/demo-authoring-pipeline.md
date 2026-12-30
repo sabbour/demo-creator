@@ -15,6 +15,9 @@ are Planned.
 follows the Settings slice in the order below. Its acceptance criteria are
 Planned.
 
+**Status of generating Prototype demo actions from written cues:** Proposed.
+Acceptance checks are Planned.
+
 This specification is for contributors who design and build Demo Creator. It
 defines the logical M1 Demo data contract and the wider authoring pipeline.
 The wider pipeline outside accepted PIPE-RESOURCE-12 and future M2 Pack
@@ -1864,6 +1867,57 @@ Generation requires a ready model connection; a missing or failed connection
 blocks generation only. The author can still edit, validate, save, and review
 the plan.
 
+#### Generate demo actions from written cues — Proposed
+
+Prototype-backed Editions use a separate single-Edition Chat path. The
+author can select an existing Story in the same Project or enter a new
+prompt. The selected Story supplies written cues; the new prompt supplies
+the scenario when no cues exist. M1's description-only generation and
+ordinary Edition Chat behavior stay unchanged.
+
+1. **Create and copy.** In **Create demo**, confirm the exact applied
+   Prototype version, proposed Edition name, and optional source Story in
+   Project Chat and Canvas. The selected Story is copied into the new
+   draft; preserve its narration, cue order, and cue IDs within the Story.
+   Keep existing action IDs when an action is copied or its intent maps to
+   a generated action. Do not copy legacy `componentRef` or its action
+   `target` into the new variant; preserve their written intent in
+   `summary`. Copy Prototype targets and interactions only when the source
+   uses the same exact pin; otherwise leave them unresolved. The source
+   Edition stays untouched. Recheck the Project revision on save; a stale
+   confirmation writes nothing.
+2. **Generate a proposal.** The model receives the selected Story or new
+   prompt and the pinned manifest's allowed interaction catalog, including
+   screen-local targets, action kinds, input schemas, and destinations.
+   The proposal is an ordered sequence of actions, not a new application
+   or narration alone. Existing narration stays unchanged unless the
+   author asks for a rewrite. Treat old action descriptions as intent, not
+   executable commands. Show each cue, starting screen, target, input, and
+   resulting screen before Apply; include an explicit unmapped state when
+   an action cannot be resolved. For ambiguity, identify the cue and ask
+   the author to choose. Never infer a target from a selector or script.
+3. **Review and edit.** Keep the proposal outside the saved Story until
+   guarded Apply. Validate the model's structured response and normalize
+   it against the same manifest used at execution. Show choices for
+   screens and interactions from the pinned manifest, including for
+   unmapped steps. The author can edit a target or input manually, undo
+   and redo the edit, and save it. Preserve typed input values through
+   those operations. Story or action edits reset `reviewState` to `draft`.
+   Reject stale generation results and unsupported targets without
+   changing the Story; ask for a fresh proposal when needed.
+4. **Apply and recover.** Bind the proposal to the Edition, exact
+   Prototype pin, Project revision, and reviewed Story revision. At Apply,
+   recheck all four and validate the full sequence against the pinned
+   manifest. Apply no part of a rejected or stale proposal. Preserve the
+   last saved Story and review state when generation, validation, or
+   save fails. Keep manual editing available; a failed proposal does not
+   block it. Rehearsal requires an explicitly reviewed, resolved Story.
+
+The [Prototype specification](./prototype-agent.md#make-a-demo-from-a-prototype-version--proposed)
+owns preview integrity, execution, and replay. The
+[Stage specification](./playback-and-stage-mode.md#prototype-rehearsal--proposed)
+owns presenter input and the audience view.
+
 #### M1 Copilot connection and context boundary
 
 - **PIPE-M1-AI-1:** Use only the official `@github/copilot-sdk` with the author's
@@ -2165,6 +2219,27 @@ interactions in that version's offline preview instead of using
 `PackComponentRef`.
 [ADR 0050](../architecture/decisions/0050-pin-prototype-preview-for-demos.md)
 records the choice.
+
+| Record | Proposed fields and rules |
+| --- | --- |
+| Prototype-backed `Edition` | Add `prototypeVersionRef: {projectId, prototypeId, revision, contentHash}`. The pin is required and selects the variant. `projectId` and `prototypeId` are non-empty strings; `revision` is a positive integer and `contentHash` is a lowercase 64-character SHA-256 digest. The record contains its own Story and keeps the existing Edition fields. |
+| Prototype `Cue` | `prototypeScreenId` is an optional non-empty screen ID in a draft; omit it when unresolved. It is required before review or rehearsal. `componentRef` is not permitted. The first cue starts at the pinned manifest's `initialScreenId`. A cue does not navigate by naming a screen. |
+| Prototype `PlannedAction` | `target` is the element ID within the cue's current screen. A targeted action requires `prototypeInteraction: {interactionId, input?}` for execution. `interactionId` is a non-empty string. `input` is optional and follows the interaction's input schema; preserve its value when supplied. `hold` has neither `target` nor `prototypeInteraction`. An action without a target must not have `prototypeInteraction`. |
+
+The saved pin resolves through the Project's version records, not through
+an Edition path or the current Prototype draft. The `revision` is the
+applied version revision; `contentHash` is the approved review digest.
+Screen IDs are global within one manifest; target IDs are local to a
+screen. Main checks action kind, target, interaction ID, and input against
+the exact pinned manifest. It rejects mixed legacy and Prototype cue
+targets, and Prototype cue fields in an Edition without a pin. A
+screen-changing action ends its cue; its declared destination is the next
+cue's `prototypeScreenId`. An unresolved copied cue or action can remain
+as written intent in a draft, but every cue must have a manifest screen
+and every targeted action must resolve before review or rehearsal.
+Existing M1 Editions keep their fields and `PackComponentRef` values
+unchanged on save; both nested and split layouts use the same rules.
+Readers that do not support this variant reject it without stripping fields.
 
 **Fixtures.** **PIPE-DM-5:** Pack-backed surfaces read values from the
 Edition's fixture set, so a value such as a cluster name or price agrees on
@@ -3044,6 +3119,15 @@ The following failure rules apply only to later pipeline stages:
 - A failed stage doesn't delete the last successful output of that stage.
 
 ## Acceptance and validation
+
+### Written-cue generation (Planned)
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Existing written cues and a new Chat prompt both produce a reviewable sequence. | Use a controlled two-screen Pack and the real single-Edition generation path. Verify each proposal shows cue, screen, target, input, and destination in order. Compare the existing Story's narration, cue order and IDs before and after copy. Verify the source Edition stays unchanged. | Planned |
+| Manual editing preserves typed values and resets review. | Edit a proposed input, undo and redo, Apply, save and reopen in nested and split layouts. Verify the exact input survives, review resets to draft, and an unmapped copied action remains editable. | Planned |
+| Invalid, stale, and rejected proposals leave the Story unchanged. | Return unsupported targets, ambiguous cues, wrong-screen actions, invalid inputs, and stale results in separate runs. Verify the saved Story and review state are unchanged and each case identifies its cue and repair. Reject a valid proposal and verify no write. | Planned |
+| The new variant preserves legacy storage and exact pins. | Round-trip legacy `PackComponentRef` data, nested and split Prototype Editions, a later Apply, and a removed last Pack link. Copy legacy cues and verify narration, IDs and action intent survive with no `componentRef` or executable target. Verify an unresolved cue saves as a draft but cannot be reviewed or rehearsed. Verify the older pin remains readable and runnable from its saved artifacts. Reject mixed targets and Prototype cue fields without a pin. | Planned |
 
 Keep a criterion Planned until the full criterion has been verified. Fixture
 Results are unit and integration test evidence; they do not prove every

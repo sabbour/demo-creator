@@ -34,6 +34,10 @@ Goals:
 - Stage mode doesn't play narration, captions, or scripted zooms.
 - The player doesn't support touch gestures in the first version.
 
+The forward-only Prototype rehearsal below is Proposed. It is separate
+from the existing full Stage contract; the later key, zoom, annotation, and
+rewind behavior remains unchanged for that contract.
+
 ## Intended behavior and requirements
 
 Requirement IDs use the prefix `PLAY`.
@@ -109,6 +113,44 @@ Stage mode opens with the `?mode=stage` query parameter.
   physical pointer over about 220 ms.
 - **PLAY-21:** A shield above the page blocks real hover and click events, so
   only choreography changes the page.
+
+### Prototype rehearsal — Proposed
+
+This is the first forward-only rehearsal of a Prototype-backed Edition.
+Use the exact reviewed Story and applied Prototype pin from
+[ADR 0050](../architecture/decisions/0050-pin-prototype-preview-for-demos.md).
+It does not require timed choreography, narration, recording, or rewind.
+
+- **PLAY-35 — Verify and start fresh:** Check the saved preview and manifest
+  hashes and compatibility before showing a rehearsal. Preflight runs the
+  reviewed Story in a disposable, isolated instance at `initialScreenId`.
+  It requires at least one visible interaction, checks each screen and
+  target before dispatch, and waits for each action to settle. A
+  screen-changing interaction ends its cue; the next cue must start at
+  its destination. Do not navigate just because a cue names a screen.
+  A missing, disabled, ambiguous, or unusable target, invalid input, or
+  action that never settles fails preflight and identifies the cue and
+  action. The host enforces a 10-second settlement deadline per action
+  in preflight and rehearsal. On expiry, stop dispatch; preserve the last
+  settled audience frame and identify the failed cue and action. After a
+  pass, dispose of preflight and start a fresh audience
+  instance at the initial screen with initial fixture state.
+- **PLAY-36 — Advance one visible change:** Right Arrow runs actions in
+  Story order through the next visible change; navigation is a visible
+  change and ends its cue. Wait for an action to settle before the next
+  dispatch. Holds complete without a timer. Ignore key repeats, presses
+  during a transition, and presses after the final step. This replaces
+  PLAY-9's queued press and PLAY-8's choreography-derived steps for this
+  rehearsal only. The physical pointer moves without sending clicks or
+  hover to the preview. Left Arrow, Z, C, and Esc do nothing in this mode;
+  the later full Stage key contract remains unchanged.
+- **PLAY-37 — Replay and failures:** Replay discards the current instance,
+  run trace, and simulation state. It starts a fresh instance with the same
+  pinned preview and Story at the initial screen, with the initial fixture
+  values restored. It does not rewind or restore prior run state. A failed
+  action keeps the last settled screen visible; report the cue and action
+  only in the authoring view. No error overlay or author controls appear
+  in the audience view. Replay remains available after a failure.
 
 ### Rules for all modes
 
@@ -295,6 +337,9 @@ rename C or let a preview-annotation shortcut change presenter controls.
 | An Alt+Tab glide takes 0.55 × the standard glide duration for the same distance. | Timeline unit test. | Planned |
 | An off-screen target is scrolled into view with an eased scroll before the glide starts. | Frame trace test. | Planned |
 | A runtime error in stage mode never shows an overlay. | Test that throws from a surface during stage playback. | Planned |
+| Prototype rehearsal advances only to visible settled changes and ignores extra input. | Use a two-screen Pack with a field edit and navigation. Verify Right Arrow advances in order, key repeats and presses during transitions do nothing, holds need no timer, and pointer clicks/hover do not reach the preview. Verify Left Arrow, Z, C, and Esc do nothing. | Planned |
+| Prototype preflight and replay use fresh instances. | Run preflight then rehearsal; verify separate instances and initial state. Enter a value, navigate, and replay twice; verify the initial screen and empty field return, then the reviewed value returns when advanced. Repeat after a later Apply and verify the saved pin remains unchanged. | Planned |
+| Prototype failures preserve the last settled screen and expose no audience error. | Reject missing, disabled and ambiguous targets, invalid input, wrong screen, and an action that never settles. Verify expiry at 10 seconds, the cue/action is identified outside the audience view, and no further action dispatches. Force failure mid-run and verify the last settled screen remains; replay starts fresh. | Planned |
 | A typed control call validates ID/payload/preconditions and changes only simulation state. | Drive a fixture through the exported contract; reject invalid/unknown controls and assert no source/network mutation. | Planned |
 | Pause/resume, reset/replay, beat jump and checkpoint seek never duplicate committed actions or pre-create future state. | Race pause with a committed click, inject a stale callback after reset, and compare checkpoint state/actual action logs across modes. | Planned |
 | Published runtime inspection returns immutable snapshots and truthful mode-specific readiness. | Mutate returned state/log values; assert unchanged runtime. Test silent-ready with missing audio and narrated-not-ready with a stale manifest. | Planned |
