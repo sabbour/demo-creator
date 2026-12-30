@@ -301,15 +301,17 @@ export function comparePatternStructure(
       add("component-placement", want, `${got} (misplaced)`);
     }
   }
-  const sameRegionOrder = (items: StructureRecord[], key: (item: StructureRecord) => string) =>
-    items.map((item) => `${key(item)}:${text(item.componentId)}`);
-  const expectedOrder = sameRegionOrder(
-    [...expectedPlacements].sort((a, b) => Number(a.order) - Number(b.order)), (item) => text(item.regionId));
-  const actualOrder = sameRegionOrder(
-    actualPlacements.filter((item) => usedPlacements.has(item)), actualRegionOf);
-  const expectedMatched = expectedOrder.filter((item) => actualOrder.includes(item));
-  if (expectedMatched.join("|") !== actualOrder.filter((item) => expectedMatched.includes(item)).join("|")) {
-    add("component-placement", `order ${expectedMatched.join(", ")}`, `order ${actualOrder.join(", ")} (misordered)`);
+  for (const regionId of new Set(expectedPlacements.map((item) => text(item.regionId)))) {
+    const expectedOrder = expectedPlacements.filter((item) => text(item.regionId) === regionId)
+      .sort((a, b) => Number(a.order) - Number(b.order))
+      .map((item) => text(item.placementId));
+    const actualOrder = actualPlacements.filter((item) => usedPlacements.has(item) && actualRegionOf(item) === regionId)
+      .map((item) => actualPlacement.get(text(item.placementId)) ?? text(item.placementId));
+    const expectedMatched = expectedOrder.filter((item) => actualOrder.includes(item));
+    if (expectedMatched.join("|") !== actualOrder.filter((item) => expectedMatched.includes(item)).join("|")) {
+      add("component-placement", `region ${regionId} order ${expectedMatched.join(", ")}`,
+        `region ${regionId} order ${actualOrder.join(", ")} (misordered)`);
+    }
   }
 
   // Match repeated instances by placement, while native capture IDs can differ from saved IDs.
@@ -1744,7 +1746,15 @@ async function captureComponentLayout(
         const box = element.getBoundingClientRect();
         return style.display !== "none" && style.visibility !== "hidden" &&
           box.width > 0 && box.height > 0;
-      }).slice(0, input.placementLimit);
+      });
+    const logicalElements = componentElements.filter((element) => {
+      const wrapper = element.closest("[data-pack-placement][data-pack-component]");
+      if (!wrapper) return true;
+      if (element.getAttribute("data-component-id") === wrapper.getAttribute("data-pack-component")) return true;
+      return !wrapper.querySelector("[data-component-id]") &&
+        !componentElements.some((other) => other !== element && other.compareDocumentPosition(element) &
+          Node.DOCUMENT_POSITION_FOLLOWING && other.closest("[data-pack-placement][data-pack-component]") === wrapper);
+    }).slice(0, input.placementLimit);
     const ownerRegion = (element: Element) => {
       for (let current: Element | null = element; current; current = current.parentElement) {
         if (regionIds.has(current)) return current;
@@ -1752,7 +1762,7 @@ async function captureComponentLayout(
       return null;
     };
     const placementByRegion = new Map<string, number>();
-    const placements = componentElements
+    const placements = logicalElements
       .map((element, order) => {
         const box = element.getBoundingClientRect();
         const region = ownerRegion(element);
@@ -1777,6 +1787,13 @@ async function captureComponentLayout(
       })
       .sort((left, right) => left.box.y - right.box.y || left.box.x - right.box.x ||
         left.order - right.order);
+    const fieldPlacements = componentElements.filter((element) =>
+      element.matches("input, select, textarea, [contenteditable]")).slice(0, input.fieldLimit).map((element) => ({
+        element,
+        box: element.getBoundingClientRect(),
+        placementId: element.closest("[data-pack-placement][data-pack-component]")?.getAttribute("data-pack-placement") ??
+          placements.find((item) => item.element === element)?.placementId ?? `placement-${componentElements.indexOf(element) + 1}`,
+      }));
 
     const gap = (left: DOMRect, right: DOMRect) => {
       const vertical = Math.max(0, right.top - left.bottom);
@@ -1826,9 +1843,7 @@ async function captureComponentLayout(
     const regionEntries = orderedRegions.map(({ element }, order) =>
       describeRegion(element, order));
 
-    const fields = placements
-      .filter((item) => item.kind === "field")
-      .slice(0, input.fieldLimit)
+    const fields = fieldPlacements
       .map(({ element, placementId, box }) => {
         const formElement = element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
         const explicitLabels = "labels" in formElement
@@ -1910,7 +1925,12 @@ async function captureComponentLayout(
     const preserveLines = (value: string | null | undefined) =>
       (value ?? "").split(/\r?\n/u).map((line) => line.replace(/[ \t]+/gu, " ").trim()).filter(Boolean).join("\n").slice(0, 500);
     const accountSignalRegex = /\b(account|profile|persona|avatar|user[-_ ]?(?:menu|info|profile|button|badge|card|name)|tenant|directory|subscription|signed[-_ ]?in|me[-_ ]?control|current[-_ ]?user)\b/iu;
-    const actionPlacements = placements.filter((item) => item.kind === "action");
+    const actionPlacements = componentElements.filter((element) =>
+      element.matches("button, [role='button']")).slice(0, input.placementLimit).map((element) => ({
+        element,
+        placementId: element.closest("[data-pack-placement][data-pack-component]")?.getAttribute("data-pack-placement") ??
+          placements.find((item) => item.element === element)?.placementId ?? null,
+      }));
     const actions = actionPlacements.map(({ element, placementId }, order) => {
       const ariaLabel = preserveLines(element.getAttribute("aria-label"));
       const title = preserveLines(element.getAttribute("title"));
@@ -1982,9 +2002,9 @@ async function captureComponentLayout(
       order,
       fieldPlacementIds: Array.from(new Set([
         ...splitIds(group, "data-pack-form-fields").filter((id) =>
-          placements.some((item) => item.placementId === id && item.kind === "field")),
-        ...placements.filter((item) =>
-          item.kind === "field" && group.contains(item.element)).map((item) => item.placementId),
+          fieldPlacements.some((item) => item.placementId === id)),
+        ...fieldPlacements.filter((item) =>
+          group.contains(item.element)).map((item) => item.placementId),
         ...placements.filter((item) =>
           splitIds(item.element.closest("[data-pack-form-groups]") ?? item.element, "data-pack-form-groups").includes(
             group.getAttribute("data-pack-form-group") || group.id,

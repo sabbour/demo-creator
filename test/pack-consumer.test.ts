@@ -814,6 +814,12 @@ test("generated form keeps repeated component ownership, current steps, and acti
     alignment: "stretch", density: "comfortable", scroll: "none", sticky: false,
     spacingTokenIds: [], componentPlacementIds: ["first", "second", "third", "fourth", "back", "cancel", "next"],
   }];
+  layout.regions.push({
+    regionId: "nested", role: "content", parentRegionId: "basics", order: 1,
+    bounds: { x: 0, y: 0, width: 700, height: 500 }, columns: 1,
+    alignment: "stretch", density: "comfortable", scroll: "none", sticky: false,
+    spacingTokenIds: [], componentPlacementIds: ["first"],
+  });
   const placement = (placementId: string, componentId: string, order: number, variantId: string | null = null) => ({
     placementId, componentId, regionId: "basics", variantId, stateId: "default", order,
     bounds: { x: 0, y: order * 50, width: 400, height: 40 },
@@ -825,6 +831,8 @@ test("generated form keeps repeated component ownership, current steps, and acti
     placement("fourth", "text-field", 3),
     placement("back", "action", 4), placement("cancel", "action", 5), placement("next", "action", 6),
   ];
+  layout.placements[0]!.regionId = "nested";
+  layout.regions[0].componentPlacementIds = layout.regions[0].componentPlacementIds.filter((id: string) => id !== "first");
   layout.form = {
     groups: ["first", "second", "third", "fourth"].map((field, order) => ({
       groupId: order === 3 ? "basics" : `group-${order + 1}`, name: order === 3 ? 'Choose "Basics"' : `Group ${order + 1}`,
@@ -898,10 +906,12 @@ test("generated form keeps repeated component ownership, current steps, and acti
       placements: Array<{ placementId: string; componentId: string }>;
       form: { groups: Array<{ groupId: string; fieldPlacementIds: string[] }>; steps: Array<{ stepId: string; current: boolean; groupIds: string[]; navigationActionPlacementIds: string[] }>; actions: Array<{ placementId: string; role: string }> };
     };
-    assert.deepEqual(form.regions.map((region) => region.regionId), ["basics"]);
+    assert.deepEqual(form.regions.map((region) => region.regionId), ["basics", "nested"]);
     assert.equal(await page.locator("select").count(), 3);
     assert.equal(await page.locator("input").count(), 1);
-    assert.deepEqual(await page.locator("label").allTextContents(), ["FirstOne", "SecondOne", "ThirdOne", "Fourth"]);
+    assert.deepEqual(await page.locator("label").evaluateAll((labels) =>
+      labels.sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)
+        .map((label) => label.textContent)), ["FirstOne", "SecondOne", "ThirdOne", "Fourth"]);
     assert.doesNotMatch(await page.locator("#root").innerText(), /\)/u);
     assert.deepEqual(form.form.groups.map((group) => group.fieldPlacementIds), [["first"], ["second"], ["third"], ["fourth"], []]);
     assert.equal(form.form.groups.length, 5);

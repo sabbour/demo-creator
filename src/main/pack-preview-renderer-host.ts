@@ -403,13 +403,16 @@ export const previewStructureScript = `(() => {
     wrapper.getAttribute("data-pack-placement")).filter(Boolean));
   const wrapperTargets = new Map();
   for (const wrapper of wrappers) {
-    wrapperTargets.set(wrapper, wrapper);
+    const componentId = wrapper.getAttribute("data-pack-component");
+    const target = Array.from(wrapper.querySelectorAll("[data-component-id]"))
+      .find((element) => visible(element) &&
+        element.closest("[data-pack-placement][data-pack-component]") === wrapper &&
+        element.getAttribute("data-component-id") === componentId);
+    wrapperTargets.set(target ?? wrapper, wrapper);
   }
-  const placementElements = [...Array.from(wrapperTargets.keys()).filter((element) =>
-    !element.matches("[data-component-id], [data-demo-target], button, [role='button'], input, select, textarea, [contenteditable]")),
-  ...Array.from(document.querySelectorAll(
+  const placementElements = [...Array.from(wrapperTargets.keys()), ...Array.from(document.querySelectorAll(
     "[data-component-id], [data-demo-target], button, [role='button'], input, select, textarea, [contenteditable]",
-  ))].filter(visible)
+  )).filter((element) => visible(element) && !element.closest("[data-pack-placement][data-pack-component]"))]
     .sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
     .slice(0, 96);
   const usedPlacementIds = new Set();
@@ -440,18 +443,22 @@ export const previewStructureScript = `(() => {
     if (wrapper) return wrapper.getAttribute("data-pack-placement") || null;
     return placementIds.get(element) || element.getAttribute("data-placement-id") || null;
   };
-  const actionElements = placementElements
-    .filter((element) => element.matches("button, [role='button']"))
+  const actionElements = Array.from(document.querySelectorAll("button, [role='button']"))
+    .filter(visible)
     .map((element, index) => ({ element, index, box: boxOf(element) }))
-    .sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x || a.index - b.index);
+    .sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x || a.index - b.index)
+    .slice(0, 96);
+  const groupElements = Array.from(document.querySelectorAll(
+    "fieldset, [data-form-group], [data-pack-form-group]",
+  )).filter((element) => element.hasAttribute("data-pack-form-group")
+    ? getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden"
+    : visible(element)).slice(0, 24);
+  const groupIds = new Map(groupElements.map((element, index) => [element,
+    element.getAttribute("data-pack-form-group") || element.getAttribute("data-form-group") ||
+      element.id || "group-" + (index + 1)]));
   const form = {
-    groups: Array.from(document.querySelectorAll(
-      "fieldset, [data-form-group], [data-pack-form-group]",
-    )).filter((element) => element.hasAttribute("data-pack-form-group")
-      ? getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden"
-      : visible(element)).slice(0, 24).map((element, index) => ({
-        groupId: element.getAttribute("data-pack-form-group") ||
-          element.getAttribute("data-form-group") || element.id || "group-" + (index + 1),
+    groups: groupElements.map((element) => ({
+        groupId: groupIds.get(element),
         fieldPlacementIds: Array.from(new Set([
           ...(element.getAttribute("data-pack-form-fields") || "").split(",")
             .filter((id) => wrapperIds.has(id)),
@@ -485,10 +492,16 @@ export const previewStructureScript = `(() => {
         stepId: element.getAttribute("data-pack-form-step") ||
           element.getAttribute("data-wizard-step") || element.id || "step-" + (index + 1),
         current: element.getAttribute("data-pack-form-step-current") === "true" ||
-          element.getAttribute("aria-current") === "step",
-        groupIds: (element.getAttribute("data-pack-form-step-groups") || "").split(",").filter(Boolean),
-        navigationActionPlacementIds: (element.getAttribute("data-pack-form-step-actions") || "")
-          .split(",").filter(Boolean),
+          element.getAttribute("aria-current") === "step" || element.getAttribute("data-state") === "current",
+        groupIds: Array.from(new Set([
+          ...(element.getAttribute("data-pack-form-step-groups") || "").split(",").filter(Boolean),
+          ...groupElements.filter((group) => element.contains(group)).map((group) => groupIds.get(group)),
+        ])),
+        navigationActionPlacementIds: Array.from(new Set([
+          ...(element.getAttribute("data-pack-form-step-actions") || "").split(",").filter(Boolean),
+          ...actionElements.filter(({ element: action }) => element.contains(action) ||
+            action.getAttribute("data-step") === String(index + 1)).map(({ element: action }) => controlOwner(action)),
+        ].filter(Boolean))),
       })),
   };
   return { regions, placements, form };
