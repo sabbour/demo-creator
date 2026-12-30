@@ -16,7 +16,7 @@ import {
   type PrototypeStateV1,
   type PrototypeAppliedArtifactsV1,
 } from "../shared/prototype.js";
-import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource, prototypeStageSnapshotSchemaV1,
+import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource, prototypeStageSnapshotSchemaV1, upgradePrototypeStageBridge,
   type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import {
   checkPackConsumerComposition,
@@ -105,10 +105,14 @@ export class PrototypeWorkspace {
   async previewForStage(stageId: string): Promise<string | undefined> {
     const state = await this.readState();
     for (const prototype of state.prototypes) {
-      if (prototype.candidate?.id === stageId && z.string().uuid().safeParse(stageId).success) return prototype.candidate.previewHtml;
+      if (prototype.candidate?.id === stageId && z.string().uuid().safeParse(stageId).success) {
+        const candidate = prototype.candidate;
+        return candidate.manifest ? upgradePrototypeStageBridge(candidate.previewHtml, candidate.manifest) : candidate.previewHtml;
+      }
       for (const version of prototype.versions) {
         if (appliedStageId(state.projectId, prototype.id, version.revision, version.contentHash) === stageId) {
-          return (await this.loadAppliedPrototype(prototype.id, version.revision, version.contentHash)).previewHtml;
+          const applied = await this.loadAppliedPrototype(prototype.id, version.revision, version.contentHash);
+          return upgradePrototypeStageBridge(applied.previewHtml, applied.manifest);
         }
       }
     }

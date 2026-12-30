@@ -88,7 +88,7 @@ export function restrictPrototypeStageNavigation(contents: StageContents): void 
     if (id) stages.set(id, candidate);
   };
   const blocked = (candidate: string, restore = false) => {
-    const script = `for (const frame of document.querySelectorAll("iframe")) { if (frame.getAttribute("src") === ${JSON.stringify(`${prototypeStageScheme}://preview/${candidate}`)}) { frame.dispatchEvent(new Event("prototype-stage-navigation-blocked")); ${restore ? "frame.src = frame.src;" : ""} break; } }`;
+    const script = `for (const frame of document.querySelectorAll("iframe")) { if (frame.getAttribute("src") === ${JSON.stringify(`${prototypeStageScheme}://preview/${candidate}`)}) { frame.dispatchEvent(new Event("prototype-stage-navigation-blocked")); ${restore ? 'if (!frame.hasAttribute("data-prototype-preserve")) frame.src = frame.src;' : ""} break; } }`;
     void contents.mainFrame.executeJavaScript(script).catch(() => undefined);
   };
   contents.on("did-frame-navigate", (_event, url, _code, _status, isMainFrame, processId, routingId) => {

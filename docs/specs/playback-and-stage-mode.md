@@ -152,6 +152,11 @@ It does not require timed choreography, narration, recording, or rewind.
   only in the authoring view. No error overlay or author controls appear
   in the audience view. Replay remains available after a failure.
 
+The rehearsal host upgrades the embedded stage bridge when it serves an
+existing applied preview. The saved preview and its hash remain unchanged.
+The upgrade lets older previews report same-screen changes, including field
+values, SVG updates, and scroll positions.
+
 ### Rules for all modes
 
 - **PLAY-22:** A cursor glide always starts from the cursor's current position.
@@ -337,9 +342,9 @@ rename C or let a preview-annotation shortcut change presenter controls.
 | An Alt+Tab glide takes 0.55 × the standard glide duration for the same distance. | Timeline unit test. | Planned |
 | An off-screen target is scrolled into view with an eased scroll before the glide starts. | Frame trace test. | Planned |
 | A runtime error in stage mode never shows an overlay. | Test that throws from a surface during stage playback. | Planned |
-| Prototype rehearsal advances only to visible settled changes and ignores extra input. | Use a two-screen Pack with a field edit and navigation. Verify Right Arrow advances in order, key repeats and presses during transitions do nothing, holds need no timer, and pointer clicks/hover do not reach the preview. Verify Left Arrow, Z, C, and Esc do nothing. | Planned |
-| Prototype preflight and replay use fresh instances. | Run preflight then rehearsal; verify separate instances and initial state. Enter a value, navigate, and replay twice; verify the initial screen and empty field return, then the reviewed value returns when advanced. Repeat after a later Apply and verify the saved pin remains unchanged. | Planned |
-| Prototype failures preserve the last settled screen and expose no audience error. | Reject missing, disabled and ambiguous targets, invalid input, wrong screen, and an action that never settles. Verify expiry at 10 seconds, the cue/action is identified outside the audience view, and no further action dispatches. Force failure mid-run and verify the last settled screen remains; replay starts fresh. | Planned |
+| Prototype rehearsal advances only to visible settled changes and ignores extra input. | Use a two-screen Pack with a field edit and navigation. Verify Right Arrow advances in order, key repeats and presses during transitions do nothing, holds need no timer, and pointer clicks/hover do not reach the preview. Verify Left Arrow, Z, C, and Esc do nothing. | Planned. Focused controller tests cover ordered visible steps, holds and skipped no-ops. Electron covers field edits, four screens, ignored repeat/rapid presses and the pointer shield. |
+| Prototype preflight and replay use fresh instances. | Run preflight then rehearsal; verify separate instances and initial state. Enter a value, navigate, and replay twice; verify the initial screen and empty field return, then the reviewed value returns when advanced. Repeat after a later Apply and verify the saved pin remains unchanged. | Planned. Focused tests and Electron cover disposable preflight, a fresh audience and repeated Replay; a later Apply remains open. |
+| Prototype failures preserve the last settled screen and expose no audience error. | Reject missing, disabled and ambiguous targets, invalid input, wrong screen, and an action that never settles. Verify expiry at 10 seconds, the cue/action is identified outside the audience view, and no further action dispatches. Force failure mid-run and verify the last settled screen remains; replay starts fresh. | Planned. Focused tests and Electron cover missing targets, a wrong-screen failure, an audience failure and Replay. The remaining failure cases stay open. |
 | A typed control call validates ID/payload/preconditions and changes only simulation state. | Drive a fixture through the exported contract; reject invalid/unknown controls and assert no source/network mutation. | Planned |
 | Pause/resume, reset/replay, beat jump and checkpoint seek never duplicate committed actions or pre-create future state. | Race pause with a committed click, inject a stale callback after reset, and compare checkpoint state/actual action logs across modes. | Planned |
 | Published runtime inspection returns immutable snapshots and truthful mode-specific readiness. | Mutate returned state/log values; assert unchanged runtime. Test silent-ready with missing audio and narrated-not-ready with a stale manifest. | Planned |

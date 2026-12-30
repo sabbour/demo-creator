@@ -399,7 +399,7 @@ import {
   type WelcomeChatState
 } from "../shared/welcome-chat.js";
 import type { PrototypeStateV1 } from "../shared/prototype.js";
-import { prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
+import { prototypeInteractionManifestSchemaV1, prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { createPrototypeStageHost } from "./prototype-stage.js";
 import type { PrototypeInteractionInput, PrototypeVersionRef } from "../shared/model.js";
 import {
@@ -407,6 +407,7 @@ import {
   demoMappingProblems, loadDemoApplied, newDemoEdition, parseDemoInput, sameDemoPin, unmapDemoCue,
   type DemoApplied, type DemoManifest,
 } from "./demo-editor.js";
+import { DemoRehearsal, type RehearsalState } from "./demo-rehearsal.js";
 import { demoActionReview } from "../shared/demo-actions.js";
 
 type View =
@@ -3195,6 +3196,12 @@ let demoCreation: {
 let demoApplied: DemoApplied | undefined;
 let demoAppliedLoading = "";
 let demoAppliedError = "";
+let demoRehearsal: {
+  editionId: string; controller: DemoRehearsal; section: HTMLElement; audience: HTMLElement;
+  frames: HTMLElement; preflight: HTMLElement; status: HTMLElement; start: HTMLButtonElement;
+  next: HTMLButtonElement; replay: HTMLButtonElement; audienceButton: HTMLButtonElement;
+  state: RehearsalState; audienceOpen: boolean;
+} | undefined;
 let demoAppliedErrorPin = "";
 const demoUnmappedInputs = new Map<string, import("../shared/model.js").PrototypeInteractionInput>();
 const selectedPrototypeReferenceIds = new Set<string>();
@@ -5116,6 +5123,9 @@ function setNotice(text: string, isError = false): void {
 }
 
 function updateHeader(): void {
+  if (demoRehearsal && project && view.kind === "edition" && view.id === demoRehearsal.editionId) {
+    updateDemoRehearsalEligibility(findEdition(view.id));
+  }
   projectLabel.textContent = project?.name ?? "No project open";
   saveState.textContent = project
     ? projectAutosaveState.status === "error"
@@ -5355,6 +5365,7 @@ function emptyState(icon: FluentIconName | "copilot", title: string, description
 function changed(edition?: Edition, resetReview = false): void {
   if (resetReview && edition) {
     resetReviewState(edition);
+    if (edition.prototypeVersionRef && typeof closeDemoRehearsal === "function") closeDemoRehearsal(edition.id);
   }
   if (chatUndoId) {
     chatUndoId = null;
@@ -5402,6 +5413,7 @@ function updateReviewBadge(updateMenu = false): void {
   if (reviewButton) {
     reviewButton.textContent = edition.reviewState === "reviewed" ? "Plan reviewed" : "Mark reviewed";
   }
+  updateDemoRehearsalEligibility(edition);
   updatePlanReviewControls();
   updateReviewCopyControls();
 }
@@ -5818,6 +5830,7 @@ async function changeProjectHistory(direction: "undo" | "redo"): Promise<void> {
 }
 
 function render(): void {
+  if (demoRehearsal && (view.kind !== "edition" || view.id !== demoRehearsal.editionId)) closeDemoRehearsal();
   workspace.classList.toggle("pack-creator-open", packScreen);
   renderSidebar();
   if (typeof renderCanvasHost === "function") renderCanvasHost();
@@ -24939,6 +24952,7 @@ function renderEdition(edition: Edition): void {
   heading.append(titleArea, headingActions);
   page.append(heading);
   if (edition.prototypeVersionRef) {
+    page.append(renderDemoRehearsal(edition));
     const pin = edition.prototypeVersionRef;
     const status = document.createElement("section");
     status.className = "demo-pin";
@@ -25059,6 +25073,169 @@ function renderEdition(edition: Edition): void {
 
 function editionReviewNote(): HTMLElement {
   return textElement("p", "This edition is marked as reviewed.", "review-note");
+}
+
+function closeDemoRehearsal(editionId?: string): void {
+  if (!demoRehearsal || (editionId && demoRehearsal.editionId !== editionId)) return;
+  demoRehearsal.controller.close();
+  demoRehearsal.audienceOpen = false;
+  demoRehearsal.section.classList.remove("audience-open");
+  demoRehearsal.section.remove();
+  demoRehearsal = undefined;
+}
+
+function updateDemoRehearsalEligibility(edition: Edition): void {
+  const current = demoRehearsal;
+  if (!current || current.editionId !== edition.id) return;
+  const manifest = getDemoManifest(edition);
+  const busy = current.state.phase === "checking" || current.state.phase === "running";
+  current.start.disabled = busy || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty() || !manifest;
+  if (current.state.phase === "idle") {
+    current.status.textContent = edition.reviewState !== "reviewed" ? "Mark the plan reviewed before rehearsal." :
+      !manifest ? "Loading the applied Prototype stage…" : "";
+  }
+}
+
+function renderDemoRehearsal(edition: Edition): HTMLElement {
+  if (demoRehearsal?.editionId === edition.id) {
+    if (getDemoManifest(edition) && demoRehearsal.state.phase === "idle" && !demoRehearsal.state.screenId) {
+      closeDemoRehearsal();
+    } else {
+      updateDemoRehearsalEligibility(edition);
+      return demoRehearsal.section;
+    }
+  }
+  closeDemoRehearsal();
+  const section = document.createElement("section");
+  section.className = "demo-rehearsal";
+  section.setAttribute("aria-label", "Rehearsal");
+  const heading = textElement("h2", "Rehearsal");
+  const instructions = textElement("p", "Run a disposable check, then play the reviewed Story. Right Arrow advances. F11 opens or closes the audience view. R replays.", "section-description");
+  const controls = document.createElement("div");
+  controls.className = "demo-rehearsal-controls";
+  const start = button("Rehearse", () => { void demoRehearsal?.controller.start(); }, { className: "button button-primary" });
+  start.id = "demo-rehearse";
+  const next = button("Next · Right Arrow", () => { void demoRehearsal?.controller.advance(); }, { disabled: true });
+  next.id = "demo-next";
+  const replay = button("Replay", () => { void demoRehearsal?.controller.start(); }, { disabled: true });
+  replay.id = "demo-replay";
+  const audienceButton = button("Audience view · F11", () => toggleDemoAudience(), { disabled: true });
+  audienceButton.id = "demo-audience";
+  controls.append(start, next, replay, audienceButton);
+  const status = textElement("p", "", "demo-rehearsal-status");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  const audience = document.createElement("div");
+  audience.className = "demo-rehearsal-audience";
+  audience.setAttribute("aria-label", "Audience stage");
+  const frames = document.createElement("div");
+  frames.className = "demo-rehearsal-frames";
+  const shield = document.createElement("div");
+  shield.className = "demo-rehearsal-shield";
+  shield.setAttribute("aria-hidden", "true");
+  const preflight = document.createElement("div");
+  preflight.className = "demo-rehearsal-preflight";
+  preflight.setAttribute("aria-hidden", "true");
+  audience.append(frames, shield);
+  section.append(heading, instructions, controls, status, audience, preflight);
+  const state: RehearsalState = { phase: "idle", message: "", cueIndex: 0, actionIndex: 0,
+    screenId: getDemoManifest(edition)?.initialScreenId ?? "" };
+  const controller = new DemoRehearsal(structuredClone(edition), getDemoManifest(edition) ?? {
+    schemaVersion: 1, initialScreenId: "", screens: [], interactions: [],
+  }, (disposable) => {
+    const current = demoRehearsal;
+    const applied = getDemoManifest(edition) ? demoApplied : undefined;
+    if (!applied || !current) throw new Error("The applied Prototype stage is unavailable. Reopen the project or apply a demo-ready version.");
+    if (!applied.stageId) throw new Error("The applied Prototype stage is unavailable.");
+    const frame = document.createElement("iframe");
+    frame.className = "demo-rehearsal-frame";
+    frame.title = disposable ? "Disposable rehearsal check" : "Audience stage";
+    frame.tabIndex = -1;
+    frame.sandbox.add("allow-scripts");
+    frame.src = prototypeStageUrl(applied.stageId);
+    const mount = disposable ? current.preflight : current.frames;
+    if (disposable) mount.replaceChildren(frame);
+    else {
+      frame.setAttribute("data-prototype-preserve", "");
+      if (mount.firstElementChild) {
+        frame.classList.add("demo-rehearsal-pending");
+        mount.append(frame);
+      } else mount.append(frame);
+    }
+    let blocked = false;
+    let rejectBlocked: ((error: Error) => void) | undefined;
+    const host = createPrototypeStageHost(frame, prototypeInteractionManifestSchemaV1.parse(applied.manifest), {
+      onNavigationBlocked: () => {
+        blocked = true;
+        rejectBlocked?.(new Error("Prototype preview navigation was blocked."));
+      },
+    });
+    void host.ready.then(() => {
+      if (!disposable && frame.parentElement === mount) {
+        frame.classList.remove("demo-rehearsal-pending");
+        for (const child of Array.from(mount.children)) if (child !== frame) child.remove();
+      }
+    }, () => undefined);
+    const close = host.close.bind(host);
+    return { ready: host.ready, getSnapshot: host.getSnapshot,
+      dispatch: (action) => {
+        if (blocked) return Promise.reject(new Error("Prototype preview navigation was blocked."));
+        return Promise.race([host.dispatch(action), new Promise<never>((_, reject) => { rejectBlocked = reject; })])
+          .finally(() => { rejectBlocked = undefined; });
+      },
+      close: () => { close(); if (disposable && frame.parentElement === mount) frame.remove();
+        else if (frame.parentElement === mount && frame.classList.contains("demo-rehearsal-pending")) frame.remove(); } };
+  }, (next) => {
+    const current = demoRehearsal;
+    if (!current || current.controller !== controller) return;
+    current.state = next;
+    const running = next.phase === "checking" || next.phase === "running";
+    current.start.disabled = running || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty();
+    current.next.disabled = next.phase !== "ready";
+    current.replay.disabled = running || next.phase === "idle";
+    current.audienceButton.disabled = next.phase === "idle" || next.phase === "checking" ||
+      (next.phase === "failed" && !current.audienceOpen);
+    current.status.textContent = next.message || (next.phase === "checking" ? "Checking the reviewed Story…" :
+      next.phase === "running" ? "Running the next action…" : next.phase === "finished" ? "Finished. Replay starts from the initial screen." :
+        next.phase === "ready" ? `Ready · ${next.screenId}` : next.phase === "failed" ? "Rehearsal failed." : "");
+    current.status.classList.toggle("demo-rehearsal-error", next.phase === "failed");
+    current.section.classList.toggle("audience-open", current.audienceOpen);
+  });
+  demoRehearsal = { editionId: edition.id, controller, section, audience, frames, preflight, status,
+    start, next, replay, audienceButton, state, audienceOpen: false };
+  start.disabled = edition.reviewState !== "reviewed" || isDirty() || !getDemoManifest(edition);
+  if (edition.reviewState !== "reviewed") status.textContent = "Mark the plan reviewed before rehearsal.";
+  else if (!getDemoManifest(edition)) status.textContent = "Loading the applied Prototype stage…";
+  return section;
+}
+
+function toggleDemoAudience(): void {
+  const current = demoRehearsal;
+  if (!current || !["ready", "running", "finished", "failed"].includes(current.state.phase) ||
+      (current.state.phase === "failed" && !current.audienceOpen)) return;
+  current.audienceOpen = !current.audienceOpen;
+  current.section.classList.toggle("audience-open", current.audienceOpen);
+  current.audienceButton.textContent = current.audienceOpen ? "Exit audience view · F11" : "Audience view · F11";
+}
+
+function handleDemoRehearsalKey(event: KeyboardEvent): void {
+  const current = demoRehearsal;
+  if (!current || !current.section.isConnected || event.target instanceof Element &&
+      event.target.closest("input, textarea, select, [contenteditable=true], [role=textbox]")) return;
+  if (event.key === "F11") {
+    if (!current.audienceButton.disabled) { event.preventDefault(); toggleDemoAudience(); }
+    return;
+  }
+  if (!["ready", "running", "finished", "failed"].includes(current.state.phase)) return;
+  if (["ArrowLeft", "ArrowRight", "z", "Z", "y", "Y", "c", "C", "Escape"].includes(event.key)) {
+    if (event.key === "ArrowRight" && event.repeat) { event.preventDefault(); return; }
+    if (event.key !== "ArrowRight" || current.state.phase !== "ready") { event.preventDefault(); event.stopPropagation(); return; }
+    event.preventDefault();
+    void current.controller.advance();
+  } else if (event.key.toLowerCase() === "r" && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    void current.controller.start();
+  }
 }
 
 function editionMenuActions(edition: Edition): Parameters<typeof fluentDocumentMenu>[1] {
@@ -28040,6 +28217,7 @@ window.addEventListener("blur", () => {
   if (project && isDirty() && !isWorkspaceBusy()) void flushProjectEdits().catch(() => updateHeader());
 });
 document.addEventListener("keydown", event => {
+  if (event.defaultPrevented) return;
   if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
   const key = event.key.toLowerCase();
   if (key !== "z" && key !== "y") return;
@@ -28050,6 +28228,7 @@ document.addEventListener("keydown", event => {
     run(() => changeProjectHistory(direction));
   }
 });
+document.addEventListener("keydown", handleDemoRehearsalKey, true);
 retryChatStateButton.addEventListener("click", () => run(async () => {
   if (isHomeDestination()) {
     if (await persistWelcomeChatState()) {
