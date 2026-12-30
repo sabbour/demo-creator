@@ -107,7 +107,7 @@ Requirement IDs use the prefix `SET`.
   | --- | --- |
   | Story drafting, component generation, and explanations | GitHub Copilot models, or a Microsoft Foundry LLM deployment |
   | Closed-ended decisions | Microsoft Foundry with Microsoft-Decision-1 |
-  | TTS synthesis | Microsoft Foundry with Azure AI Speech |
+  | TTS synthesis | [Narration in Settings](#narration-in-settings) for local export; Microsoft Foundry with Azure AI Speech for production casts |
   | Video speech transcription (Proposed) | An existing, verified Azure AI Speech resource and the author's per-analysis audio consent |
   | Site publish | Azure with a Static Web Apps resource |
   | Delivery to OneDrive or SharePoint | Microsoft 365 with a destination folder |
@@ -191,6 +191,46 @@ Requirement IDs use the prefix `SET`.
   operating system credential store. The proposed speech-to-text check must
   verify the authentication path used by the actual transcription endpoint;
   it must not treat TTS readiness as sufficient.
+
+### Narration in Settings
+
+**SET-37 — Choose a voice.** For [local MP4 export](./render-and-delivery.md#local-mp4-export),
+add **Narration** to Settings, separate from **Voice input** (local
+dictation). Use the existing Settings rows, search and keyboard navigation.
+Show the Azure command-line interface (CLI) account, tenant and subscription
+in use. Let the author specify an existing Speech or Foundry resource
+by its full Azure resource
+ID, its Azure region and a voice short name. Explain where to sign in or
+switch accounts with the Azure CLI. Apply SET-36 to setup. Opening Settings
+reads local state; it does not start synthesis.
+
+**SET-38 — Test and save.** Show the fixed sample sentence and explain
+that **Test voice** sends it to Azure Speech and can incur charges. Test
+the draft selection at the natural speaking rate. Require playable audio
+and valid word times from the [same synthesis](./demo-authoring-pipeline.md#speech-audio-for-local-export).
+Play the sample and announce the result beside the controls. **Save**
+commits the tested selection to `app-settings.json` through `AppSettingsStore`.
+Store identifiers only. A changed selection, account switch or late result
+cannot authorize Save. A failed test or write keeps the last saved selection.
+After restart, show the saved values and require a fresh test before use.
+A successful test of unchanged saved values restores readiness immediately.
+For a new selection, readiness starts when Save succeeds.
+Distinguish sign-in, access, resource or region, voice, timing, timeout and
+save failures. Give a specific retry action and keep keyboard focus in context.
+
+**SET-39 — Authorize Speech.** Main validates the tenant, subscription and
+`Microsoft.CognitiveServices/accounts` resource ID, region and voice. Bind
+the CLI account and tenant to that subscription. Acquire a short-lived
+Entra token for `https://cognitiveservices.azure.com` in Main. Pass
+`aad#<resource-id>#<token>` to the Microsoft Speech SDK for the selected
+region. Use a validated region and the SDK's Azure service address, never
+a caller-supplied URL or shell command. Require synthesis access, not
+resource management. Do not fall back to a key or a different account.
+Keep CLI output, tokens, service errors and narration out of logs, settings
+and diagnostics. Disable SDK tracing and telemetry. The trusted Settings
+interface receives status, safe errors and the test sample, never a token
+or a general synthesis command. This test grants no transcription access.
+See [ADR 0051](../architecture/decisions/0051-render-the-pinned-stage-with-timed-speech.md).
 
 ### Least privilege and safety
 
@@ -643,6 +683,8 @@ using the store's saved manifest, not PATH lookup.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| Narration saves the tested voice separately from dictation (SET-37–39). | With fake CLI and Speech providers, test a draft, change the voice during the request, then test and save again. Restart and check the saved identifiers, fresh-test prompt, unchanged dictation and zero background requests. Fail sign-in, access, region, voice and save separately. Verify recovery text, keyboard access and preservation of the prior selection. | Planned |
+| Speech requests stay bound to the chosen account and resource. | Reject untrusted frames, malformed IDs, a switched account and a stale test before synthesis. Inspect the fake provider request and scan renderer replies, logs, settings and project files for seeded credentials and raw failures. | Planned |
 | SET-36 requires connected Copilot for setup while preserving local work and checks. | Cover first start, Settings entry, saved setup, failed/checking readiness, disconnect before an effect, and reconnect. Assert the connection-required message, reachable Copilot connection/check actions, no host-authored offline setup fallback, no Foundry substitution for the setup prerequisite, preserved drafts, and deliberate continuation with current approvals. Run existing guarded local editing, saving, recovery, and deterministic tool checks while disconnected; assert no automatic model call or resource effect. | Planned |
 | Each connection's **Test** reports Needs sign-in when signed out, Missing permission when a required action is denied, Missing resource when a required resource is absent, and Connected when all checks pass. | Integration test per connection with test accounts set up for each state. | Planned |
 | A denied sharing link (`logicalPermissionAccessDenied`) with working read and write shows Connected with a warning and manual sharing guidance. | Test with a stubbed Graph response. | Planned |

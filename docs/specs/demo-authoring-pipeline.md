@@ -3033,12 +3033,13 @@ proposals.
 - **Stable targets.** Choreography refers to elements only through
   `data-demo-target` values that a pack declares. See
   [Product packs](./product-packs.md#fixture-schema-and-stable-targets).
-- **Speech service.** TTS uses Azure AI Speech through the Microsoft Foundry
-  connection that the
-  [setup and connections wizard](./setup-and-connections-wizard.md) proposes.
-  The app sends narration text and voice names, and receives audio and
-  word-boundary events. It sends no other project data. Synthesis doesn't
-  start until the wizard reports the connection as ready. Video STT is a
+- **Speech service.** Local export uses one Azure AI Speech voice from
+  [Narration in Settings](./setup-and-connections-wizard.md#narration-in-settings).
+  The wider production pipeline uses the Microsoft Foundry connection in
+  the [setup and connections wizard](./setup-and-connections-wizard.md).
+  Once the selected connection is ready, the app sends narration text and
+  voice names and receives audio and word-boundary events. It sends no
+  other project data. Video STT is a
   separate proposal: after explicit analysis consent, it may send only the
   locally extracted audio to an already configured Speech endpoint. The app
   has no STT integration, and TTS readiness alone does not establish STT
@@ -3067,6 +3068,48 @@ proposals.
   compatibility before enabling them. Pack serialization and exact component
   resolution use [Product Pack format](./product-pack-format.md). A local
   preview or render has no implicit publish authority.
+
+### Speech audio for local export
+
+For [local MP4 export](./render-and-delivery.md#local-mp4-export), Main
+passes one saved cue at a time to the service in `src/main/speech-service.ts`.
+The service exposes this interface inside Main, not over the renderer bridge:
+
+```ts
+export type SpeechStatus =
+  | { ready: false; reason: string }
+  | { ready: true; revision: string; resourceId: string; voice: string; region: string };
+export type SpeechClip = {
+  wav: Buffer;
+  durationMs: number;
+  words: readonly { text: string; startMs: number; endMs: number }[];
+};
+export interface SpeechService {
+  getStatus(): Promise<SpeechStatus>;
+  synthesize(text: string, revision: string, signal: AbortSignal): Promise<SpeechClip>;
+}
+```
+
+Main creates one `speechService` in `src/main/app.ts` for Settings and
+export. `getStatus()` reads local readiness without contacting Azure.
+`revision` identifies the saved, tested account, resource, region and
+voice. Check it before each call and before accepting the result.
+Reject a stale revision, cancellation or
+provider failure with a safe error. Never retry a billable call automatically.
+
+Send plain narration at natural speed. Return the original 24 kHz, 16-bit
+mono PCM WAV (uncompressed audio) and spoken words from that request.
+Measure `durationMs` from the original sample count. Filter out punctuation
+and sentence events. Divide the SDK's 100-nanosecond offsets and durations
+by 10,000 to get cue-relative milliseconds without rounding. Require a
+valid, nonempty WAV and a nonempty list of words with text, finite,
+nonnegative, ordered starts and positive durations. Preserve the original
+bytes and word times for the job. If a word ends beyond the samples, the
+exporter applies PIPE-ST-6 to a working copy before
+[scheduling](./playback-and-stage-mode.md#timed-prototype-playback).
+Bound request time, response size and padding. Reject incomplete, malformed
+or excessive results instead of estimating times. See
+[ADR 0051](../architecture/decisions/0051-render-the-pinned-stage-with-timed-speech.md).
 
 ## Failure and recovery
 
@@ -3356,6 +3399,7 @@ The following criteria remain planned for later milestones:
 | A `select` action always opens the dropdown before the option is clicked. | Preflight test that records the dropdown open state at the click time. | Planned |
 | Changing one cue's narration reruns TTS for that cue only. | Pipeline test that compares stage hashes before and after the edit. | Planned |
 | TTS never uses a prosody rate below the voice default. | Unit test of the generated synthesis markup. | Planned |
+| Local export receives the measured words and audio from one synthesis. | Feed a synthetic WAV and SDK events with punctuation, pauses and a final word past the samples. Compare original bytes, sample duration, fractional word offsets and zero padding. Reject missing, reversed, invalid or excessive events, corrupt audio, timeout, cancellation and stale results. | Planned |
 | When the last word boundary ends after the WAV, padding covers it, the original WAV and events stay byte-identical, and every appended sample is zero. | Unit test with a recorded HD voice response. | Planned |
 | Every action fires exactly once, in order, with drift under 100 ms. | Preflight on a sample edition. | Planned |
 | No idle period exceeds 5 s unless `describesHeldScreen` is set. | Timing layout test with a cue that idles for 5.1 s. | Planned |
