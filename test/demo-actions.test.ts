@@ -6,7 +6,7 @@ import { ChatService } from "../src/main/chat-service.js";
 import type { CopilotService } from "../src/main/copilot.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import { buildStoryDiff, validateChatSinglePrompt } from "../src/shared/chat.js";
-import { demoActionReview, demoMappingProblems, normalizeDemoProposal, prototypeGoalCoverageProblem, type DemoApplied } from "../src/shared/demo-actions.js";
+import { demoActionReview, demoMappingProblems, normalizeDemoProposal, prototypeGoalCoverageProblem, prototypeGoalPath, type DemoApplied, type DemoManifest } from "../src/shared/demo-actions.js";
 import type { Edition, Story } from "../src/shared/model.js";
 import { generatedDemoChatResponseSchema, normalizeGeneratedChatResponse, validateProject } from "../src/shared/validation.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
@@ -219,4 +219,112 @@ test("goal coverage rejects missing typing and follows reachable screens, withou
     { id: "second", narration: "Enter a second value.", actions: [] }] }, onlyInitial)!, /reachable type interaction/u);
   assert.match(prototypeGoalCoverageProblem({ cues: [{ id: "first", narration: "Open the next screen.", actions: [] },
     { id: "second", narration: "Enter a second value.", actions: [] }] }, disconnected)!, /reachable transition/u);
+});
+
+const goalManifest: DemoManifest = {
+  schemaVersion: 1, initialScreenId: "welcome",
+  screens: [
+    { screenId: "welcome", controls: [{ target: "show-records", kind: "click" }] },
+    { screenId: "catalog", controls: [{ target: "open-record", kind: "click" }, { target: "open-entry-form", kind: "click" }] },
+    { screenId: "record", controls: [{ target: "return-to-list", kind: "click" }] },
+    { screenId: "entry-form", controls: [{ target: "entry-name", kind: "type" }] },
+  ],
+  interactions: [
+    { interactionId: "show", screenId: "welcome", target: "show-records", kind: "click", destinationScreenId: "catalog" },
+    { interactionId: "record", screenId: "catalog", target: "open-record", kind: "click", destinationScreenId: "record" },
+    { interactionId: "return", screenId: "record", target: "return-to-list", kind: "click", destinationScreenId: "catalog" },
+    { interactionId: "form", screenId: "catalog", target: "open-entry-form", kind: "click", destinationScreenId: "entry-form" },
+    { interactionId: "name", screenId: "entry-form", target: "entry-name", kind: "type", input: { type: "string", required: true } },
+  ],
+};
+
+const goalStory: Story = { cues: [
+  { id: "1", narration: "Start with the sample records.", actions: [{ id: "a1", kind: "click", summary: "Show the synthetic record list." }] },
+  { id: "2", narration: "Open a sample record to see its details.", actions: [{ id: "a2", kind: "click", summary: "Open one sample record." }] },
+  { id: "3", narration: "Return to the record list.", actions: [{ id: "a3", kind: "click", summary: "Go back to the record list." }] },
+  { id: "4", narration: "Show the blank entry form.", actions: [{ id: "a4", kind: "click", summary: "Open the entry form." }] },
+  { id: "5", narration: "Enter the sample name.", actions: [{ id: "a5", kind: "type", summary: "Enter 'Example' as the sample entry name." }] },
+] };
+
+test("goal path combines narration and action intent and selects the complete ordered route in either manifest order", () => {
+  const expected = ["show-records", "open-record", "return-to-list", "open-entry-form", "entry-name"];
+  for (const manifest of [goalManifest, { ...goalManifest, interactions: [...goalManifest.interactions].reverse() }]) {
+    const path = prototypeGoalPath(goalStory, manifest);
+    assert.equal(path.problem, undefined);
+    assert.deepEqual(path.interactions.map((item) => item.target), expected);
+  }
+  const actionOnly = structuredClone(goalStory);
+  actionOnly.cues[3]!.narration = "Display a blank page.";
+  actionOnly.cues[3]!.actions[0]!.summary = "Navigate to the entry-form!";
+  assert.deepEqual(prototypeGoalPath(actionOnly, goalManifest).interactions.map((item) => item.target), expected);
+  const narrationOnly = structuredClone(goalStory);
+  narrationOnly.cues[3]!.narration = "Opening the entry: form.";
+  narrationOnly.cues[3]!.actions[0]!.summary = "Continue.";
+  assert.deepEqual(prototypeGoalPath(narrationOnly, goalManifest).interactions.map((item) => item.target), expected);
+});
+
+test("goal path distinguishes destinations and targets, prefers whole tokens and keeps ties stable", () => {
+  const manifest = structuredClone(goalManifest);
+  manifest.screens[1]!.controls = [...manifest.screens[1]!.controls, { target: "open-entry-form-alternate", kind: "click" }];
+  manifest.interactions = [manifest.interactions[0]!,
+    { interactionId: "alternate", screenId: "catalog", target: "open-entry-form-alternate", kind: "click", destinationScreenId: "entry-form" },
+    ...manifest.interactions.slice(1)];
+  assert.equal(prototypeGoalPath(goalStory, manifest).interactions[3]?.interactionId, "form");
+  const same = structuredClone(manifest);
+  same.screens[1]!.controls = [...same.screens[1]!.controls, { target: "form-shortcut", kind: "click" }];
+  same.interactions = [same.interactions[0]!, { interactionId: "shortcut", screenId: "catalog", target: "form-shortcut",
+    kind: "click", destinationScreenId: "entry-form" }, ...same.interactions.slice(1)];
+  assert.equal(prototypeGoalPath(goalStory, same).interactions[3]?.interactionId, "form");
+  same.interactions = same.interactions.filter((item) => item.interactionId !== "form");
+  same.interactions = same.interactions.map((item) => item.interactionId === "alternate" ?
+    { ...item, target: "entry-form" } : item);
+  same.screens[1]!.controls = same.screens[1]!.controls.map((item) => item.target === "open-entry-form-alternate" ?
+    { ...item, target: "entry-form" } : item);
+  assert.equal(prototypeGoalPath(goalStory, same).interactions[3]?.interactionId, "alternate");
+  same.interactions = same.interactions.filter((item) => item.interactionId !== "shortcut");
+  same.interactions = [...same.interactions, { interactionId: "also-form", screenId: "catalog", target: "entry_form", kind: "click",
+    destinationScreenId: "entry-form" }];
+  same.screens[1]!.controls = [...same.screens[1]!.controls, { target: "entry_form", kind: "click" }];
+  assert.equal(prototypeGoalPath(goalStory, same).interactions[3]?.interactionId, "alternate");
+  assert.equal(prototypeGoalPath(goalStory, { ...same, interactions: [...same.interactions].reverse() })
+    .interactions[3]?.interactionId, "also-form");
+});
+
+test("goal path preserves explicit mappings and rejects a missing named destination rather than a weaker route", () => {
+  const explicit = structuredClone(goalStory);
+  explicit.cues[3]!.actions[0]!.target = "open-record";
+  explicit.cues[3]!.actions[0]!.prototypeInteraction = { interactionId: "record" };
+  const mapped = prototypeGoalPath(explicit, goalManifest);
+  assert.equal(mapped.interactions[3]?.interactionId, "record");
+  assert.match(mapped.problem!, /Cue 5.*reachable type/u);
+
+  const missing = structuredClone(goalManifest);
+  missing.interactions = missing.interactions.filter((item) => item.interactionId !== "form");
+  missing.screens[1]!.controls = [...missing.screens[1]!.controls, { target: "open-form", kind: "click" }];
+  missing.interactions = [...missing.interactions, { interactionId: "weaker", screenId: "catalog", target: "open-form", kind: "click",
+    destinationScreenId: "record" }];
+  const negative = prototypeGoalPath(goalStory, missing);
+  assert.match(negative.problem!, /Cue 4.*reachable transition.*entry-form/u);
+  assert.deepEqual(negative.interactions.map((item) => item.target), ["show-records", "open-record", "return-to-list"]);
+  const disconnected = structuredClone(goalManifest);
+  disconnected.interactions = disconnected.interactions.filter((item) => item.interactionId !== "name");
+  assert.match(prototypeGoalPath(goalStory, disconnected).problem!, /Cue 5.*reachable type/u);
+});
+
+test("goal path treats punctuation and camel case as boundaries without matching substrings", () => {
+  const manifest = structuredClone(goalManifest);
+  manifest.screens = manifest.screens.map((screen) => screen.screenId === "entry-form" ?
+    { ...screen, screenId: "entryForm" } : screen);
+  manifest.interactions = manifest.interactions.map((item) => item.destinationScreenId === "entry-form" ?
+    { ...item, destinationScreenId: "entryForm" } : item.screenId === "entry-form" ? { ...item, screenId: "entryForm" } : item);
+  const story = structuredClone(goalStory);
+  story.cues[3]!.narration = "Show the blank entry, form.";
+  story.cues[3]!.actions[0]!.summary = "Open: the entry/form.";
+  assert.equal(prototypeGoalPath(story, manifest).interactions[3]?.destinationScreenId, "entryForm");
+  const partial = structuredClone(manifest);
+  partial.screens[3]!.screenId = "entry-formal";
+  partial.interactions = partial.interactions.map((item) => item.destinationScreenId === "entryForm" ?
+    { ...item, destinationScreenId: "entry-formal", target: "open-formal" } : item);
+  partial.interactions = partial.interactions.map((item) => item.screenId === "entryForm" ? { ...item, screenId: "entry-formal" } : item);
+  assert.match(prototypeGoalPath(story, partial).problem!, /Cue 4.*reachable transition/u);
 });
