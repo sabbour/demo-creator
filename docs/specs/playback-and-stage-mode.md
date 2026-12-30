@@ -203,10 +203,12 @@ fresh, isolated capture instance at the same size. Use the saved screens,
 targets, interactions, inputs and destinations in Story order. Dispatch
 each non-hold action exactly once, including actions after the last visible
 change. Preserve PLAY-38 motion and settlement checks. Drive motion waits,
-pointer positions and typing increments from the output frame clock rather
-than the speed of the encoder. Wait for each frame to paint before capture.
-Keep a separate 10-second deadline for an unresponsive Stage. A hold leaves
-the current screen intact and dispatches nothing.
+pointer positions, typing increments, preview timers and settlement checks
+from the same output frame clock. Wait for each frame to paint before
+capture. Pause the clock while the encoder catches up. Keep a separate
+10-second wall-clock deadline for an unresponsive Stage, excluding time
+waiting for the encoder. A hold leaves the screen intact and dispatches
+nothing.
 
 **PLAY-EXPORT-2 — Match words to actions.** For narration, show the
 [measured words](./demo-authoring-pipeline.md#speech-audio-for-local-export)
@@ -225,7 +227,10 @@ chooses **search** at 0.8 s and **open** at 3.2 s, those actions start
 at frames 24 and 96 of a 30-frame-per-second cue. A longer pause before
 **open** moves the second action with the word. Complete each action before
 the next starts. If they overlap, name both actions and let the author
-choose another word without another Speech call. A hold occupies the gap
+choose another word without another Speech call. Discard the partial
+capture and restart at frame zero with a fresh Stage and the same clips.
+If no word fits, offer silent export or a return to Story editing and
+review. A hold occupies the gap
 to the next action or the end of the cue. A cue with no interactions keeps
 its screen for the clip. Finish the last motion and play the whole padded
 clip before advancing. Extend the shorter track with the settled screen
@@ -427,7 +432,7 @@ rename C or let a preview-annotation shortcut change presenter controls.
 | Generic motion is visible and bounded in an isolated audience stage. | In Electron, observe intermediate pointer frames, release before one click, partial and final Unicode typing, offscreen and obstructed targets, replay/reset, two sizes, key repeats and late actions. Verify preflight has identical steps and no authored coordinates or timing. | Planned |
 | Direct Play and F11 fill native display bounds, restore prior author state, and keep canvas sizing aligned. | In packaged Windows Electron, check actual display and content bounds, replay and F11 from windowed and already-fullscreen starts; resize the pane, check scaled targets and pointer alignment, and verify iframe fullscreen requests are denied. | Planned |
 | Timed actions follow their words, not the cue start. | Use two actions in one cue and select the second occurrence of a word. Move that word by 600 ms in the fake audio and events. At 30 frames per second, check that only the second start moves by 18 frames. Reject stale, reversed, missing and overlapping choices. Check a hold-only cue and a long final action. | Planned |
-| Capture keeps manual playback intact. | Compare a manual run with a silent export of the same pin: ordered dispatches, typed values, destinations and visible state. Slow the encoder and inspect intermediate motion frames. Run Right Arrow and Replay again after cancellation. | Planned |
+| Capture keeps manual playback intact. | Compare a manual run with a silent export of the same pin: ordered dispatches, typed values, destinations and visible state. Slow the encoder and compare intermediate motion and settlement frames. Correct an overlap after typing and verify a fresh initial field and no new Speech call. Run Play, Right Arrow, F11 and Replay after cancellation. | Planned |
 | A typed control call validates ID/payload/preconditions and changes only simulation state. | Drive a fixture through the exported contract; reject invalid/unknown controls and assert no source/network mutation. | Planned |
 | Pause/resume, reset/replay, beat jump and checkpoint seek never duplicate committed actions or pre-create future state. | Race pause with a committed click, inject a stale callback after reset, and compare checkpoint state/actual action logs across modes. | Planned |
 | Published runtime inspection returns immutable snapshots and truthful mode-specific readiness. | Mutate returned state/log values; assert unchanged runtime. Test silent-ready with missing audio and narrated-not-ready with a stale manifest. | Planned |

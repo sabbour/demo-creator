@@ -199,9 +199,9 @@ add **Narration** to Settings, separate from **Voice input** (local
 dictation). Use the existing Settings rows, search and keyboard navigation.
 Show the Azure command-line interface (CLI) account, tenant and subscription
 in use. Let the author specify an existing Speech or Foundry resource
-by its full Azure resource
-ID, its Azure region and a voice short name. Explain where to sign in or
-switch accounts with the Azure CLI. Apply SET-36 to setup. Opening Settings
+by its full Azure resource ID, its Azure region and a voice short name.
+Explain how to sign in or switch accounts with the Azure CLI.
+Apply SET-36 to setup. Opening Settings
 reads local state; it does not start synthesis.
 
 **SET-38 — Test and save.** Show the fixed sample sentence and explain
@@ -221,7 +221,11 @@ save failures. Give a specific retry action and keep keyboard focus in context.
 **SET-39 — Authorize Speech.** Main validates the tenant, subscription and
 `Microsoft.CognitiveServices/accounts` resource ID, region and voice. Bind
 the CLI account and tenant to that subscription. Acquire a short-lived
-Entra token for `https://cognitiveservices.azure.com` in Main. Pass
+Entra token for `https://cognitiveservices.azure.com` in Main. Bind the
+test to the selected tenant and principal IDs. Before sending the sample
+or any cue, match both IDs from the acquired credential to that selection.
+If either is missing or differs, stop and ask the
+author to test again. A subscription match alone is insufficient. Pass
 `aad#<resource-id>#<token>` to the Microsoft Speech SDK for the selected
 region. Use a validated region and the SDK's Azure service address, never
 a caller-supplied URL or shell command. Require synthesis access, not
@@ -684,7 +688,7 @@ using the store's saved manifest, not PATH lookup.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Narration saves the tested voice separately from dictation (SET-37–39). | With fake CLI and Speech providers, test a draft, change the voice during the request, then test and save again. Restart and check the saved identifiers, fresh-test prompt, unchanged dictation and zero background requests. Fail sign-in, access, region, voice and save separately. Verify recovery text, keyboard access and preservation of the prior selection. | Planned |
-| Speech requests stay bound to the chosen account and resource. | Reject untrusted frames, malformed IDs, a switched account and a stale test before synthesis. Inspect the fake provider request and scan renderer replies, logs, settings and project files for seeded credentials and raw failures. | Planned |
+| Speech requests stay bound to the chosen account and resource. | Reject untrusted frames, malformed IDs and a stale test. Switch principals in the same tenant and subscription during token acquisition and expect zero Speech calls. Inspect the fake provider request and scan renderer replies, logs, settings and project files for seeded credentials and raw failures. | Planned |
 | SET-36 requires connected Copilot for setup while preserving local work and checks. | Cover first start, Settings entry, saved setup, failed/checking readiness, disconnect before an effect, and reconnect. Assert the connection-required message, reachable Copilot connection/check actions, no host-authored offline setup fallback, no Foundry substitution for the setup prerequisite, preserved drafts, and deliberate continuation with current approvals. Run existing guarded local editing, saving, recovery, and deterministic tool checks while disconnected; assert no automatic model call or resource effect. | Planned |
 | Each connection's **Test** reports Needs sign-in when signed out, Missing permission when a required action is denied, Missing resource when a required resource is absent, and Connected when all checks pass. | Integration test per connection with test accounts set up for each state. | Planned |
 | A denied sharing link (`logicalPermissionAccessDenied`) with working read and write shows Connected with a warning and manual sharing guidance. | Test with a stubbed Graph response. | Planned |
