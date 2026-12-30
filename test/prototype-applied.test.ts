@@ -222,3 +222,20 @@ test("a live stage with a missing control fails confirmation and cannot Apply", 
   await confirm(workspace, candidate);
   assert.equal((await workspace.apply(candidate.prototypeId, candidate.id, candidate.contentHash)).prototypes[0]!.versions.length, 1);
 });
+
+test("a blank manifest or a different stage instance cannot confirm a candidate", async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const candidate = await f.candidate(workspace);
+  await assert.rejects(workspace.confirmPrototypeStage(candidate.prototypeId, candidate.id, candidate.contentHash,
+    `${randomUUID()}-${randomUUID()}`, ready()), /does not belong/u);
+  const blank = JSON.parse(f.output());
+  blank.manifest = { schemaVersion: 1, initialScreenId: "home", screens: [{ screenId: "home", controls: [] }], interactions: [] };
+  f.setResult(JSON.stringify(blank));
+  await workspace.discard(candidate.prototypeId, candidate.id);
+  await workspace.start(candidate.prototypeId, "Build a blank stage.");
+  const next = (await workspace.refresh(candidate.prototypeId)).prototypes[0]!.candidate!;
+  const result = await workspace.confirmPrototypeStage(next.prototypeId, next.id, next.contentHash,
+    `${next.id}-${randomUUID()}`, { activeScreenId: "home", settled: true, controls: [] });
+  assert.match(result.prototypes[0]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.message, /live interaction/u);
+});

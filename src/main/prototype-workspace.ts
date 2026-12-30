@@ -94,7 +94,7 @@ export class PrototypeWorkspace {
   async previewForStage(stageId: string): Promise<string | undefined> {
     const state = await this.readState();
     for (const prototype of state.prototypes) {
-      if (prototype.candidate?.id === stageId) return prototype.candidate.previewHtml;
+      if (prototype.candidate?.id === stageId && z.string().uuid().safeParse(stageId).success) return prototype.candidate.previewHtml;
       for (const version of prototype.versions) {
         if (appliedStageId(state.projectId, prototype.id, version.revision, version.contentHash) === stageId) {
           return (await this.loadAppliedPrototype(prototype.id, version.revision, version.contentHash)).previewHtml;
