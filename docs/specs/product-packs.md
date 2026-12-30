@@ -938,8 +938,12 @@ gate passes when no blocking finding remains, even when visual warnings
 remain. Show individual mismatches even when coverage is incomplete.
 A model cannot override the checks.
 Changes to evidence, component inputs, or profile invalidate the affected
-results. **Ready** reports build and safety status. **Matched** reports
-fidelity. The author does not approve the comparison as a separate step.
+results. Keep each current comparison linked to its own saved files, even
+when it repeats with identical results. Remove superseded comparison files
+when a case changes, and keep files still used by other cases. Validation
+reuses a passing fidelity result only when its inputs and linked files match.
+**Ready** reports build and safety status. **Matched** reports fidelity.
+The author does not approve the comparison as a separate step.
 
 #### PACK-52 — Page and form patterns
 

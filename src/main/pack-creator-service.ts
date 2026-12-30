@@ -28,6 +28,7 @@ import {
   packRuntimeProfileV1,
   packValidationArtifactSchemaV1,
   packValidationChecksV1,
+  packInventoryContainsCapturePixels,
   isAcceptedPackEvidenceReview,
   publicReceiptOrigin,
   type PackComponentV1,
@@ -662,6 +663,189 @@ function jsonEvidence(label: string, value: unknown): PackAcceptanceCheckEvidenc
   return { label, mime: "application/json", bytes: new TextEncoder().encode(JSON.stringify(value)) };
 }
 
+function validationEvidencePath(
+  check: PackManifestV1["validation"][number]["check"],
+  index: number,
+  item: PackAcceptanceCheckEvidenceV1,
+  sha256: PackSha256V1,
+): string {
+  const label = item.label.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "result";
+  return `checks/${check}/${sha256(item.bytes).slice(0, 16)}-${index}-${label}.${mimeExtension(item.mime)}`;
+}
+
+type FidelityCase = { evidenceId: string; profileId: string; stateId: string } & (
+  { componentId: string; patternId?: never } | { patternId: string; componentId?: never }
+);
+
+function sameFidelityCase(left: FidelityCase, right: FidelityCase): boolean {
+  return left.componentId === right.componentId && left.patternId === right.patternId &&
+    left.profileId === right.profileId && left.stateId === right.stateId &&
+    (left.componentId !== undefined || left.evidenceId === right.evidenceId);
+}
+
+function fidelityCaseArtifact(path: string, bytes: Uint8Array): Record<string, unknown> | null {
+  if (!/^checks\/fidelity\/[a-f0-9]{16}-\d+-(?:pattern-)?comparison\.json$/.test(path)) return null;
+  const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function matchingFidelityCasePaths(
+  current: PackDraftPackageV1,
+  item: FidelityCase,
+  matches?: (value: Record<string, unknown>) => boolean,
+): string[] {
+  return current.files.filter((file) => {
+    const value = fidelityCaseArtifact(file.path, file.bytes);
+    if (value) {
+      const record = current.manifest.files.find((item) => item.path === file.path);
+      if (!record || file.bytes.byteLength !== record.byteCount || !record.sha256) {
+        throw new PackCreatorError("required-evidence", `Pack check evidence is missing or changed: ${file.path}.`);
+      }
+    }
+    return value && (item.componentId ? value.componentId === item.componentId
+      : value.patternId === item.patternId) &&
+      (item.componentId !== undefined || value.evidenceId === item.evidenceId) && value.profileId === item.profileId &&
+      value.stateId === item.stateId && (!matches || matches(value));
+  }).map((file) => file.path);
+}
+
+function fidelityEvidenceFiles(current: PackDraftPackageV1, paths: Iterable<string>, sha256: PackSha256V1) {
+  const files: PackDraftPackageV1["files"] = [];
+  const records: PackComponentManifest["files"] = [];
+  for (const path of paths) {
+    const file = current.files.find((item) => item.path === path);
+    const record = current.manifest.files.find((item) => item.path === path);
+    if (!file || !record || file.bytes.byteLength !== record.byteCount || sha256(file.bytes) !== record.sha256) {
+      throw new PackCreatorError("required-evidence", `Pack check evidence is missing or changed: ${path}.`);
+    }
+    files.push({ ...file, bytes: new Uint8Array(file.bytes) });
+    records.push({ ...record });
+  }
+  return { files, records };
+}
+
+function currentFidelityEvidencePaths(
+  current: PackDraftPackageV1,
+  result: PackComponentFidelityResultV1 | PackPatternFidelityResultV1,
+): string[] {
+  const paths = new Set(result.evidencePaths);
+  const matching = matchingFidelityCasePaths(current, result, (value) => {
+    if (value.evidenceId !== result.evidenceId || !same(value.dimensionDelta, result.dimensionDelta) ||
+        value.differingPixelRatio !== result.differingPixelRatio) return false;
+    if (value.threshold !== undefined && value.threshold !== result.threshold) return false;
+    if ("patternId" in result && value.threshold === undefined &&
+        result.threshold !== packFidelityPolicyDefaultsV1.maxDifferingPixelRatio) return false;
+    if (value.fidelityPolicy !== undefined && !same(value.fidelityPolicy, result.fidelityPolicy)) return false;
+    if ("componentId" in result && value.fidelityPolicy === undefined && result.fidelityPolicy?.strictVisual === false) {
+      return false;
+    }
+    return "componentId" in result
+      ? value.differingPixels === result.differingPixels &&
+        value.comparedPixels === result.comparedPixels &&
+        value.maskedPixelRatio === result.maskedPixelRatio &&
+        (!result.textDifferences || same(value.textDifferences ?? [], result.textDifferences))
+      : same(value.structureDifferences, result.structureDifferences);
+  });
+  if (matching.some((path) => paths.has(path))) {
+    return [...paths].filter((path) => path !== "checks/fidelity.json")
+      .concat(paths.has("checks/fidelity.json") ? ["checks/fidelity.json"] : []);
+  }
+  if (matching.length > 1) {
+    throw new PackCreatorError("required-evidence", "The saved Pack has ambiguous fidelity comparison evidence.");
+  }
+  for (const path of matching) {
+    if (current.manifest.validation.find((record) => record.check === "fidelity")?.evidencePaths.includes(path)) {
+      paths.add(path);
+    }
+  }
+  return [...paths].filter((path) => path !== "checks/fidelity.json")
+    .concat(paths.has("checks/fidelity.json") ? ["checks/fidelity.json"] : []);
+}
+
+function fidelityEvidenceForComparison(
+  current: PackDraftPackageV1,
+  snapshot: PackWorkspaceSnapshotV1,
+  item: FidelityCase,
+  evidence: PackAcceptanceCheckEvidenceV1[],
+  sha256: PackSha256V1,
+): { files: PackDraftPackageV1["files"]; manifest: PackComponentManifest; evidencePaths: string[]; ownPaths: string[] } {
+  const prior = current.manifest.validation.find((record) => record.check === "fidelity");
+  const results = [...(snapshot.fidelity ?? []), ...(snapshot.patternFidelity ?? [])];
+  const previous = results.find((result) => sameFidelityCase(result, item));
+  const ownPaths = evidence.flatMap((entry, index) =>
+    current.manifest.schemaVersion === 3 && ["image/png", "image/jpeg", "image/webp"].includes(entry.mime)
+      ? [] : [validationEvidencePath("fidelity", index, entry, sha256)]);
+  const retained = new Set(results.filter((result) => result !== previous)
+    .flatMap((result) => currentFidelityEvidencePaths(current, result)));
+  const casePaths = matchingFidelityCasePaths(current, item).filter((path) => {
+    if (item.componentId === undefined || !previous) return true;
+    const value = fidelityCaseArtifact(path, current.files.find((file) => file.path === path)!.bytes)!;
+    return value.evidenceId === previous.evidenceId || value.evidenceId === item.evidenceId;
+  });
+  const superseded = new Set([
+    ...(previous?.evidencePaths ?? []),
+    ...casePaths,
+  ].filter((path) => path !== "checks/fidelity.json" && !ownPaths.includes(path) && !retained.has(path)));
+  const manifest = structuredClone(current.manifest);
+  manifest.files = manifest.files.filter((file) => !superseded.has(file.path) && file.path !== "checks/fidelity.json");
+  manifest.validation = manifest.validation.filter((record) => record.check !== "fidelity");
+  const files = current.files.filter((file) => !superseded.has(file.path) && file.path !== "checks/fidelity.json");
+  return {
+    files,
+    manifest,
+    evidencePaths: (prior?.evidencePaths ?? []).filter((path) =>
+      path !== "checks/fidelity.json" && !superseded.has(path)),
+    ownPaths: [...ownPaths, "checks/fidelity.json"],
+  };
+}
+
+function retainFidelityEvidence(
+  current: PackDraftPackageV1 | null,
+  next: PackDraftPackageV1,
+  results: Array<PackComponentFidelityResultV1 | PackPatternFidelityResultV1>,
+  sha256: PackSha256V1,
+): PackDraftPackageV1 {
+  const paths = [...new Set(results.flatMap((result) => current
+    ? currentFidelityEvidencePaths(current, result) : result.evidencePaths))]
+    .filter((path) => path !== "checks/fidelity.json" && (next.manifest.schemaVersion !== 3 ||
+      !current?.manifest.files.some((record) => record.path === path && packInventoryContainsCapturePixels([record]))));
+  if (!current || !results.some((result) => result.evidencePaths.length)) return next;
+  const manifest = structuredClone(next.manifest);
+  const files = next.files.filter((file) =>
+    file.path !== "checks/fidelity.json" && !file.path.startsWith("checks/fidelity/"));
+  manifest.files = manifest.files.filter((file) =>
+    file.path !== "checks/fidelity.json" && !file.path.startsWith("checks/fidelity/"));
+  const copied = fidelityEvidenceFiles(current, paths, sha256);
+  files.push(...copied.files);
+  manifest.files.push(...copied.records);
+  const prior = manifest.validation.find((record) => record.check === "fidelity")!;
+  const record = addValidationReport(manifest, files, "fidelity", {
+    status: prior.status,
+    reason: prior.reason,
+    scope: prior.scope,
+    fidelityThreshold: prior.fidelityThreshold,
+    effectiveMode: null,
+    evidence: [],
+    evidencePaths: paths,
+    details: {},
+  }, sha256);
+  manifest.validation = manifest.validation.map((item) => item.check === "fidelity" ? record : item);
+  return finishDraftPackage(manifest, files, sha256);
+}
+
+function retainedFidelityResults<T extends PackComponentFidelityResultV1 | PackPatternFidelityResultV1>(
+  current: PackDraftPackageV1 | null, next: PackDraftPackageV1, results: T[],
+): T[] {
+  const removed = new Set(current?.manifest.schemaVersion === 1 && next.manifest.schemaVersion === 3
+    ? current.manifest.files.filter((record) => packInventoryContainsCapturePixels([record])).map((record) => record.path)
+    : []);
+  return results.map((result) => {
+    const filtered = { ...result, evidencePaths: result.evidencePaths.filter((path) => !removed.has(path)) };
+    return result.evidencePaths.length
+      ? { ...filtered, evidencePaths: currentFidelityEvidencePaths(next, filtered) } : filtered;
+  });
+}
+
 function componentFidelityStatus(
   strictVisual: boolean,
   result: Pick<PackComponentFidelityResultV1,
@@ -744,8 +928,7 @@ function addValidationReport(
         item.bytes.byteLength > packLimitsV1.outputBytes) {
       throw new PackCreatorError("required-evidence", "A Pack check returned an empty or oversized evidence file.");
     }
-    const label = item.label.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "result";
-    const path = `checks/${check}/${sha256(item.bytes).slice(0, 16)}-${index}-${label}.${mimeExtension(item.mime)}`;
+    const path = validationEvidencePath(check, index, item, sha256);
     const existingBytes = fileMap.get(path);
     const existingRecord = inventory.find((file) => file.path === path);
     if (existingBytes) {
@@ -1728,11 +1911,15 @@ export class PackCreatorService {
       revision: this.snapshot.revision + 1,
       candidate: { candidateId, revision: candidateRevision, contentHash, output },
     };
-    this.draftPackage = draftPackage;
     const fidelity = (priorSnapshot.fidelity ?? []).filter((result) =>
       result.inputKey === componentFidelityInputKey(nextBase, result));
     const patternFidelity = (priorSnapshot.patternFidelity ?? []).filter((result) =>
       result.inputKey === componentFidelityInputKey(nextBase, result));
+    const priorDraft = this.draftPackage;
+    this.draftPackage = retainFidelityEvidence(
+      this.draftPackage, draftPackage, [...fidelity, ...patternFidelity], this.sha256,
+    );
+    const retained = retainedFidelityResults(priorDraft, this.draftPackage, [...fidelity, ...patternFidelity]);
     this.setSnapshot({
       ...this.snapshot,
       revision: nextBase.revision,
@@ -1740,8 +1927,8 @@ export class PackCreatorService {
       build: null,
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: output.findings,
-      fidelity,
-      patternFidelity,
+      fidelity: retained.filter((result): result is PackComponentFidelityResultV1 => "componentId" in result),
+      patternFidelity: retained.filter((result): result is PackPatternFidelityResultV1 => "patternId" in result),
       consumerCheck: this.snapshot.consumerCheck ?? null,
     });
     return this.currentSnapshot();
@@ -1806,15 +1993,21 @@ export class PackCreatorService {
             !this.isCurrentBuildOwner(active))) {
         return this.currentSnapshot();
       }
-      this.draftPackage = outcome.draftPackage;
+      const priorDraft = this.draftPackage;
+      this.draftPackage = retainFidelityEvidence(
+        this.draftPackage, outcome.draftPackage,
+        [...(this.snapshot.fidelity ?? []), ...(this.snapshot.patternFidelity ?? [])], this.sha256,
+      );
+      const retained = retainedFidelityResults(priorDraft, this.draftPackage,
+        [...(this.snapshot.fidelity ?? []), ...(this.snapshot.patternFidelity ?? [])]);
       const priorFindings = this.snapshot.findings.filter((item) => item.code !== "build-failure");
       this.setSnapshot({
         ...this.snapshot,
         revision: this.snapshot.revision + 1,
         build: outcome.result,
         preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
-        fidelity: this.snapshot.fidelity ?? [],
-        patternFidelity: this.snapshot.patternFidelity ?? [],
+        fidelity: retained.filter((result): result is PackComponentFidelityResultV1 => "componentId" in result),
+        patternFidelity: retained.filter((result): result is PackPatternFidelityResultV1 => "patternId" in result),
         consumerCheck: this.snapshot.consumerCheck ?? null,
         findings: outcome.result.status === "succeeded"
           ? priorFindings
@@ -1929,10 +2122,12 @@ export class PackCreatorService {
           this.lastValidationBinding === bindingFingerprint) return this.currentSnapshot();
       const priorFidelity = current.manifest.validation.find((record) =>
         record.check === "fidelity");
-      const retainedFidelity = this.snapshot.fidelity?.filter((result) =>
-        result.inputKey === componentFidelityInputKey(this.snapshot, result)) ?? [];
-      const retainedPatternFidelity = this.snapshot.patternFidelity?.filter((result) =>
-        result.inputKey === componentFidelityInputKey(this.snapshot, result)) ?? [];
+      const retainedFidelity = (this.snapshot.fidelity ?? []).filter((result) =>
+        result.inputKey === componentFidelityInputKey(this.snapshot, result))
+        .map((result) => ({ ...result, evidencePaths: currentFidelityEvidencePaths(current, result) }));
+      const retainedPatternFidelity = (this.snapshot.patternFidelity ?? []).filter((result) =>
+        result.inputKey === componentFidelityInputKey(this.snapshot, result))
+        .map((result) => ({ ...result, evidencePaths: currentFidelityEvidencePaths(current, result) }));
       const retainedFidelityEvidencePaths = [...new Set([
         ...retainedFidelity.flatMap((result) => result.evidencePaths),
         ...retainedPatternFidelity.flatMap((result) => result.evidencePaths),
@@ -1960,6 +2155,8 @@ export class PackCreatorService {
         retainedPatternFidelity.length === (this.snapshot.patternFidelity?.length ?? 0) &&
         priorFidelity.evidencePaths.length === reusableFidelityEvidencePaths.size &&
         priorFidelity.evidencePaths.every((path) => reusableFidelityEvidencePaths.has(path));
+      fidelityEvidenceFiles(current, canReuseFidelity ? reusableFidelityEvidencePaths
+        : retainedFidelityEvidencePaths.filter((path) => path !== "checks/fidelity.json"), this.sha256);
       if (canReuseFidelity) {
         for (const file of current.files) {
           if (reusableFidelityEvidencePaths.has(file.path)) {
@@ -2133,7 +2330,9 @@ export class PackCreatorService {
       const draftPackage = finishDraftPackage(manifest, files, this.sha256);
       const unchanged = draftPackage.manifestYaml === current.manifestYaml &&
         same(draftPackage.files.map((file) => [file.path, this.sha256(file.bytes)]),
-          current.files.map((file) => [file.path, this.sha256(file.bytes)]));
+          current.files.map((file) => [file.path, this.sha256(file.bytes)])) &&
+        same(this.snapshot.fidelity ?? [], retainedFidelity) &&
+        same(this.snapshot.patternFidelity ?? [], retainedPatternFidelity);
       if (unchanged) return this.currentSnapshot();
       const nextSnapshot = this.snapshotAfterDraftRevision();
       const validatedSnapshot = validatePackWorkspaceSnapshot({
@@ -2209,13 +2408,6 @@ export class PackCreatorService {
       textDifferences: input.comparison.textDifferences ?? [],
     });
 
-    const priorFidelity = current.manifest.validation.find((record) => record.check === "fidelity");
-    const priorEvidencePaths = priorFidelity?.evidencePaths.filter((filePath) =>
-      filePath !== "checks/fidelity.json") ?? [];
-    const files = current.files.filter((file) => file.path !== "checks/fidelity.json");
-    const manifest = structuredClone(current.manifest);
-    manifest.files = manifest.files.filter((file) => file.path !== "checks/fidelity.json");
-    manifest.validation = manifest.validation.filter((record) => record.check !== "fidelity");
     const comparisonResults = [
       ...(this.snapshot.fidelity ?? []).filter((entry) =>
         entry.componentId !== input.componentId ||
@@ -2288,6 +2480,7 @@ export class PackCreatorService {
         stateId: input.stateId,
         status: input.comparison.status,
         threshold: input.comparison.threshold,
+        fidelityPolicy,
         differingPixelRatio: input.comparison.differingPixelRatio,
         differingPixels: input.comparison.differingPixels,
         comparedPixels: input.comparison.comparedPixels,
@@ -2305,6 +2498,8 @@ export class PackCreatorService {
         bytes: new Uint8Array(input.comparison.overlayPng),
       });
     }
+    const { files, manifest, evidencePaths, ownPaths } =
+      fidelityEvidenceForComparison(current, this.snapshot, input, evidence, this.sha256);
     const fidelityRecord = addValidationReport(manifest, files, "fidelity", {
       status,
       reason,
@@ -2313,7 +2508,7 @@ export class PackCreatorService {
       fidelityPolicy,
       effectiveMode: null,
       evidence,
-      evidencePaths: priorEvidencePaths,
+      evidencePaths,
       details: {
         componentId: input.componentId,
         profileId: input.profileId,
@@ -2353,8 +2548,7 @@ export class PackCreatorService {
       dimensionDelta: input.comparison.dimensionDelta,
       textDifferences: input.comparison.textDifferences ?? [],
       fidelityPolicy,
-      evidencePaths: fidelityRecord.evidencePaths.filter((path) =>
-        !priorEvidencePaths.includes(path)),
+      evidencePaths: ownPaths,
       reason: resultStatus === "warning"
         ? input.comparison.gap ?? "The visual comparison exceeds the strict visual limit."
         : input.comparison.gap ?? (resultStatus === "differences-found"
@@ -2448,14 +2642,6 @@ export class PackCreatorService {
       (capturedState !== undefined && capturedState !== input.stateId)) {
       throw new PackCreatorError("required-evidence", "The page-pattern source screenshot is missing.");
     }
-    const priorFidelity = this.draftPackage.manifest.validation.find((record) =>
-      record.check === "fidelity");
-    const priorEvidencePaths = priorFidelity?.evidencePaths.filter((path) =>
-      path !== "checks/fidelity.json") ?? [];
-    const manifest = structuredClone(this.draftPackage.manifest);
-    const files = this.draftPackage.files.filter((file) => file.path !== "checks/fidelity.json");
-    manifest.files = manifest.files.filter((file) => file.path !== "checks/fidelity.json");
-    manifest.validation = manifest.validation.filter((record) => record.check !== "fidelity");
     const evidence: PackAcceptanceCheckEvidenceV1[] = [{
       label: "pattern-preview",
       mime: "image/png",
@@ -2468,6 +2654,7 @@ export class PackCreatorService {
       status: input.status,
       rawComparisonStatus: input.comparison.status,
       result: derivedStatus,
+      threshold: input.comparison.threshold,
       differingPixelRatio: input.comparison.differingPixelRatio,
       dimensionDelta: input.comparison.dimensionDelta,
       fidelityPolicy,
@@ -2480,6 +2667,8 @@ export class PackCreatorService {
         bytes: new Uint8Array(input.comparison.overlayPng),
       });
     }
+    const { files, manifest, evidencePaths, ownPaths } =
+      fidelityEvidenceForComparison(this.draftPackage, this.snapshot, input, evidence, this.sha256);
     const patternResults = [
       ...(this.snapshot.patternFidelity ?? []).filter((item) =>
         item.patternId !== input.patternId || item.profileId !== input.profileId ||
@@ -2529,7 +2718,7 @@ export class PackCreatorService {
       fidelityPolicy,
       effectiveMode: null,
       evidence,
-      evidencePaths: priorEvidencePaths,
+      evidencePaths,
       details: {
         patternId: input.patternId,
         profileId: input.profileId,
@@ -2563,8 +2752,7 @@ export class PackCreatorService {
       dimensionDelta: input.comparison.dimensionDelta,
       structureDifferences: input.structureDifferences,
       fidelityPolicy,
-      evidencePaths: fidelityRecord.evidencePaths.filter((path) =>
-        !priorEvidencePaths.includes(path)),
+      evidencePaths: ownPaths,
       reason: input.comparison.gap ?? (derivedStatus === "differences-found"
         ? (input.structureDifferences.length
           ? "The page or form structure differs from the captured pattern."
