@@ -1238,7 +1238,9 @@ export function computePackIconCollectionValidationBindingV2(
 export function computePackCandidateHash(candidate: PackCandidateOutputV1, sha256: PackSha256V1): string {
   return sha256(utf8(JSON.stringify(parse(packCandidateOutputSchemaV1, candidate))));
 }
-export function computePackContentHash(manifestBytes: Uint8Array, files: readonly PackFileV1[], sha256: PackSha256V1): string {
+export function computePackContentHash(
+  manifestBytes: Uint8Array, files: readonly Pick<PackFileV1, "path" | "byteCount" | "sha256">[], sha256: PackSha256V1,
+): string {
   const tuples = [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
     .map((f) => [f.path, f.byteCount, f.sha256]);
   let version = 1;

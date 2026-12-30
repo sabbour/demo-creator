@@ -101,6 +101,8 @@ test("component usability schemas round-trip their contracts", () => {
     failureReasons: [], checkerVersion: packConsumerCheckCheckerVersion, kitDigest: digest,
   };
   assert.deepEqual(packConsumerCheckResultSchemaV1.parse(result), result);
+  assert.equal(packConsumerCheckResultSchemaV1.parse({ ...result, checkerVersion: "0.9.0" }).checkerVersion, "0.9.0");
+  assert.equal(packConsumerCheckResultSchemaV1.safeParse({ ...result, checkerVersion: "" }).success, false);
 });
 
 test("shared usability constants define the agreed budgets", () => {

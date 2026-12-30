@@ -11722,7 +11722,7 @@ test("Autopilot prepares validation, save, smoke, and acceptance in order", asyn
     binding: makeBinding(snapshot),
     reviewId: review.reviewId,
   });
-  assert.deepEqual(order, ["validate", "save", "smoke", "acceptance"]);
+  assert.deepEqual(order, ["validate", "save", "smoke", "save", "acceptance"]);
   const note = [...state.messages].reverse().find((message) =>
     message.text.startsWith("Autopilot completed the Pack build"));
   assert.ok(note);
@@ -11731,6 +11731,136 @@ test("Autopilot prepares validation, save, smoke, and acceptance in order", asyn
   assert.doesNotMatch(note.text, /controls:/u);
   assert.doesNotMatch(note.text, /fidelity:/u);
   harness.destroy();
+});
+
+test("candidate validation persists a passing or failed smoke result before reopen and reuses only the passing kit", async () => {
+  for (const status of ["passed", "failed"] as const) {
+    let calls = 0;
+    const adapter: PackConsumerSmokeAdapter = {
+      async runAgent({ kit }) {
+        calls++;
+        const manifest = JSON.parse(new TextDecoder().decode(
+          kit.files.find((file) => file.path === kit.manifest.consumerManifestPath)!.bytes,
+        ));
+        return {
+          files: [{
+            path: "consumer/smoke.tsx",
+            content: `import Template from "kit"; export default () => <Template />;\n//${JSON.stringify(manifest.identityMap)}`,
+          }],
+          usage: { modelRequests: 1, toolCalls: 1 },
+        };
+      },
+      async render({ recipe, inputIndex, output }) {
+        return {
+          identities: JSON.parse(output.files[0]!.content.split("//")[1]!),
+          visibleText: status === "failed" ? [] : Object.values(recipe.inputs[inputIndex]!.values)
+            .filter((value): value is string => typeof value === "string"),
+        };
+      },
+    };
+    const { harness } = await consumerCheckReadyHarness(async () => ({
+      message: "The Pack is ready for validation.", changeSet: null,
+    }), adapter);
+    let stored: PackStoredWorkspaceV1 | undefined;
+    harness.store.saveDraft = async (snapshot, draft) => {
+      stored = { snapshot: structuredClone(snapshot), draftPackage: structuredClone(draft), evidence: [] };
+    };
+    harness.store.loadWorkspace = async () => stored ? structuredClone(stored) : null;
+    const binding = makeBinding(harness.service.currentSnapshot(harness.window)!);
+    const result = await harness.service.command(harness.window, {
+      schemaVersion: 1, kind: "validate-candidate", binding, modelId: "model-live",
+    });
+    assert.equal(result.consumerCheck?.status, status);
+    assert.deepEqual(stored?.snapshot.consumerCheck, result.consumerCheck);
+    assert.equal(calls, 1);
+    const savedPackage = structuredClone(stored!.draftPackage!);
+    harness.service.close(harness.window, undefined, true);
+    const reopened = await harness.service.load(harness.window, result.workspaceId);
+    assert.deepEqual(reopened?.consumerCheck, result.consumerCheck);
+    assert.deepEqual(stored!.draftPackage, savedPackage);
+    const rechecked = await harness.service.command(harness.window, {
+      schemaVersion: 1, kind: "validate-candidate", binding: makeBinding(reopened!), modelId: "model-live",
+    });
+    assert.equal(rechecked.consumerCheck?.status, status);
+    assert.equal(calls, status === "passed" ? 1 : 2);
+    assert.deepEqual(stored?.snapshot.consumerCheck, rechecked.consumerCheck);
+    harness.destroy();
+  }
+});
+
+test("a failed second save blocks acceptance without hiding a smoke failure and retry persists the result", async () => {
+  for (const initialStatus of ["passed", "failed"] as const) {
+    let failSmoke = initialStatus === "failed";
+    let failSave = true;
+    let calls = 0;
+    const adapter: PackConsumerSmokeAdapter = {
+      async runAgent({ kit }) {
+        calls++;
+        const manifest = JSON.parse(new TextDecoder().decode(
+          kit.files.find((file) => file.path === kit.manifest.consumerManifestPath)!.bytes,
+        ));
+        return {
+          files: [{
+            path: "consumer/smoke.tsx",
+            content: `import Template from "kit"; export default () => <Template />;\n//${JSON.stringify(manifest.identityMap)}`,
+          }],
+          usage: { modelRequests: 1, toolCalls: 1 },
+        };
+      },
+      async render({ recipe, inputIndex, output }) {
+        return {
+          identities: JSON.parse(output.files[0]!.content.split("//")[1]!),
+          visibleText: failSmoke ? [] : Object.values(recipe.inputs[inputIndex]!.values)
+            .filter((value): value is string => typeof value === "string"),
+        };
+      },
+    };
+    const { harness, workspace } = await consumerCheckReadyHarness(async () => ({
+      message: "The Pack is ready for validation.", changeSet: null,
+    }), adapter);
+    let stored: PackWorkspaceSnapshotV1 | undefined;
+    harness.store.saveDraft = async (snapshot) => {
+      if (snapshot.consumerCheck && failSave) throw new Error("Synthetic second save failure.");
+      stored = structuredClone(snapshot);
+    };
+    const binding = makeBinding(workspace.currentSnapshot());
+    const command = { schemaVersion: 1, kind: "validate-candidate", binding, modelId: "model-live" };
+    await assert.rejects(harness.service.command(harness.window, command), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      if (initialStatus === "failed") {
+        assert.ok(error instanceof AggregateError);
+        assert.match(error.message, /synthetic content/u);
+        assert.match(error.message, /Could not save the consumer smoke result: Synthetic second save failure/u);
+        assert.equal(error.errors.length, 2);
+      } else {
+        assert.match(error.message, /Could not save the consumer smoke result: Synthetic second save failure/u);
+      }
+      return true;
+    });
+    assert.equal(workspace.currentSnapshot().consumerCheck?.status, initialStatus);
+    assert.equal(workspace.isPersisted(), false);
+    assert.equal(stored?.consumerCheck, null);
+    if (initialStatus === "passed") {
+      const currentBinding = makeBinding(workspace.currentSnapshot());
+      assert.equal(workspace.consumerCheckPending(), false);
+      assert.ok(workspace.libraryAcceptanceData(currentBinding).blockers.includes(
+        "Save the current consumer smoke result before library acceptance."));
+      await assert.rejects(workspace.acceptLibrary(currentBinding, "c".repeat(64)),
+        /Save the current consumer smoke result before library acceptance/u);
+    }
+    failSave = false;
+    failSmoke = false;
+    const retry = await harness.service.command(harness.window, {
+      ...command, binding: makeBinding(workspace.currentSnapshot()),
+    });
+    assert.equal(retry.consumerCheck?.status, "passed");
+    assert.equal(workspace.isPersisted(), true);
+    assert.deepEqual(stored?.consumerCheck, retry.consumerCheck);
+    assert.equal(calls, initialStatus === "passed" ? 1 : 2);
+    assert.ok(!workspace.libraryAcceptanceData(makeBinding(workspace.currentSnapshot())).blockers.includes(
+      "Save the current consumer smoke result before library acceptance."));
+    harness.destroy();
+  }
 });
 
 test("consumer smoke unavailability is visible to UI commands and Autopilot", async () => {

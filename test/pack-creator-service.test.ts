@@ -8,7 +8,7 @@ import { PackBuildService, type PackBuildOutcomeV1 } from "../src/main/pack-buil
 import { PackPreviewIsolationError } from "../src/main/pack-preview-host.js";
 import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
 import { createPackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-adapter.js";
-import { computePackValidationInputHashesV1, packEvidenceGapsV1 } from "../src/shared/pack-validation.js";
+import { computePackValidationInputHashesV1, packEvidenceGapsV1, validatePackPackageBytesForFormat } from "../src/shared/pack-validation.js";
 import type { PackConsumerCheckRecipeV1 } from "../src/shared/pack-usability.js";
 import {
   packCoveragePageTypes,
@@ -597,6 +597,11 @@ test("a deferred component build skips the consumer model and saves a later host
     snapshot: PackWorkspaceSnapshotV1;
     draftPackage: PackDraftPackageV1;
   };
+  assert.equal(service.consumerKitDigest()?.packageContentHash, validatePackPackageBytesForFormat(
+    new TextEncoder().encode(internals.draftPackage.manifestYaml),
+    internals.draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
+    sha256,
+  ).contentHash);
   const build: NonNullable<PackWorkspaceSnapshotV1["build"]> = {
     schemaVersion: 1,
     status: "succeeded",
@@ -768,6 +773,93 @@ test("a deferred component build skips the consumer model and saves a later host
   const checked = await service.runConsumerCheck(makeBinding(built), "model-live");
   assert.equal(checked.consumerCheck?.status, "passed");
   assert.equal(agentCalls, 1);
+  const checkedAgain = await service.runConsumerCheck(makeBinding(checked), "unavailable-model");
+  assert.deepEqual(checkedAgain.consumerCheck, checked.consumerCheck);
+  assert.equal(agentCalls, 1);
+  (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...checkedAgain,
+    consumerCheck: {
+      ...checkedAgain.consumerCheck!,
+      recipe: { ...checkedAgain.consumerCheck!.recipe, recipeId: "changed-recipe" },
+    },
+  };
+  const changedRecipe = await service.runConsumerCheck(makeBinding(service.currentSnapshot()), "model-live");
+  assert.equal(changedRecipe.consumerCheck?.status, "passed");
+  assert.equal(changedRecipe.consumerCheck?.recipe.recipeId, checked.consumerCheck?.recipe.recipeId);
+  assert.equal(agentCalls, 2);
+  (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...changedRecipe,
+    consumerCheck: {
+      ...changedRecipe.consumerCheck!,
+      kitDigest: {
+        ...changedRecipe.consumerCheck!.kitDigest,
+        dependencyContentHashes: ["c".repeat(64)],
+      },
+    },
+  };
+  assert.ok(service.libraryAcceptanceData(makeBinding(service.currentSnapshot())).blockers.some((blocker) =>
+    blocker.includes("The resolved kit or consumer checker changed.")));
+  const changedKit = await service.runConsumerCheck(makeBinding(service.currentSnapshot()), "model-live");
+  assert.equal(changedKit.consumerCheck?.status, "passed");
+  assert.deepEqual(changedKit.consumerCheck?.kitDigest.dependencyContentHashes, []);
+  assert.equal(agentCalls, 3);
+  (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...changedKit,
+    consumerCheck: { ...changedKit.consumerCheck!, checkerVersion: "old-checker" },
+  };
+  assert.ok(service.libraryAcceptanceData(makeBinding(service.currentSnapshot())).blockers.some((blocker) =>
+    blocker.includes("The resolved kit or consumer checker changed.")));
+  const changedChecker = await service.runConsumerCheck(makeBinding(service.currentSnapshot()), "model-live");
+  assert.equal(changedChecker.consumerCheck?.status, "passed");
+  assert.equal(agentCalls, 4);
+});
+
+test("disk-backed reopen accepts an old checker version and requires a fresh consumer check", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "pack-consumer-checker-"));
+  try {
+    const store = new PackStore(directory);
+    const workspace = makeWorkspace();
+    const { service } = createService({ snapshot: workspace, store });
+    const candidate = service.replaceCandidate(makeCandidate(workspace), makeBinding(workspace));
+    await service.saveDraft(makeBinding(candidate));
+    const stored = (await store.loadWorkspace(workspace.workspaceId))!;
+    const digest = service.consumerKitDigest()!;
+    const historical = {
+      schemaVersion: 1 as const,
+      recipe: {
+        schemaVersion: 1 as const, kind: "static" as const, recipeId: "static-overview",
+        seed: "historical-seed", templateId: "overview", profileId: "desktop-light",
+        requiredComponentIds: ["overview"], expectedVisibleResults: ["alpha", "beta"],
+        inputs: [{ inputId: "first", values: { content: "alpha" } }, { inputId: "second", values: { content: "beta" } }],
+        steps: [{ kind: "render" as const, inputId: "first" }, { kind: "render" as const, inputId: "second" }],
+      },
+      status: "passed" as const,
+      limitsUsed: { elapsedMs: 1, modelRequests: 1, toolCalls: 1 },
+      timings: { startedAt: "2026-01-01T00:00:00.000Z", completedAt: "2026-01-01T00:00:00.000Z", elapsedMs: 1 },
+      failureReasons: [], checkerVersion: "0.9.0", kitDigest: digest,
+    };
+    await store.saveDraft({ ...stored.snapshot, consumerCheck: historical }, stored.draftPackage!, {
+      workspaceRevision: stored.snapshot.revision, candidateId: stored.snapshot.candidate!.candidateId,
+      candidateRevision: stored.snapshot.candidate!.revision, candidateHash: stored.snapshot.candidate!.contentHash,
+    });
+    const reopened = (await new PackStore(directory).loadWorkspace(workspace.workspaceId))!;
+    assert.deepEqual(reopened.snapshot.consumerCheck, historical);
+    const reopenedService = new PackCreatorService(reopened.snapshot, {
+      model: { isModelAvailable: () => true, generatePackCandidate: async () => null },
+      evidenceReader: { read: async () => ({ mimeType: "text/plain", bytes: evidenceBytes() }) },
+      store,
+      consumerCheckAdapter: {
+        async runAgent() { throw new Error("The old checker must not run on reopen."); },
+        async render() { throw new Error("The old checker must not run on reopen."); },
+      },
+    }, reopened.draftPackage);
+    assert.equal(reopenedService.isPersisted(), true);
+    assert.deepEqual(reopenedService.consumerKitDigest(), digest);
+    assert.ok(reopenedService.libraryAcceptanceData(makeBinding(reopened.snapshot)).blockers.some((blocker) =>
+      blocker.includes("The resolved kit or consumer checker changed.")));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("stale preview cleanup failures are reported without changing the new workspace", async () => {
@@ -1841,6 +1933,12 @@ test("capture sessions freeze, bind exact groups, persist and invalidate a prior
       store,
     }, draft);
     assert.equal(reopened.currentSnapshot().captureSession?.frozen, true);
+    assert.deepEqual(reopened.consumerKitDigest(), service.consumerKitDigest());
+    assert.deepEqual(reopened.consumerKitDigest()?.packageContentHash, validatePackPackageBytesForFormat(
+      new TextEncoder().encode(draft.manifestYaml),
+      draft.files.map((file) => ({ ...file, kind: "file" as const })),
+      sha256,
+    ).contentHash);
     const rejection = new PackCreatorService(frozen, {
       model: { isModelAvailable: () => true, generatePackCandidate: async () => null },
       evidenceReader: { read: async () => ({ mimeType: "image/png", bytes: evidenceBytes() }) },
