@@ -25,6 +25,7 @@ import type { ProjectStore } from "./project-store.js";
 import type { AgentTasksAdapter } from "./agent-tasks.js";
 import type { DemoProject } from "../shared/model.js";
 import { isProjectReferencePath } from "../shared/validation.js";
+import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource } from "../shared/prototype-stage.js";
 
 if (process.platform === "win32" && process.versions.electron &&
     !process.env.ESBUILD_BINARY_PATH) {
@@ -36,6 +37,7 @@ if (process.platform === "win32" && process.versions.electron &&
 
 const agentOutputSchema = z.strictObject({
   files: z.array(prototypeFileSchemaV1).min(1).max(128),
+  manifest: prototypeInteractionManifestSchemaV1.optional(),
   basePackId: z.string().min(1).max(255),
   compositions: z.array(z.strictObject({
     packId: z.string().min(1).max(255),
@@ -105,6 +107,11 @@ export class PrototypeWorkspace {
 
   async load(): Promise<PrototypeStateV1> {
     return this.readState();
+  }
+
+  async previewForStage(stageId: string): Promise<string | undefined> {
+    const state = await this.readState();
+    return state.prototypes.find((prototype) => prototype.candidate?.id === stageId)?.candidate?.previewHtml;
   }
 
   async create(value: unknown): Promise<PrototypeStateV1> {
@@ -400,6 +407,7 @@ export class PrototypeWorkspace {
         packId, version, contentHash,
       })),
       compositions: output.compositions,
+      ...(output.manifest ? { manifest: output.manifest } : {}),
     }));
     const base = packs.find((pack) => pack.packId === output.basePackId);
     if (!base) checks.push({ id: "base-pack", status: "failing", message: "The base Pack is not pinned to this Project." });
@@ -451,6 +459,7 @@ export class PrototypeWorkspace {
       prototypeRevision: prototype.revision,
       packPins: packs.map(({ packId, version, contentHash }) => ({ packId, version, contentHash })),
       files: output.files,
+      ...(output.manifest ? { manifest: output.manifest } : {}),
       previewHtml: preview.html,
       checks,
       createdAt: new Date().toISOString(),
@@ -588,7 +597,7 @@ export class PrototypeWorkspace {
       if (!javascript) throw new Error("The Prototype build did not emit JavaScript.");
       return {
         ok: true,
-        html: `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:"><style>html,body,#root{min-height:100%;margin:0}body{font-family:Segoe UI,system-ui,sans-serif}${escapeStyle(css)}</style></head><body><div id="root"></div><script>${escapeScript(javascript)}</script></body></html>`,
+        html: `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"><style>html,body,#root{min-height:100%;margin:0}body{font-family:Segoe UI,system-ui,sans-serif}${escapeStyle(css)}</style></head><body><div id="root"></div>${output.manifest ? `<script>${escapeScript(prototypeStageBridgeSource(output.manifest))}</script>` : ""}<script>${escapeScript(javascript)}</script></body></html>`,
         error: "",
       };
     } catch (error) {
@@ -807,11 +816,11 @@ function previewFailure(error: string): { ok: false; html: string; error: string
 }
 
 function escapeScript(value: string): string {
-  return value.replaceAll("</script", "<\\/script");
+  return value.replace(/<\/script/giu, "<\\/script");
 }
 
 function escapeStyle(value: string): string {
-  return value.replaceAll("</style", "<\\/style");
+  return value.replace(/<\/style/giu, "<\\/style");
 }
 
 export function registerPrototypeIpc(
