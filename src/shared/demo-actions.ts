@@ -138,7 +138,7 @@ export function demoActionReview(story: Story, manifest: DemoManifest): Array<{
   });
 }
 
-export function normalizeDemoProposal(before: Story, after: Story, manifest: DemoManifest, rewrite = false): Story {
+export function normalizeDemoProposal(before: Story, after: Story, manifest: DemoManifest, rewrite = false, preserveMappings = true): Story {
   const saved = new Map(before.cues.map((cue) => [cue.id, cue]));
   for (const cue of before.cues) {
     if (!after.cues.some((item) => item.id === cue.id)) throw new Error(`Cue "${cue.id}" is missing from the proposal.`);
@@ -161,7 +161,7 @@ export function normalizeDemoProposal(before: Story, after: Story, manifest: Dem
       ...(previous.prototypeScreenId && !cue.prototypeScreenId ? { prototypeScreenId: previous.prototypeScreenId } : {}),
       actions: cue.actions.map((action) => {
         const old = actions.get(action.id);
-        if (!old || action.kind === "hold" || action.target !== undefined || action.prototypeInteraction !== undefined) return action;
+        if (!preserveMappings || !old || action.kind === "hold" || action.target !== undefined || action.prototypeInteraction !== undefined) return action;
         return {
           ...action, ...(old.target !== undefined ? { target: old.target } : {}),
           ...(old.prototypeInteraction ? { prototypeInteraction: structuredClone(old.prototypeInteraction) } : {}),

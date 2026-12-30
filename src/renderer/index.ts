@@ -11879,6 +11879,7 @@ function renderChatHistory(): void {
         entry.cardKind,
         proposal && "candidateId" in proposal ? proposal.candidateId : "",
         proposal ? version : "",
+        proposal && "demo" in proposal && proposal.demo ? JSON.stringify([proposal.demo.actions, proposal.demo.clarification]) : "",
         chatFailure?.messageId === entry.id ? chatFailure.requestId : ""
     ]);
     if (cached.signature !== signature) {
@@ -13512,16 +13513,24 @@ function renderDemoProposalActions(candidate: ChatCandidate, editable = false): 
   const history = demoProposalHistory.get(candidate.candidateId) ?? { undo: [], redo: [] };
   if (editable) {
     const undo = button("Undo proposal edit", () => {
-      const edit = history.undo.pop();
+      const edit = history.undo.at(-1);
       if (!edit) return;
-      history.redo.push(demoProposalActionValue(candidate, edit.cueId, edit.actionId));
-      void run(() => editDemoProposalAction(candidate, edit));
+      const current = demoProposalActionValue(candidate, edit.cueId, edit.actionId);
+      void run(async () => {
+        await editDemoProposalAction(candidate, edit);
+        history.undo.pop();
+        history.redo.push(current);
+      });
     }, { disabled: !history.undo.length || isWorkspaceBusy(), className: "button button-quiet" });
     const redo = button("Redo proposal edit", () => {
-      const edit = history.redo.pop();
+      const edit = history.redo.at(-1);
       if (!edit) return;
-      history.undo.push(demoProposalActionValue(candidate, edit.cueId, edit.actionId));
-      void run(() => editDemoProposalAction(candidate, edit));
+      const current = demoProposalActionValue(candidate, edit.cueId, edit.actionId);
+      void run(async () => {
+        await editDemoProposalAction(candidate, edit);
+        history.redo.pop();
+        history.undo.push(current);
+      });
     }, { disabled: !history.redo.length || isWorkspaceBusy(), className: "button button-quiet" });
     section.append(undo, redo);
   }
@@ -13550,23 +13559,41 @@ function renderDemoProposalActions(candidate: ChatCandidate, editable = false): 
       input.placeholder = interaction?.input?.type ?? "Input";
       input.setAttribute("aria-label", `Proposal input for ${row.actionId}`);
       input.disabled = !interaction?.input;
+      let provided = action.prototypeInteraction?.input !== undefined;
+      input.addEventListener("input", () => { provided = input.value !== ""; });
+      const include = document.createElement("input");
+      include.type = "checkbox";
+      include.checked = provided;
+      include.setAttribute("aria-label", `Include proposal input for ${row.actionId}`);
+      include.addEventListener("change", () => { provided = include.checked; });
+      const includeLabel = labelFor("Include input", include);
       const save = button("Save proposal edit", () => {
         const selected = manifest.interactions.find((entry) => entry.screenId === cue.prototypeScreenId &&
           entry.interactionId === select.value);
-        const parsed = selected?.input ? parseDemoInput(input.value, selected.input) : { value: undefined };
+        const parsed = selected?.input && (provided || selected.input.required)
+          ? parseDemoInput(input.value, selected.input, provided) : { value: undefined };
         if (parsed.error) { setNotice(parsed.error, true); return; }
         const old = demoProposalActionValue(candidate, cue.id, action.id);
-        history.undo.push(old); history.redo = []; demoProposalHistory.set(candidate.candidateId, history);
-        void run(() => editDemoProposalAction(candidate, { cueId: cue.id, actionId: action.id,
-          interactionId: select.value, ...(parsed.value !== undefined ? { input: parsed.value } : {}) }));
+        void run(async () => {
+          await editDemoProposalAction(candidate, { cueId: cue.id, actionId: action.id,
+            interactionId: select.value, ...(parsed.value !== undefined ? { input: parsed.value } : {}) });
+          history.undo.push(old); history.redo = []; demoProposalHistory.set(candidate.candidateId, history);
+          render();
+        });
       }, { disabled: isWorkspaceBusy(), className: "button button-quiet" });
       select.addEventListener("change", () => {
         const next = manifest.interactions.find((entry) => entry.screenId === cue.prototypeScreenId &&
           entry.interactionId === select.value);
         input.disabled = !next?.input;
         input.placeholder = next?.input?.type ?? "Input";
+        if (next?.interactionId !== interaction?.interactionId) {
+          input.value = ""; provided = Boolean(next?.input?.required); include.checked = provided;
+          includeLabel.remove();
+          if (next?.input && !next.input.required) item.insertBefore(includeLabel, save);
+        }
       });
       item.append(labelFor("Interaction", select), labelFor("Input", input), save);
+      if (interaction?.input && !interaction.input.required) item.insertBefore(includeLabel, save);
     }
     section.append(item);
   }

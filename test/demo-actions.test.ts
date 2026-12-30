@@ -8,7 +8,7 @@ import { ProjectStore } from "../src/main/project-store.js";
 import { buildStoryDiff, validateChatSinglePrompt } from "../src/shared/chat.js";
 import { demoActionReview, demoMappingProblems, normalizeDemoProposal, type DemoApplied } from "../src/shared/demo-actions.js";
 import type { Edition, Story } from "../src/shared/model.js";
-import { normalizeGeneratedChatResponse, validateProject } from "../src/shared/validation.js";
+import { generatedDemoChatResponseSchema, normalizeGeneratedChatResponse, validateProject } from "../src/shared/validation.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 
 const pin = { projectId: "project-1", prototypeId: "prototype", revision: 2, contentHash: "a".repeat(64) };
@@ -132,7 +132,9 @@ test("clarifies ambiguous controls and rejects unsupported choices or altered pi
     state.set({ message: "Choose a control.", story: saved, a2uiMessages: [], clarification: {
       cueId: "cue", message: "Which control should open details?", choices: [{ interactionId: "go", target: "go" }],
     } });
-    await assert.rejects(state.chat.sendMessage("Map cues.", "edition-1", "model"), /unsupported clarification/);
+    const unmapped = (await state.chat.sendMessage("Map cues.", "edition-1", "model")).candidate;
+    assert.equal(unmapped.demo?.clarification?.cueId, "cue");
+    state.chat.discardCandidate(unmapped.candidateId);
     state.set({ message: "Choose a control.", story: mapped, a2uiMessages: [], clarification: {
       cueId: "cue", message: "Which control should open details?", choices: [{ interactionId: "go", target: "go" }],
     } });
@@ -168,4 +170,31 @@ test("normalization validates destinations, IDs and typed input without losing s
     prototypeScreenId: "home", componentRef: null, actions: [{ id: "action", kind: "type", summary: "Enter", target: "name",
       prototypeInteraction: { interactionId: "name", input: false } }] }] }, a2uiMessages: [] });
   assert.equal(generated.story.cues[0]!.actions[0]!.prototypeInteraction?.input, false);
+  assert.equal(generatedDemoChatResponseSchema.parse({ message: "Review.", story: { cues: [] }, a2uiMessages: [],
+    clarification: null }).clarification, null);
+});
+
+test("negative narration requests preserve narration and explicit manual unmapping stays unmapped", async () => {
+  const state = await setup();
+  try {
+    state.set({ message: "Review.", story: { cues: [{ ...mapped.cues[0]!, narration: "Wrong" }] }, a2uiMessages: [] });
+    const candidate = (await state.chat.sendMessage("Map these actions. Do not change the narration.", "edition-1", "model")).candidate;
+    assert.equal(candidate.story.cues[0]!.narration, saved.cues[0]!.narration);
+    assert.equal(validateChatSinglePrompt(JSON.parse(state.prompts.at(-1)!)).demo?.rewriteNarration, false);
+    state.chat.discardCandidate(candidate.candidateId);
+    const rewrite = await state.chat.prepareRequest("Rewrite the narration.", "edition-1", "model");
+    assert.equal(validateChatSinglePrompt(JSON.parse(rewrite.prompt)).demo?.rewriteNarration, true);
+    state.chat.cancelPreparedRequest(rewrite.consentId);
+  } finally { await state.directory.cleanup(); }
+  const empty = await setup({ cues: [] });
+  try {
+    empty.set({ message: "Review.", story: { cues: [{ id: "cue", narration: "Only narration", prototypeScreenId: "home", actions: [] }] }, a2uiMessages: [] });
+    const preview = await empty.chat.prepareRequest("Generate only narration.", "edition-1", "model");
+    await assert.rejects(empty.chat.sendPreparedRequest(preview.consentId), /at least one planned action/);
+  } finally { await empty.directory.cleanup(); }
+  const mappedBefore = structuredClone(mapped);
+  const unmapped = structuredClone(mapped);
+  delete unmapped.cues[0]!.actions[0]!.target;
+  delete unmapped.cues[0]!.actions[0]!.prototypeInteraction;
+  assert.equal(normalizeDemoProposal(mappedBefore, unmapped, applied.manifest, true, false).cues[0]!.actions[0]!.target, undefined);
 });
