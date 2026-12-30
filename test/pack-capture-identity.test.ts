@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { chromium } from "playwright-core";
 import { PackCaptureResponses } from "../src/main/pack-capture-responses.js";
-import { captureIdentityDigest, captureIdentityGap, captureIdentityTuple, type PackCaptureSession } from "../src/shared/pack-capture-identity.js";
+import { captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, captureIdentityTuple, type PackCaptureSession } from "../src/shared/pack-capture-identity.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -33,6 +33,12 @@ test("fingerprints sort canonical tuples and resources, strip private URL parts,
     ...one.resources, { url: one.resources[0]!.url, hash: hash("changed") },
   ] }] })!, /resource response hashes/u);
   assert.equal(captureIdentityTuple("group", { documentUrl: "https://user:secret@example.test/", documentHash: hash("x"), resources: [] })?.documentUrl, "https://example.test/");
+  const obsolete = { ...one, documentHash: null, missingResources: true, obsolete: true };
+  const active = { ...session, tuples: [two] };
+  const digest = captureIdentityDigest(active, sha256);
+  assert.equal(captureIdentityDigest({ ...session, tuples: [obsolete, two] }, sha256), digest);
+  assert.equal(captureIdentityGroupsMatch({ ...session, tuples: [obsolete, two], digest }, ["group-b"], sha256), true);
+  assert.equal(captureIdentityGroupsMatch({ ...session, tuples: [obsolete, two], digest }, ["group-a"], sha256), false);
 });
 
 test("Main observes real navigation, scripts and styles, SPA history/hash routes, and missing responses", async () => {
