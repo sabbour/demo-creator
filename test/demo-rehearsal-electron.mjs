@@ -354,7 +354,13 @@ try {
       style.visibility === "visible" && style.opacity === "1" && Number(style.zIndex) > 0;
   }), true);
   await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Action 1 in cue 3"), { timeout: 15_000 });
-  assert.equal(await frame().locator("#root h1").textContent(), "Details");
+  try {
+    await frame().locator("#root h1").getByText("Details").waitFor({ timeout: 5_000 });
+  } catch (error) {
+    console.error(await frame().locator("body").evaluate(() => ({ root: document.querySelector("#root")?.outerHTML,
+      overlays: Array.from(document.querySelectorAll("[data-prototype-transaction]"), (element) => element.outerHTML) })));
+    throw error;
+  }
   assert.equal(await page.locator("#demo-replay").isEnabled(), true);
   await page.locator("#demo-replay").click();
   await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
