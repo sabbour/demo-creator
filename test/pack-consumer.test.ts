@@ -7,6 +7,8 @@ import { chromium } from "playwright-core";
 import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackPreviewHost } from "../src/main/pack-preview-host.js";
+import { comparePatternStructure } from "../src/main/component-capture-tools.js";
+import { previewStructureScript } from "../src/main/pack-preview-renderer-host.js";
 import type { PackPreviewProcessLeaseV1 } from "../src/shared/pack-preview-process.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
@@ -762,6 +764,160 @@ test("builds and mounts a multi-component saved page layout with supplied captur
     assert.deepEqual(rendered.componentIds, ["header", "overview"]);
     assert.equal(rendered.selectedLayout, "desktop-light::page-expanded");
     assert.equal(rendered.selectedGap, "48px");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("generated form keeps repeated component ownership, current steps, and action roles", async () => {
+  const { candidate } = consumerCandidate();
+  const original = candidate.components[0]!;
+  const field = (componentId: string) => ({
+    ...structuredClone(original),
+    componentId,
+    name: componentId,
+    sourceEntry: `src/${componentId}.tsx`,
+    stylePaths: [],
+    dependencies: { shells: [], tokens: [], themes: [], layouts: [], icons: [] },
+    fixtureSchema: {
+      type: "object" as const,
+      properties: { label: { type: "string" as const, minLength: 1, maxLength: 100 } },
+      required: ["label"],
+      additionalProperties: false as const,
+    },
+    testFixtures: [{
+      fixtureId: "synthetic", purpose: "test-data" as const, values: { label: "Synthetic" },
+    }],
+  });
+  candidate.components = [
+    field("select-field"),
+    field("text-field"),
+    field("action"),
+  ];
+  candidate.files = candidate.files.filter((file) => file.path === "design/patterns.json");
+  const sources = {
+    "select-field": '<label>{fixture.label}<select><option>One</option></select></label>',
+    "text-field": '<label>{fixture.label}<input /></label>',
+    action: '<button type="button">{fixture.label}</button>',
+  };
+  for (const component of candidate.components) {
+    candidate.files.push({
+      path: component.sourceEntry, role: "source",
+      content: `export default function Component({ fixture }: { fixture: { label: string } }) { return <div data-component-id="${component.componentId}">${sources[component.componentId as keyof typeof sources]}</div>; }`,
+    });
+  }
+  const patterns = JSON.parse(candidate.files.find((file) => file.path === "design/patterns.json")!.content);
+  const layout = patterns.patterns[0].layouts[0];
+  layout.regions = [{
+    regionId: "basics", role: "form", parentRegionId: null, order: 0,
+    bounds: { x: 0, y: 0, width: 700, height: 500 }, columns: 1,
+    alignment: "stretch", density: "comfortable", scroll: "none", sticky: false,
+    spacingTokenIds: [], componentPlacementIds: ["first", "second", "third", "fourth", "back", "cancel", "next"],
+  }];
+  const placement = (placementId: string, componentId: string, order: number, variantId: string | null = null) => ({
+    placementId, componentId, regionId: "basics", variantId, stateId: "default", order,
+    bounds: { x: 0, y: order * 50, width: 400, height: 40 },
+  });
+  layout.placements = [
+    placement("first", "select-field", 0, "first-variant"),
+    placement("second", "select-field", 1, "second-variant"),
+    placement("third", "select-field", 2, "third-variant"),
+    placement("fourth", "text-field", 3),
+    placement("back", "action", 4), placement("cancel", "action", 5), placement("next", "action", 6),
+  ];
+  layout.form = {
+    groups: ["first", "second", "third", "fourth"].map((field, order) => ({
+      groupId: order === 3 ? "basics" : `group-${order + 1}`, name: order === 3 ? "Basics" : `Group ${order + 1}`,
+      order, fieldPlacementIds: [field],
+    })),
+    steps: [{
+      stepId: "basics", name: "Basics", order: 0, current: true,
+      groupIds: ["group-1", "group-2", "group-3", "basics"],
+      navigationActionPlacementIds: ["next"],
+    }],
+    fields: ["first", "second", "third", "fourth"].map((placementId) => ({
+      placementId, labelPlacement: "top", requiredMarkerPosition: null, width: 400, column: 1,
+      helpPosition: null, validationPosition: null, spacingTokenIds: [], states: ["empty"],
+    })),
+    actions: ["back", "cancel", "next"].map((placementId, order) => ({
+      placementId, role: order === 2 ? "primary" : "secondary", order, placement: "action-area",
+    })),
+  };
+  patterns.patterns[0].componentIds = candidate.components.map((component) => component.componentId);
+  patterns.patterns[0].tokenIds = [];
+  patterns.patterns[0].type = "wizard";
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content = JSON.stringify(patterns);
+  const generated = buildPackConsumerKit(candidate);
+  const sourceFiles = new Map([...candidate.files, ...generated.files].map((file) =>
+    [path.resolve(file.path).replaceAll("\\", "/"), file]));
+  const output = await esbuild.build({
+    stdin: {
+      contents: 'import React from "react"; import { createRoot } from "react-dom/client"; import Template from "./consumer/templates/resource-list-template.tsx"; globalThis.mountGenerated = (fixtures) => { const root = createRoot(document.getElementById("root")); root.render(<Template componentFixtures={fixtures} />); return () => root.unmount(); };',
+      resolveDir: process.cwd(), loader: "tsx",
+    },
+    bundle: true, write: false, format: "iife", platform: "browser", jsx: "automatic",
+    plugins: [{
+      name: "generated-form-fixture",
+      setup(build) {
+        build.onResolve({ filter: /^\./u }, (args) => {
+          const key = path.resolve(args.resolveDir, args.path).replaceAll("\\", "/");
+          if (sourceFiles.has(key)) return { path: key, namespace: "generated-form" };
+        });
+        build.onLoad({ filter: /.*/u, namespace: "generated-form" }, (args) => {
+          const file = sourceFiles.get(args.path)!;
+          return file.role === "style"
+            ? { contents: `const style = document.createElement("style"); style.textContent = ${JSON.stringify(file.content)}; document.head.appendChild(style);`, loader: "js" }
+            : { contents: file.content, loader: "tsx", resolveDir: path.dirname(args.path) };
+        });
+      },
+    }],
+  });
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent('<main id="root"></main>');
+    await page.addScriptTag({ content: output.outputFiles[0]!.text });
+    await page.evaluate(() => (globalThis as unknown as {
+      mountGenerated: (fixtures: Record<string, { label: string }>) => void;
+    }).mountGenerated({
+      "select-field": { label: "Component fallback" },
+      "first": { label: "First" }, "second": { label: "Second" }, "third": { label: "Third" },
+      "fourth": { label: "Fourth" }, "back": { label: "Back" }, "cancel": { label: "Cancel" },
+      "next": { label: "Next" },
+    }));
+    await page.waitForSelector("select");
+    const form = await page.evaluate(previewStructureScript) as {
+      regions: Array<{ regionId: string }>;
+      placements: Array<{ placementId: string; componentId: string }>;
+      form: { groups: Array<{ groupId: string; fieldPlacementIds: string[] }>; steps: Array<{ stepId: string; current: boolean; groupIds: string[] }>; actions: Array<{ placementId: string; role: string }> };
+    };
+    assert.deepEqual(form.regions.map((region) => region.regionId), ["basics"]);
+    assert.equal(await page.locator("select").count(), 3);
+    assert.equal(await page.locator("input").count(), 1);
+    assert.deepEqual(await page.locator("label").allTextContents(), ["FirstOne", "SecondOne", "ThirdOne", "Fourth"]);
+    assert.deepEqual(form.form.groups.map((group) => group.fieldPlacementIds), [["first"], ["second"], ["third"], ["fourth"]]);
+    assert.equal(form.form.groups.length, 4);
+    assert.equal(form.form.steps.length, 1);
+    assert.equal(form.form.steps[0]!.stepId, "basics");
+    assert.equal(form.form.steps[0]!.current, true);
+    assert.deepEqual(form.form.actions, [
+      { placementId: "back", role: "secondary", order: 0 },
+      { placementId: "cancel", role: "secondary", order: 1 },
+      { placementId: "next", role: "primary", order: 2 },
+    ]);
+    assert.equal(comparePatternStructure(layout, form).status, "matched");
+    for (const [field, mutate] of [
+      ["form-group", (value: typeof form) => { value.form.groups.pop(); }],
+      ["wizard-step", (value: typeof form) => { value.form.steps = []; }],
+      ["form-action", (value: typeof form) => { value.form.actions[2]!.role = "secondary"; }],
+    ] as const) {
+      const broken = structuredClone(form);
+      mutate(broken);
+      assert.ok(comparePatternStructure(layout, broken).differences.some((item) => item.field === field), field);
+    }
+    const semanticIds = await page.locator("[data-pack-form-group], [data-form-group], fieldset, [data-pack-form-step], [data-wizard-step], [role='step']").evaluateAll((elements) =>
+      elements.map((element) => element.id));
+    assert.equal(new Set(["basics", ...semanticIds]).size, 6);
   } finally {
     await browser.close();
   }
