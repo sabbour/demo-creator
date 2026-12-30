@@ -69,7 +69,16 @@ export class PrototypeWorkspace {
   constructor(private readonly options: PrototypeWorkspaceOptions) {}
 
   async load(): Promise<PrototypeStateV1> {
-    return publicState(await this.readState());
+    const state = await this.readState();
+    for (const prototype of state.prototypes) {
+      const candidate = prototype.candidate;
+      if (candidate?.manifest && !this.liveStages.has(this.stageKey(state.projectId, prototype.id, candidate.id, candidate.contentHash))) {
+        delete candidate.stageReadiness;
+        candidate.checks = candidate.checks.filter((item) => item.id !== "stage-manifest");
+        candidate.checks.push({ id: "stage-manifest", status: "failing", message: "Open the candidate preview and wait for its stage controls to respond." });
+      }
+    }
+    return publicState(state);
   }
 
   async loadAppliedPrototype(prototypeId: string, revision: number, contentHash: string): Promise<PrototypeAppliedArtifactsV1> {

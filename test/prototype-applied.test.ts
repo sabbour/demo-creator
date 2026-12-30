@@ -264,6 +264,7 @@ test("closing or reopening the stage invalidates readiness and a different insta
   await assert.rejects(apply(workspace, candidate), /stage is not ready/u);
   await confirm(workspace, candidate);
   const reopened = f.workspace();
+  assert.equal((await reopened.load()).prototypes[0]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.status, "failing");
   await assert.rejects(apply(reopened, candidate), /stage is not ready/u);
   await confirm(reopened, candidate);
   assert.equal((await apply(reopened, candidate)).prototypes[0]!.versions.length, 1);
