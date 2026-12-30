@@ -10128,7 +10128,6 @@ svg.empty-state-icon {
   .canvas-work-area .content {
     padding-inline: var(--size120);
   }
-
   .demo-creation .field {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--size40);
@@ -10755,7 +10754,7 @@ svg.empty-state-icon {
 .edition-document .action-form-controls {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
 }
@@ -10763,7 +10762,8 @@ svg.empty-state-icon {
 .edition-document .action-form-controls > .fluent-react-root,
 .edition-document .action-form-controls > .fluent-react-root > .fui-FluentProvider {
   min-width: 0;
-  flex: 0 0 auto;
+  max-width: 100%;
+  flex: 0 1 auto;
 }
 
 .edition-document .action-fields .fui-Dropdown {

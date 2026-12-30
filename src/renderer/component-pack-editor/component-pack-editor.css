@@ -833,6 +833,11 @@
   text-align: left;
 }
 
+.component-pack-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 .component-pack-coverage-table th,
 .component-pack-coverage-table td {
   border-bottom: 1px solid var(--colorNeutralStroke2);

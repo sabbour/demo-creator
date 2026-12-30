@@ -1494,7 +1494,9 @@ function renderCoverage(
     blockBody.append(row);
   }
   blockTable.append(blockHead, blockBody);
-  page.append(blockTable);
+  const blockScroll = element("div", "component-pack-table-scroll");
+  blockScroll.append(blockTable);
+  page.append(blockScroll);
   for (const group of componentPackCoverageGroups(coverage)) {
     const section = element("section", "component-pack-coverage-group");
     const heading = element("div", "component-pack-coverage-group-heading");
@@ -1572,7 +1574,9 @@ function renderCoverage(
     body.append(row);
   }
   table.append(head, body);
-  page.append(table);
+  const scroll = element("div", "component-pack-table-scroll");
+  scroll.append(table);
+  page.append(scroll);
   host.append(page);
 }
 

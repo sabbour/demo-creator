@@ -571,6 +571,24 @@ test("Component Pack Canvas rows use container-aware geometry without overlap", 
       path: path.join(artifactDirectory, "narrow-480.png"),
       fullPage: true,
     });
+    await page.getByRole("button", { name: "Browse Pack", exact: true }).click();
+    await page.getByRole("button", { name: "Coverage", exact: true }).click();
+    await page.locator(".test-canvas").evaluate((element) =>
+      { (element as HTMLElement).style.width = "420px"; });
+    const tableGeometry = await page.locator(".component-pack-table-scroll").first().evaluate((scroll) => {
+      const heading = scroll.querySelector("th")!;
+      heading.textContent = "BuildingBlock".repeat(24);
+      const canvas = scroll.closest<HTMLElement>(".test-canvas")!;
+      return {
+        scroll: scroll.scrollWidth, client: scroll.clientWidth,
+        canvasScroll: canvas.scrollWidth, canvasClient: canvas.clientWidth,
+        tableScroll: scroll.querySelector("table")!.scrollWidth,
+      };
+    });
+    assert.ok(tableGeometry.scroll > tableGeometry.client, "The wide table must scroll inside its region.");
+    assert.ok(tableGeometry.tableScroll > tableGeometry.client, "The table must retain its intrinsic width.");
+    assert.equal(tableGeometry.canvasScroll, tableGeometry.canvasClient, "The wide table must not widen the canvas.");
+    await page.screenshot({ path: path.join(artifactDirectory, "coverage-table-420.png"), fullPage: true });
     await page.locator(".component-pack-editor-host").evaluate((element) => {
       (element as HTMLElement).hidden = true;
     });

@@ -192,8 +192,8 @@
 }
 
 .pack-creator-header-actions .fui-Button {
-  flex: 0 0 auto;
-  white-space: nowrap;
+  flex: 0 1 auto;
+  white-space: normal;
 }
 
 .pack-workspace-toolbar {
