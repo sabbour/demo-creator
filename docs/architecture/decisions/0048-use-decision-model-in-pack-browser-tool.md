@@ -44,6 +44,22 @@ For Test and runtime calls, Main connects to a validated public address on
 each new connection or reconnect, without a second DNS lookup. TLS verifies
 the approved Foundry hostname.
 
+An explicitly selected OpenAI-compatible Decision model uses a second
+adapter behind the same bounded question interface. The adapter sends
+redacted text, the exact questions, and their option IDs through the
+[selected generation protocol](./0047-add-custom-models-to-copilot-sessions.md#openai-compatible-transport).
+Main requires a completed JSON response with the exact question keys and
+option IDs, no duplicates, and finite numeric scores from 0 to 1. Select
+the unique highest-scoring answer needed for each question. On a top-score
+tie, malformed reply, or provider error, stop and return the reason and
+latest authorized evidence to the main model. [Decision-1 records and
+confidence bands](../../specs/ai-decision-layer.md#decision-request-contract)
+apply to the native adapter. Custom scores rank suggestions and grant no
+permission. With **Allow all** off, require the author's explicit
+**Approve once** through the existing host prompt before a custom
+model-selected action sends Browser input. Direct Pack action tools use
+that prompt without a separate custom Decision request.
+
 The tool combines operation and target questions against one snapshot.
 Its fixed operations are `CLICK`, `TYPE_TEXT`, `SELECT`, `SCROLL_UP`,
 `SCROLL_DOWN`, `WAIT`, `DONE`, and `BLOCKED`. Target answers are current
@@ -55,8 +71,9 @@ target under existing rules. The classifier never supplies executable input.
 End the tool on permission loss or Stop. An ambiguous step returns control
 to the main model without granting new authority.
 
-When **Allow all** is off, both `browser_explore` and direct Pack action tools
-(`browser_click`, `browser_type`, `browser_select`, `browser_press`) use Main's
+With Decision-1 selected and **Allow all** off, `browser_explore` and direct
+Pack action tools (`browser_click`, `browser_type`, `browser_select`,
+`browser_press`) use Main's
 risk gate on an approved site. For `browser_explore`, the same Decision request
 asks for the operation, target, and risk verdict. Direct tools send a separate
 risk request with redacted facts about the resolved live element because the
@@ -103,8 +120,9 @@ uncertain, report that state and reobserve before another action.
 
 - The main model still plans, interprets results, and writes Packs. A
   Decision-1 `DONE` result ends exploration, not Pack acceptance.
-- Do not retry a timed-out decision in the same step. Use Standard when
-  the connection is unavailable.
+- Do not retry a timed-out decision in the same step. Use Standard when a
+  selected connection is unavailable at run start. Return the latest
+  authorized evidence to the main model when an active connection fails.
 - When the author selects **Foundry Decision-1** and the connection is ready,
   `browser_explore` runs Decision-1 actions in the opt-in trial. **Standard**
   remains the default.

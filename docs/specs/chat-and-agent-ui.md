@@ -222,56 +222,88 @@ Requirement IDs use the prefix `CHAT`.
 
 ### Custom models and the Pack browser driver — Proposed
 
-The author can choose a model from their own service without replacing the
-Copilot connection. Icon and web Component Pack agents share a compact
-Browser snapshot to reduce repeated reads. The author can also opt in to a
-Microsoft Foundry decision model for short Browser steps and checks.
+Authors choose a model for chat and generation separately from the model for
+Pack Browser decisions. Copilot remains the default for generation, and
+**Standard** remains the default Browser driver. Icon and web Component Pack
+agents share a compact Browser snapshot to reduce repeated reads.
 
-- **CHAT-103 — Manage custom model endpoints.** In **Settings → Custom models**,
-  add, edit, or remove multiple bring-your-own-key (BYOK) endpoints. Choose
-  **Add endpoint** to open an in-app endpoint form. Save the endpoint after
-  entering its name, provider type, HTTPS URL, API key, and one or more models.
-  The list shows each saved endpoint by name and URL with an **Edit** action.
-  Editing one endpoint preserves other saved endpoints. **Cancel** closes the
-  form without saving. Removing an endpoint asks for confirmation and states
-  that the saved API key is deleted with the endpoint. The custom chat endpoint
-  area is labeled separately
-  from the Foundry Decision-1 browser connection. Each endpoint has a name,
-  provider type (OpenAI-compatible, Azure OpenAI, or Anthropic),
-  an HTTPS base URL, an authentication method, and one or more models. Each
-  model has a service model or deployment ID, a display label, and declared
-  capabilities: structured output, tool calling, image input (media types,
-  count, and size limits), allowed reasoning efforts, and prompt, context,
-  and output token limits. Require a supported base model ID for tools,
-  structured output, or configurable reasoning. Ask for the base ID for
-  other capabilities when dispatch needs base-model metadata. Main applies
-  the declarations to session configuration and request checks as defined
+- **CHAT-103 — Manage custom model endpoints.** Maintain the existing
+  host-owned controls in **Settings → Custom models**. Use them for endpoint
+  management and connection tests. Chat and the bound Canvas guide
+  configuration and recovery under [CHAT-69](#product-wide-interaction-contract--accepted).
+  Show separate **Chat and generation** and **Browser decisions** sections.
+  Use the app's Fluent typography and compact Settings layout. Place the
+  endpoint list beside the editor on wide layouts and stack them on narrow
+  layouts. Label each field, keep keyboard focus visible, restore focus to
+  the action that opened the editor, and associate errors with their fields.
+  Keep provider settings in a separate module from Speech settings.
+
+  In **Chat and generation**, keep the OpenAI-compatible, hosted Azure
+  OpenAI, and Anthropic options. **Add endpoint** opens the Settings editor
+  for the display name, provider type, HTTPS base URL, and one or more
+  models. For OpenAI-compatible endpoints, offer **Chat Completions** and
+  **Responses**.
+  Default new OpenAI-compatible endpoints to Chat Completions and new Azure
+  OpenAI endpoints to Responses. Preserve the effective route, format, and
+  authentication for saved Azure endpoints. A resource-root URL is a
+  shortcut for new Azure configurations. Anthropic keeps its existing format
+  and authentication. Each model has a service model or deployment ID, a
+  display label, and declared capabilities: structured output, tool calling,
+  image input (media types, count, and size limits), allowed reasoning efforts,
+  and prompt, context, and output token limits. Require a supported base
+  model ID for tools, structured output, or configurable reasoning. Ask for
+  the base ID for other capabilities when dispatch needs base-model metadata.
+  Main applies the declarations to session configuration and request checks as defined
   in the
   [SDK model mapping](../architecture/decisions/0047-add-custom-models-to-copilot-sessions.md#sdk-model-mapping).
-  Ask for the API format when the provider supports a choice.
-  Use API key authentication. Show whether a key is saved, never the saved value.
+  For OpenAI-compatible endpoints in either role, the API key and custom
+  headers are optional. Show whether credentials are saved. Offer separate
+  controls to keep, replace, or clear the key and the set of custom headers.
+  Collect secret values in host-owned
+  controls and keep them out of model context.
+  List saved endpoints by name and URL with **Edit**. **Cancel** discards
+  changes. Ask the author to confirm **Remove**. Name the endpoint and the
+  credentials the app will delete for that role. Editing or removing one endpoint leaves other
+  endpoints and roles unchanged.
   At setup and selection, name the destination and explain that requests send
   chat and shared page content, and screenshots when the request includes
   images, to that endpoint.
 - **CHAT-104 — Test a model connection.** Give each model its own **Test** action
-  and result. Test uses a small synthetic request, not the current chat, Pack,
-  or Browser. If the author enters a draft key, use it for the test without
-  saving it. Otherwise use the saved credential for the approved destination.
-  Show success or a specific next action for invalid URL, missing key or
-  sign-in, rejected credentials, unknown deployment, incompatible response,
-  rate limit, timeout, or unavailable service. Changing the endpoint URL,
-  authentication, deployment, or capabilities clears the affected test result.
+  and result. Main uses the same route resolver for Test and live dispatch.
+  Test sends synthetic input to the resolved route with the selected model
+  or deployment. Main validates the format, completion state, and expected
+  result; an HTTP success status alone is insufficient. Browser decision
+  tests send a synthetic classification and validate the answer against the
+  question. Test uses the draft credential actions without saving them.
+  Main applies **Keep** when the full [credential binding](#model-endpoint-and-browser-driver-boundaries--proposed)
+  matches. A change to any part, including the provider, API format, or
+  effective route, requires fresh values for secrets the draft uses. Test
+  prompts for replacement or clearing when the draft still asks to keep a
+  secret from the old binding.
+  Show a specific next action for validation, storage, authentication,
+  deployment, response, rate limit, timeout, or service errors.
+  Bind the result to the tested credential binding, model, capabilities,
+  and credential revision.
+  Changing any of these clears readiness for that binding. Discard late
+  results for superseded tests, edited drafts, or closed forms. A passing
+  draft result carries over to the saved connection when Save commits that
+  same binding.
 - **CHAT-105 — Select and remember a model.** List custom models alongside
   Copilot models, grouped by endpoint name. Use stable endpoint and model IDs
   so changing a label does not lose the saved selection. Show an unavailable
   model with the reason it cannot run the current task. Do not send images,
   apply reasoning settings, or start a task that requires tools or structured
   output when the selected model does not support them. Main resolves and
-  binds the selection before send; a custom model session receives only its
-  selected endpoint. Copilot sign-in, model eligibility, and account quota
-  display stay independent of Custom models.
+  binds the selection before send. Use the existing role-default resolution
+  for Chat and Director workers. Chat and generation requests, including new
+  Director and Pack worker sessions, use the chosen endpoint, model or
+  deployment, and API format. A custom model session receives only its
+  selected endpoint. Switching choices preserves inactive provider settings.
+  Copilot sign-in, model eligibility, and account quota stay independent.
 - **CHAT-106 — Recover from missing settings.** If the saved endpoint, model, or
-  key is missing, show the eligible Copilot default and name what changed.
+  required credential is missing, show the eligible Copilot default and name
+  what changed. A saved authenticated connection with unreadable credentials
+  is unavailable; it does not become an unauthenticated connection.
   The author sees the fallback before sending. If the binding changes after
   Send but before dispatch, hold the request and ask the author to send again
   with the new destination. If no eligible default exists, keep the draft and
@@ -279,25 +311,41 @@ Microsoft Foundry decision model for short Browser steps and checks.
   without silently replaying the request to another model. A resumed session
   uses its original binding or stops with a notice; to change providers,
   start a new session.
-- **CHAT-107 — Configure the Browser driver.** Show a separate **Foundry
-  Decision-1** card in Settings with endpoint, deployment, API key, and
-  **Test**. Test sends a synthetic classification. The card explains that
-  the driver sends redacted page text to Foundry. In the model menu for Pack
-  work, show **Browser driver** with **Standard** (default) and
-  **Foundry Decision-1**. Remember this choice separately from the main model.
-  Until the connection passes Test, or if it is removed, use Standard and
-  show the reason. Decision-1 is not a chat model.
+- **CHAT-107 — Configure the Browser driver.** In **Browser decisions**, keep
+  **Foundry Decision-1** with a display name, hosted endpoint, deployment,
+  existing authentication, and **Test**. Add OpenAI-compatible connections
+  with a display name, HTTPS base URL, model, API format, optional API key,
+  optional custom headers, and **Test**. Use the same add, edit, and remove
+  controls as **Chat and generation**. Show the destination and explain that
+  the driver sends redacted page text. In the model menu for Pack work,
+  show **Standard**, **Foundry Decision-1**, and saved custom decision
+  models under **Browser driver**. Remember the driver choice independently
+  of the main model. Switching drivers keeps their connection settings.
+  Use Standard and show the reason when the selected connection has no
+  current passing Test, is removed, or is unavailable when a run starts.
+  Bind the selected driver at run start. A selection change applies to
+  the next run. If the active binding is edited or removed, cancel its
+  pending work and approval prompt. Discard its result and return control to
+  the main model. Recheck the binding before sending Browser input.
 - **CHAT-108 — Explore and check Pack pages.** Give Pack agents a goal-based
   Browser tool, proposed name `browser_explore`. On a tab already authorized
-  for the run, Decision-1 uses the numbered snapshot to choose a Browser
-  operation and an observed target in one request. When **Allow all** is
-  off, that request also asks for the risk verdict described in CHAT-110.
+  for the run, the selected Decision model uses the numbered snapshot to
+  suggest a Browser operation and an observed target in one request. When
+  **Allow all** is off and the driver is Decision-1, that request also asks
+  for the risk verdict described in CHAT-110.
   The tool returns observations and a stop reason to the main model.
-  Decision-1 checks page readiness, whether the page matches the expected
-  site, and whether an action succeeded. It ranks icon candidates and
+  The Decision model checks page readiness, whether the page matches the
+  expected site, and whether an action succeeded. It ranks icon candidates and
   component states and checks whether exploration has enough evidence to
   stop. The main model still writes the Pack. The driver cannot approve
   Pack completion, grant Browser access, or override a deterministic check.
+  The OpenAI-compatible adapter sends bounded, redacted text and exact
+  questions with their option IDs. It requires JSON with the expected
+  question keys, exact option sets, and finite numeric scores in `[0, 1]`.
+  Reject duplicate keys or option IDs. The unique highest score selects each
+  answer needed for the step. A tie for the highest score or a malformed
+  reply stops the step. Custom scores rank suggestions. Use Decision-1
+  confidence bands for the native driver.
 - **CHAT-109 — Bound actions and recover safely.** Main checks tab ownership,
   access, snapshot freshness, target visibility, and hit testing before a
   model-selected action. Start with a two-second Decision request deadline,
@@ -307,11 +355,12 @@ Microsoft Foundry decision model for short Browser steps and checks.
   actions, and `TYPE_TEXT` generation against the total deadline. Time spent
   awaiting an explicit one-action author approval prompt pauses the 15-second
   deadline and does not auto-expire the prompt; the prompt stays pending until
-  the author responds or cancels/stops the run. If the operation or target has
-  low confidence, or if the step ends with `BLOCKED`, an endpoint error, an
-  invalid operation or target reply, a timeout, or the step limit, return the
-  latest authorized evidence to the selected main model. Apply CHAT-110 when
-  the action suggestion is valid but the risk verdict is missing or uncertain.
+  the author responds or cancels/stops the run. Stop on low Decision-1
+  confidence for an operation or target, a tie or malformed reply from the
+  custom adapter, `BLOCKED`, an endpoint error, an invalid operation or
+  target, a timeout, or the step limit. Return the stop reason and latest
+  authorized evidence to the selected main model. Apply CHAT-110 when a
+  valid action suggestion requires author approval.
   Reobserve an uncertain result before another action. An unknown result is
   not a reason to repeat the action.
   Cancel pending work on expiry or **Stop** and discard late results. Do not
@@ -325,17 +374,21 @@ Microsoft Foundry decision model for short Browser steps and checks.
   the timer when Main sends the input. The wait for navigation after input
   has a separate limit. If the page navigates after the input, report success.
   Send no input after a tool reports failure or timeout.
-- **CHAT-110 — Reduce turns with either driver.** Capture a numbered table
+- **CHAT-110 — Reduce turns with every driver.** Capture a numbered table
   of visible elements and related state in one Browser call. Reuse that
   snapshot for authorized reads while the tab, document, and state stay the
   same. Invalidate it on navigation, relevant page changes, control change,
-  or permission loss. **Standard** remains the default driver. For the
-  opt-in trial, when the author selects **Foundry Decision-1** and the
-  connection is ready, `browser_explore` runs
-  Decision-1 actions (`CLICK`, `TYPE_TEXT` with explicit quoted goal text,
-  `SELECT`, `SCROLL_UP`, `SCROLL_DOWN`, `WAIT`).
+  or permission loss. In the opt-in trial, a ready **Foundry Decision-1**
+  connection supports `CLICK`, `TYPE_TEXT` with explicit quoted goal text,
+  `SELECT`, `SCROLL_UP`, `SCROLL_DOWN`, and `WAIT` within `browser_explore`.
+  For a custom Decision model, Main uses the same operation and target
+  validation. With **Allow all** off, require the author's explicit
+  **Approve once** through the existing host prompt before a custom
+  model-selected action sends Browser input, even at a score of `1`.
+  With a custom driver, direct Pack action tools use the same approval
+  prompt without a separate model call.
 
-  When **Allow all** is off, Main uses the Decision model's `low_risk` or
+  With Decision-1 selected and **Allow all** off, Main uses its `low_risk` or
   `needs_approval` verdict on an approved site. `browser_explore` uses the
   verdict from the operation and target request in CHAT-108. Direct Pack
   action tools (`browser_click`, `browser_type`, `browser_select`,
@@ -5057,13 +5110,24 @@ treat a successful connection test as proof that a model supports every
 declared capability.
 
 Main stores non-secret metadata in the app settings store. It encrypts API
-keys with Electron `safeStorage` and refuses to save a key when protected
-storage is unavailable. The renderer sends a new key once for save or test
-and receives only status. Store and resolve keys by connection identity and
-canonical destination. A name change keeps the key; a destination or auth
-change clears it and requires new authentication. Removing the endpoint
-removes its saved key. Keep keys, tokens and raw provider errors out of
-settings metadata, logs, diagnostics, and renderer replies.
+keys and custom header values with Electron `safeStorage`. For Test, Save,
+and runtime dispatch, Main matches each saved secret to its durable binding:
+role, stable endpoint ID, normalized base destination (including the base
+path), provider type, authentication method, API format, and effective
+request route. A name change keeps credentials. Changing any part of the
+binding retires it on Save and prevents the draft from reusing its secrets.
+Removing an endpoint deletes its saved credentials for that role. When a
+credential write or deletion fails, report the storage error and leave the
+last saved connection and selection in place.
+
+The host-owned editor supplies new secret values for Save or Test. Main
+returns status.
+Keep saved values, access tokens, and raw provider errors out of settings
+metadata, logs, diagnostics, and renderer replies. Reject malformed headers,
+case-insensitive duplicates, control characters in values, and headers that
+override routing, authentication, framing, content type, or cookies.
+[ADR 0047](../architecture/decisions/0047-add-custom-models-to-copilot-sessions.md#connection-time-address-validation)
+defines how Main applies headers and selects the route.
 
 For save, Test, and runtime, Main validates the canonical HTTPS URL against
 the provider allow-list. Match exact hosts or subdomains of supported provider
@@ -5075,12 +5139,12 @@ reject non-public IPv4 and IPv6 addresses, and connect only to an address
 validated for that connection. Keep TLS certificate validation against the
 approved hostname. A DNS check during save or Test does not authorize a
 later network connection. Apply the same rules to actual SDK requests and
-Decision-1 requests. Keep a provider path unavailable if its transport
+Decision requests. Keep a provider path unavailable if its transport
 cannot enforce these rules. The Foundry Decision-1 card accepts resource
 subdomains of `services.ai.azure.com` and `cognitiveservices.azure.com`.
 
 Browser access and page sharing remain subject to the
-[Pack browser rules](./sandboxed-pack-agent-tools.md). The Decision-1 driver
+[Pack browser rules](./sandboxed-pack-agent-tools.md). Each Decision driver
 sends only bounded, redacted text from shared observations, not screenshots,
 cookies, tokens, credential fields, or raw page HTML. Page content is
 untrusted input. Model output never becomes a selector, coordinate, or
@@ -5801,15 +5865,21 @@ Failure and recovery checks remain Planned.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Settings keep endpoint metadata and keys separate (CHAT-103). | Add two endpoints with multiple deployments. Restart, edit a label, change a destination, and remove an endpoint. Check that the key stays for a label change, is not reused for a new destination, and is deleted on removal. Test with protected storage unavailable. Check that settings metadata, renderer replies, and diagnostics never include a key. | Planned |
-| Test reports the result for each model without sending work data (CHAT-104, CHAT-107). | Test two deployments from one endpoint, one accepted and one unknown. Use a draft key without saving it. Inspect the sent fixture and simulate bad credentials, unavailable sign-in, invalid response, rate limit, timeout, redirect, and forbidden destination. Check the message and that no credentials reach a rejected destination. Repeat with a synthetic Decision question. | Planned |
+| Settings edits and switches preserve other connections (CHAT-103, CHAT-105, CHAT-107). | Add multiple models across two endpoints. Use distinct Chat and Browser decision credentials for one URL. Switch providers in both roles, rename a connection, cancel an edit, restart, and then remove one connection. Observe that surviving choices and credentials stay with their original roles. Compare narrow and wide layouts; use the keyboard to open and close the form and read errors at the affected fields. The picker contains the hosted and compatible options, with no Foundry Local entry. | Planned |
+| Test and dispatch use secrets for the full binding (CHAT-103, CHAT-104, CHAT-107). | Use distinct keys and header values for both roles. Change the host, base path, provider type, authentication, API format, and effective route separately in drafts for the same endpoint ID. With **Keep** selected, expect a prompt to replace or clear the affected secrets and no request with saved values. Test with replacements, then save and dispatch. The recording endpoint receives the values for the new binding. Exercise **Keep**, **Replace**, and **Clear** independently for keys and headers. Chat and Canvas show connection status without secret values; model context, settings metadata, renderer replies, and diagnostics contain no secrets. | Planned |
+| Invalid input and storage failures leave settings safe (CHAT-103, CHAT-104, CHAT-106). | Submit malformed or oversized headers, case variants of a duplicate, and overrides for `Host`, `Authorization`, `Content-Length`, and `Cookie`. Observe a field error and no request or save. Make protected storage unreadable or unwritable. An authenticated binding does not dispatch without its credentials, and failure to save or remove keeps the previous connection and selection. | Planned |
+| Test uses the selected protocol and recognizes completed replies (CHAT-104, CHAT-107). | For each OpenAI-compatible route and role, send synthetic input to a recording endpoint with no key and no custom headers. Inspect the route, model, request format, and absence of work data and credentials. Return a valid completed response, arbitrary JSON, an incomplete reply, and an oversized body. Expect success for the completed response and actionable errors for failures. Exercise unknown deployments, bad credentials, unavailable sign-in, rate limits, timeouts, redirects, and forbidden destinations. Deliver an old success after a model, wire format, or credential edit and after closing the editor; neither marks the new binding ready. | Planned |
 | The actual connection uses a validated address (CHAT-103, CHAT-104, CHAT-105, CHAT-107). | Use a DNS fixture whose approved host resolves to a permitted address during setup, then changes to a private address. Exercise Test, an SDK model request, and a Decision request, including forced reconnects after a successful request. Capture the selected socket address and verify that the private listener receives no connection, credentials, or request data. Also switch the DNS answer between validation and socket creation; the transport must use the validated address without resolving the hostname again. | Planned |
 | The saved choice controls the destination (CHAT-105, CHAT-106). | Select a custom model, rename it, and restart. Verify grouping, persisted identity, capability checks, and that only the selected endpoint reaches the session. Remove its key or endpoint before dispatch and check the visible fallback, with no silent send. Repeat without an eligible Copilot model and with a provider error after dispatch; check that the draft stays available and the request is not replayed. | Planned |
 | Saved capabilities control SDK dispatch (CHAT-103, CHAT-105). | Use the bundled runtime and a recording endpoint. Select a deployment whose ID differs from its base model ID. Check that the outgoing request uses the deployment ID and sends the expected image, tool definition, structured-output schema, and reasoning setting for supported tasks. Exercise a tool call and its result, validate a structured response, and check the configured token limits. Disable each capability or remove the required base ID and confirm that the app rejects the incompatible request before sending. | Planned |
 | The opt-in driver is separate from the main model (CHAT-107, CHAT-108). | Open a fresh profile and confirm Standard sends no Decision requests. Configure and test Foundry, select Decision-1, and run a fixture for each Pack type. Inspect requests for bounded, redacted text and batched action and target choices. Check page, action, ranking, and stop results against labels. Verify the selected main model still writes the Pack and completion gates still run. | Planned |
-| Main rejects unsafe or uncertain steps (CHAT-109). | Return an unknown or stale node, cover a target, revoke sharing during a pending call, and offer selector or script text as a target. Check that no action runs. Inject low confidence, `BLOCKED`, invalid reply, timeout, and cancellation; verify fallback on recoverable failures, no action after Stop, and no retry of an action with an unknown result. | Planned |
+| Both custom choices control live dispatch (CHAT-105, CHAT-107, CHAT-108, CHAT-110). | Run Chat, a new Director worker, and Pack exploration against different recording endpoints. Exercise both wire formats, including a connection without a key or headers. Observe the selected model on each outbound route. Return a top-score tie, wrong or duplicate question keys, extra, missing, or duplicate options, and nonnumeric or out-of-range scores. Each case stops without input and returns the reason and latest authorized evidence to the main model. Change the active Decision endpoint while a request is pending; the old result starts no action. | Planned |
+| Custom scores rank actions without granting permission (CHAT-108, CHAT-110). | Return a valid click as the unique top answer at a score of `1`. With **Allow all** off, expect the existing **Approve once** prompt and no input before approval. With **Allow all** on, expect no per-action prompt. In both modes, deny site access, revoke sharing, or change the target before input; Main sends no input. | Planned |
+| Main rejects unsafe or uncertain steps (CHAT-109). | Return an unknown or stale node, cover a target, revoke sharing during a pending call, and offer selector or script text as a target. Check that no action runs. Inject low Decision-1 confidence, `BLOCKED`, invalid reply, timeout, and cancellation; verify fallback on recoverable failures, no action after Stop, and no retry of an action with an unknown result. | Planned |
 | The tool honors deadlines and step limits (CHAT-109). | Use a controlled clock. Hold a Decision call past two seconds and return its reply late. Hold `TYPE_TEXT` generation until the 15-second total deadline. Exhaust eight steps and verify that a ninth Decision request never starts. Run `WAIT` with a full budget and with less than 500 milliseconds left; verify both bounds. Check the stop reason and that late replies cannot update results or start a Browser action. | Planned |
-| Both driver modes reduce repeat work without losing evidence (CHAT-110). | Test snapshot reuse and invalidation. Apply the [evaluation gate](#decision-1-evaluation-gate) on separate held-out tasks and record main-model turns, Browser and Decision calls, and fallbacks alongside the pass criteria. | Planned |
+| Each driver reuses current Browser evidence (CHAT-110). | Test snapshot reuse and invalidation in Standard, Decision-1, and custom Decision modes. Apply the [evaluation gate](#decision-1-evaluation-gate) to Decision-1 on separate held-out tasks and record main-model turns, Browser and Decision calls, and fallbacks alongside the pass criteria. | Planned |
+| Migration keeps legacy choices and effective routes (CHAT-103, CHAT-104, CHAT-105, CHAT-107). | Upgrade profiles with saved Azure, OpenAI-compatible, and Anthropic models and a saved Foundry Decision-1 connection. Repeat migration and restart. Observe preserved IDs, formats, authentication methods, and selections. For a saved Azure URL with a non-root path, record Test and live requests after credential re-entry and expect the original effective route and authentication on both. Repeat with absent `wireApi` on saved OpenAI-compatible and Azure endpoints; expect Chat Completions on both paths. A fresh profile keeps Copilot and Standard defaults. | Planned |
+| Migration rejects a key left by an interrupted save (CHAT-103, CHAT-104, CHAT-107). | Seed a legacy endpoint whose metadata points to a new URL and whose ID still holds the old URL's key. Upgrade, restart, and repeat migration. Expect the app to keep the endpoint metadata and selection, ask for key re-entry, and send no request to the new URL on Test or dispatch before re-entry. Repeat with an unchanged legacy URL and an ID-only key; the app still requires re-entry. | Planned |
 
 #### Decision-1 evaluation gate
 
@@ -6170,11 +6240,29 @@ initial helper failure and the completed verification results.
 
 ### Custom models and Browser driver rollout
 
-Existing profiles start with no custom endpoints. Keep their saved Copilot
-selection and use Standard for Pack browsing. Introduce Browser batching
-before enabling the Decision-1 controller. Add the Decision-1 connection
-test and comparison mode before enabling calibrated choices. The author
-can switch back to Standard without deleting the Foundry connection.
+New profiles start with Copilot for generation and Standard for Pack browsing.
+Keep saved Copilot choices, custom endpoint and model IDs, explicit formats,
+and the hosted Decision-1 selection. Migrate the singleton hosted connection
+to its own stable Decision endpoint ID. For saved OpenAI-compatible and
+Azure OpenAI entries without `wireApi`, preserve the bundled runtime's
+effective default, Chat Completions (`completions`). Apply the new defaults
+to new connections. Ask the author to rerun Test for a legacy Decision connection
+without a passing result bound to the migrated connection. Keep the saved
+choice and use Standard until Test passes.
+
+The legacy save wrote endpoint metadata before replacing or clearing the key.
+An interrupted save leaves a key for the old URL under the same endpoint ID.
+Preserve metadata and choices. Require key re-entry for legacy keys without a
+durable binding to the effective destination. Read that binding from the
+credential record, not from an endpoint ID and its current metadata.
+Keep secrets in Electron
+`safeStorage`. Make migration safe to repeat after a restart or failed write.
+Retire old secret slots after the new binding is durable.
+
+Ship connection validation, migration, Test, and actual role dispatch together
+before exposing a new choice. Keep the Decision-1 evaluation gate for
+calibrated actions. Authors can return to Copilot or Standard without deleting
+their provider settings.
 
 ### Director multi-worker implementation order
 
@@ -6378,9 +6466,6 @@ never silently enable a component or action that a newer model emits.
   alternative, one button that shows **Send** when text is present and
   **Stop** when empty, hides Stop while the author types.
 
-- **Custom-model compatibility (CHAT-103 through CHAT-106):** The runtime
-  implementer will verify provider routes and session
-  options against the bundled Copilot runtime before exposing each option.
 - **Decision thresholds (CHAT-107 through CHAT-110):** The Pack evaluation
   owner will set per-decision thresholds on labeled tasks. Tune the starting
   time and step limits on development fixtures, then freeze them for the
