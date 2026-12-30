@@ -316,12 +316,16 @@ export function comparePatternStructure(
   const actualComponent = new Map(actualPlacements.map((item) => [text(item.placementId), text(item.componentId)]));
   const components = (ids: unknown, names: Map<string, string>) =>
     (Array.isArray(ids) ? ids : [ids]).map((id) => names.get(text(id)) ?? text(id)).join("+");
+  const current = (item: StructureRecord) => item.current === true ? "true" : "false";
   const forms = [
     ["groups", "form-group", (item: StructureRecord, names: Map<string, string>) =>
       `${text(item.groupId)}[${components(item.fieldPlacementIds, names)}]`],
     ["actions", "form-action", (item: StructureRecord, names: Map<string, string>) =>
       `${components(item.placementId, names)}:${text(item.role)}`],
-    ["steps", "wizard-step", (item: StructureRecord) => text(item.stepId)],
+    ["steps", "wizard-step", (item: StructureRecord, names: Map<string, string>) =>
+      `${text(item.stepId)}[groups=${components(item.groupIds, new Map())}; ` +
+      `actions=${components(item.navigationActionPlacementIds, names)}; ` +
+      `current=${current(item)}]`],
   ] as const;
   for (const [key, field, describe] of forms) {
     const expectedForm = (expected.form ?? {}) as StructureRecord;
@@ -1752,11 +1756,13 @@ async function captureComponentLayout(
         const regionId = region ? regionIds.get(region)! : null;
         const position = placementByRegion.get(regionId ?? "") ?? 0;
         placementByRegion.set(regionId ?? "", position + 1);
+        const packPlacement = element.closest("[data-pack-placement][data-pack-component]");
         return {
           element, order, box, regionId,
-          placementId: `placement-${order + 1}`,
+          placementId: packPlacement?.getAttribute("data-pack-placement") || `placement-${order + 1}`,
           componentId: element.getAttribute("data-component-id") ||
             element.getAttribute("data-demo-target") ||
+            packPlacement?.getAttribute("data-pack-component") ||
             `${element.localName}-${position + 1}`,
           kind: element.matches("input, select, textarea, [contenteditable]") ? "field" :
             element.matches("button, [role='button']") ? "action" : "component",
@@ -1941,10 +1947,15 @@ async function captureComponentLayout(
               : token.includes("account")
                 ? "account"
                 : "persona";
+      const explicitRole = element.getAttribute("data-pack-form-action") ??
+        element.closest("[data-pack-form-action]")?.getAttribute("data-pack-form-action");
       return {
         placementId,
-        role: element.matches("[type='submit'], [data-primary='true']") ||
-          (element.textContent ?? "").match(/\b(create|save|next|apply|continue)\b/iu) ? "primary" : "secondary",
+        role: explicitRole === "primary" || explicitRole === "secondary"
+          ? explicitRole
+          : element.matches("[type='submit'], [data-primary='true']") ||
+            (element.textContent ?? "").match(/\b(create|save|next|apply|continue)\b/iu)
+            ? "primary" : "secondary",
         order,
         label: rawLabel,
         ...(ariaLabel ? { ariaLabel } : {}),
@@ -1953,38 +1964,62 @@ async function captureComponentLayout(
         placement: element.closest("footer, [data-actions], [role='toolbar']") ? "action-area" : "inline",
       };
     });
-    const groupElements = Array.from(root.querySelectorAll("fieldset, [data-form-group], section[aria-labelledby]"))
-      .filter((element) => getComputedStyle(element).display !== "none")
+    const splitIds = (element: Element, name: string) =>
+      (element.getAttribute(name) ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+    const groupElements = Array.from(root.querySelectorAll(
+      "fieldset, [data-form-group], [data-pack-form-group], section[aria-labelledby]",
+    )).filter((element) => getComputedStyle(element).display !== "none")
       .slice(0, input.regionLimit);
+    const groupIds = new Map(groupElements.map((group, order) => [group,
+      group.getAttribute("data-pack-form-group") || group.getAttribute("data-form-group") || group.id || `group-${order + 1}`]));
     const groups = groupElements.map((group, order) => ({
-      groupId: group.id || `group-${order + 1}`,
+      groupId: groupIds.get(group)!,
       label: compact(group.getAttribute("aria-label") ??
         group.querySelector("legend, h1, h2, h3")?.textContent ?? ""),
       order,
-      fieldPlacementIds: placements.filter((item) =>
-        item.kind === "field" && group.contains(item.element)).map((item) => item.placementId),
+      fieldPlacementIds: Array.from(new Set([
+        ...splitIds(group, "data-pack-form-fields").filter((id) =>
+          placements.some((item) => item.placementId === id && item.kind === "field")),
+        ...placements.filter((item) =>
+          item.kind === "field" && group.contains(item.element)).map((item) => item.placementId),
+        ...placements.filter((item) =>
+          splitIds(item.element.closest("[data-pack-form-groups]") ?? item.element, "data-pack-form-groups").includes(
+            group.getAttribute("data-pack-form-group") || group.id,
+          )).map((item) => item.placementId),
+      ])),
     }));
-    const stepElements = Array.from(root.querySelectorAll("[role='step'], [data-wizard-step], [aria-current='step']"))
-      .slice(0, input.regionLimit);
+    const stepElements = Array.from(root.querySelectorAll(
+      "[role='step'], [data-wizard-step], [data-pack-form-step], [aria-current='step']",
+    )).slice(0, input.regionLimit);
     const steps = stepElements.map((step, order) => ({
-      stepId: step.id || `step-${order + 1}`,
-      label: compact(step.textContent),
+      stepId: step.getAttribute("data-pack-form-step") ||
+        step.getAttribute("data-wizard-step") || step.id || `step-${order + 1}`,
+      label: compact(step.getAttribute("aria-label") ?? step.textContent),
       order,
-      current: step.getAttribute("aria-current") === "step" ||
+      current: step.getAttribute("data-pack-form-step-current") === "true" ||
+        step.getAttribute("aria-current") === "step" ||
         step.getAttribute("data-state") === "current",
-      groupIds: groups.filter((group) =>
-        step.contains(root.querySelector(`#${CSS.escape(group.groupId)}`))).map((group) => group.groupId),
-      navigationActionPlacementIds: actionPlacements
-        .filter((item) => step.contains(item.element) ||
-          item.element.getAttribute("data-step") === String(order + 1))
-        .map((item) => item.placementId),
+      groupIds: Array.from(new Set([
+        ...splitIds(step, "data-pack-form-step-groups"),
+        ...groups.filter((group) =>
+          groupElements.some((element) => groupIds.get(element) === group.groupId && step.contains(element)))
+          .map((group) => group.groupId),
+      ])),
+      navigationActionPlacementIds: Array.from(new Set([
+        ...splitIds(step, "data-pack-form-step-actions"),
+        ...actionPlacements
+          .filter((item) => step.contains(item.element) ||
+            item.element.getAttribute("data-step") === String(order + 1))
+          .map((item) => item.placementId),
+      ])),
     }));
 
     return {
       selector: input.selector,
       mode: "layout",
       regions: regionEntries,
-      componentPlacements: placements.map((item, order) => ({
+      componentPlacements: placements.filter((item, index) =>
+        placements.findIndex((candidate) => candidate.placementId === item.placementId) === index).map((item, order) => ({
         placementId: item.placementId,
         componentId: item.componentId,
         regionId: item.regionId,

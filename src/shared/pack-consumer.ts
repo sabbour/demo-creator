@@ -620,20 +620,61 @@ export function buildPackConsumerKit(
     const firstLayout = pattern.layouts[0]!;
     const slots = template.slots.map((slot) => `    "${slot.regionId}": React.ReactNode;`).join("\n");
     const renderLayout = (layout: typeof firstLayout): string[] => {
+      const semanticIdCounts = new Map<string, number>();
+      for (const id of [
+        ...layout.regions.map((item) => item.regionId),
+        ...(layout.form?.groups.map((item) => item.groupId) ?? []),
+        ...(layout.form?.steps.map((item) => item.stepId) ?? []),
+      ]) {
+        semanticIdCounts.set(id, (semanticIdCounts.get(id) ?? 0) + 1);
+      }
+      const reservedSemanticIds = new Set([
+        ...layout.regions.map((item) => item.regionId),
+        ...(layout.form?.groups.map((item) => item.groupId) ?? []),
+        ...(layout.form?.steps.map((item) => item.stepId) ?? []),
+      ]);
+      const usedSemanticIds = new Set(layout.regions.map((item) => item.regionId));
+      const semanticIds = new Map<string, string>();
+      const semanticId = (kind: "group" | "step", id: string) => {
+        const key = `${kind}\0${id}`;
+        const existing = semanticIds.get(key);
+        if (existing) return existing;
+        let candidate = semanticIdCounts.get(id) === 1 && !usedSemanticIds.has(id)
+          ? id
+          : `${kind}-${id}`;
+        let suffix = 2;
+        while (usedSemanticIds.has(candidate) ||
+          (candidate !== id && reservedSemanticIds.has(candidate))) {
+          candidate = `${kind}-${id}-${suffix++}`;
+        }
+        usedSemanticIds.add(candidate);
+        semanticIds.set(key, candidate);
+        return candidate;
+      };
       const regionsByParent = new Map<string | null, typeof layout.regions>();
       for (const region of [...layout.regions].sort((a, b) => a.order - b.order)) {
         regionsByParent.set(region.parentRegionId,
           [...(regionsByParent.get(region.parentRegionId) ?? []), region]);
       }
+      const emittedGroups = new Set<string>();
+      const emittedSteps = new Set<string>();
+      const firstRootRegion = regionsByParent.get(null)?.[0]?.regionId;
       const renderRegion = (region: (typeof layout.regions)[number], indent: string): string => {
-        const placements = layout.placements
+        const regionPlacements = layout.placements
           .filter((item) => item.regionId === region.regionId)
-          .sort((a, b) => a.order - b.order)
-          .map((placement) => {
+          .sort((a, b) => a.order - b.order);
+        const placements = regionPlacements.map((placement) => {
             const componentIndex = template.componentIds.indexOf(placement.componentId);
             const component = candidate.components.find((item) =>
               item.componentId === placement.componentId)!;
             const fixtures = syntheticFixtures(component);
+            const fixtureValue = `componentFixtures[${JSON.stringify(placement.placementId)}] ?? ` +
+              `componentFixtures[${JSON.stringify(component.componentId)}] ?? ` +
+              `(variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])})`;
+            const componentPropsType = `React.ComponentProps<typeof ${importNames[componentIndex]}>`;
+            const fixtureType = usesFixtureProp(component, candidate.files)
+              ? `${componentPropsType}["fixture"]`
+              : componentPropsType;
             const identity = packRenderedIdentityMapRecordSchemaV1.parse({
               identityId: `${template.templateId}-${layout.profileId}-${placement.placementId}`,
               templateId: template.templateId,
@@ -642,21 +683,77 @@ export function buildPackConsumerKit(
               regionId: placement.regionId,
               exportName: exportId(component.componentId, "pack"),
             });
+            const action = layout.form?.actions.find((item) =>
+              item.placementId === placement.placementId);
+            const field = layout.form?.fields.find((item) =>
+              item.placementId === placement.placementId);
+            const groups = layout.form?.groups.filter((item) =>
+              item.fieldPlacementIds.includes(placement.placementId)) ?? [];
             return `<div className=${JSON.stringify(`pack-placement-${safeId(placement.placementId)}`)} ` +
               `data-pack-placement=${JSON.stringify(placement.placementId)} ` +
               `data-pack-identity=${JSON.stringify(identity.identityId)} ` +
               `data-pack-component=${JSON.stringify(identity.componentId)} ` +
               `data-pack-export=${JSON.stringify(identity.exportName)} ` +
-              `data-pack-region=${JSON.stringify(identity.regionId)}>` +
+              `data-pack-region=${JSON.stringify(identity.regionId)} ` +
+              (field ? `data-pack-form-field=${JSON.stringify(field.placementId)} ` : "") +
+              (groups.length ? `data-pack-form-groups=${JSON.stringify(groups.map((group) => group.groupId).join(","))} ` : "") +
+              (action
+                ? `data-pack-form-action=${JSON.stringify(action.role)} ` +
+                  `data-pack-form-action-placement=${JSON.stringify(action.placement)} `
+                : "") +
+              `>` +
               `<${importNames[componentIndex]} ${usesFixtureProp(component, candidate.files)
-                ? `fixture={componentFixtures[${JSON.stringify(component.componentId)}] ?? (variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])})}${stateProp(component, candidate.files)}`
-                : `{...(componentFixtures[${JSON.stringify(component.componentId)}] ?? (variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])}))}`} />` +
+                ? `fixture={(${fixtureValue}) as ${fixtureType}}${stateProp(component, candidate.files)}`
+                : `{...((${fixtureValue}) as ${fixtureType})}`} />` +
               `</div>`;
           });
+        const formGroups = (layout.form?.groups ?? [])
+          .filter((group) => {
+            if (emittedGroups.has(group.groupId)) return false;
+            const belongs = group.fieldPlacementIds.length
+              ? group.fieldPlacementIds.some((id) =>
+                regionPlacements.some((placement) => placement.placementId === id))
+              : region.regionId === firstRootRegion;
+            if (belongs) emittedGroups.add(group.groupId);
+            return belongs;
+          })
+          .sort((a, b) => a.order - b.order)
+          .map((group) =>
+            `<div id=${JSON.stringify(semanticId("group", group.groupId))} ` +
+            `data-pack-form-group=${JSON.stringify(group.groupId)} ` +
+            `data-form-group=${JSON.stringify(group.groupId)} ` +
+            `data-pack-form-group-name=${JSON.stringify(group.name)} ` +
+            `aria-label=${JSON.stringify(group.name)} ` +
+            `data-pack-form-fields=${JSON.stringify(group.fieldPlacementIds.join(","))} />`);
+        const formSteps = (layout.form?.steps ?? [])
+          .filter((step) => {
+            if (emittedSteps.has(step.stepId)) return false;
+            const belongs = step.groupIds.some((id) =>
+              layout.form?.groups.some((group) =>
+                group.groupId === id &&
+                group.fieldPlacementIds.some((placementId) =>
+                  regionPlacements.some((placement) => placement.placementId === placementId)))) ||
+              step.navigationActionPlacementIds.some((id) =>
+                regionPlacements.some((placement) => placement.placementId === id)) ||
+              (!step.groupIds.length && !step.navigationActionPlacementIds.length && region.regionId === firstRootRegion);
+            if (belongs) emittedSteps.add(step.stepId);
+            return belongs;
+          })
+          .sort((a, b) => a.order - b.order)
+          .map((step) =>
+            `<div id=${JSON.stringify(semanticId("step", step.stepId))} ` +
+            `data-pack-form-step=${JSON.stringify(step.stepId)} ` +
+            `data-wizard-step=${JSON.stringify(step.stepId)} ` +
+            `role="step" ` +
+            `aria-label=${JSON.stringify(step.name)} ` +
+            `data-pack-form-step-name=${JSON.stringify(step.name)} ` +
+            `data-pack-form-step-groups=${JSON.stringify(step.groupIds.join(","))} ` +
+            `data-pack-form-step-actions=${JSON.stringify(step.navigationActionPlacementIds.join(","))} ` +
+            `data-pack-form-step-current=${JSON.stringify(String(step.current))} ` +
+            `${step.current ? 'aria-current="step" ' : ""}/>)`);
         const children = regionsByParent.get(region.regionId)?.map((child) =>
           renderRegion(child, `${indent}  `)) ?? [];
-        // Placements come first, so child regions paint over a placement that fills the region.
-        const content = [...placements, ...children].join("");
+        const content = [...formGroups, ...formSteps, ...placements, ...children].join("");
         return `${indent}<section className=${JSON.stringify(`pack-region-${safeId(region.regionId)}`)} ` +
           `id=${JSON.stringify(region.regionId)} data-region=${JSON.stringify(region.regionId)} ` +
           `data-region-role=${JSON.stringify(region.role)}>{slots?.[${JSON.stringify(region.regionId)}] ?? ${content
@@ -667,7 +764,7 @@ export function buildPackConsumerKit(
     };
     const renderedLayouts = pattern.layouts.map((layout) =>
       `    ${JSON.stringify(`${layout.profileId}::${layout.stateId}`)}: (<div data-layout=${JSON.stringify(`${layout.profileId}::${layout.stateId}`)}>${renderLayout(layout).join("")}</div>),`);
-    const fixtureTypes = template.componentIds.map((id, index) => {
+    const componentFixtureTypes = template.componentIds.map((id, index) => {
       const component = candidate.components.find((item) => item.componentId === id)!;
       return `  ${JSON.stringify(id)}: ${usesFixtureProp(component, candidate.files)
         ? `React.ComponentProps<typeof ${importNames[index]}>["fixture"]`
@@ -684,8 +781,8 @@ export function buildPackConsumerKit(
         ...styleImports,
         "",
         "export type PackPreviewComponentFixtures = Partial<{",
-        fixtureTypes,
-        "}>;",
+        componentFixtureTypes,
+        "}> & Partial<Record<string, unknown>>;",
         "",
         `export interface ${template.exportName}Props {`,
         "  componentFixtures?: PackPreviewComponentFixtures;",

@@ -7,7 +7,7 @@ import { chromium } from "playwright-core";
 import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackPreviewHost } from "../src/main/pack-preview-host.js";
-import { comparePatternStructure } from "../src/main/component-capture-tools.js";
+import { captureComponentSnapshot, comparePatternStructure } from "../src/main/component-capture-tools.js";
 import { previewStructureScript } from "../src/main/pack-preview-renderer-host.js";
 import type { PackPreviewProcessLeaseV1 } from "../src/shared/pack-preview-process.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
@@ -646,7 +646,7 @@ test("builds and mounts a multi-component saved page layout with supplied captur
     diagnostics.length,
     0,
     diagnostics.map((diagnostic) =>
-      ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")).join("\n"),
+      `${diagnostic.file?.fileName}:${diagnostic.file && diagnostic.start !== undefined ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start).line + 1 : 0}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")}`).join("\n"),
   );
   let previewInput: import("../src/main/pack-preview-host.js").PackPreviewHostOpenV1 | undefined;
   const previewService = new PackCreatorService({
@@ -803,7 +803,7 @@ test("generated form keeps repeated component ownership, current steps, and acti
   for (const component of candidate.components) {
     candidate.files.push({
       path: component.sourceEntry, role: "source",
-      content: `export default function Component({ fixture }: { fixture: { label: string } }) { return <div data-component-id="${component.componentId}">${sources[component.componentId as keyof typeof sources]}</div>; }`,
+      content: `import React from "react"; export default function Component({ fixture }: { fixture: { label: string } }) { return <div data-component-id="${component.componentId}" style={{ height: 40 }}>${sources[component.componentId as keyof typeof sources]}</div>; }`,
     });
   }
   const patterns = JSON.parse(candidate.files.find((file) => file.path === "design/patterns.json")!.content);
@@ -852,18 +852,21 @@ test("generated form keeps repeated component ownership, current steps, and acti
     [path.resolve(file.path).replaceAll("\\", "/"), file]));
   const output = await esbuild.build({
     stdin: {
-      contents: 'import React from "react"; import { createRoot } from "react-dom/client"; import Template from "./consumer/templates/resource-list-template.tsx"; globalThis.mountGenerated = (fixtures) => { const root = createRoot(document.getElementById("root")); root.render(<Template componentFixtures={fixtures} />); return () => root.unmount(); };',
+      contents: 'import React from "react"; import { createRoot } from "react-dom/client"; import { PackResourceListTemplate } from "./consumer/templates/resource-list-template.tsx"; globalThis.mountGenerated = (fixtures) => { const root = createRoot(document.getElementById("root")); root.render(<PackResourceListTemplate componentFixtures={fixtures} />); return () => root.unmount(); };',
       resolveDir: process.cwd(), loader: "tsx",
     },
-    bundle: true, write: false, format: "iife", platform: "browser", jsx: "automatic",
+    bundle: true, write: false, format: "iife", platform: "browser", jsx: "transform",
     plugins: [{
       name: "generated-form-fixture",
       setup(build) {
-        build.onResolve({ filter: /^\./u }, (args) => {
+        build.onResolve({ filter: /^react/ }, (args) => args.namespace === "generated-form"
+          ? build.resolve(args.path, { resolveDir: process.cwd(), kind: args.kind })
+          : undefined);
+        build.onResolve({ filter: /^\./ }, (args) => {
           const key = path.resolve(args.resolveDir, args.path).replaceAll("\\", "/");
           if (sourceFiles.has(key)) return { path: key, namespace: "generated-form" };
         });
-        build.onLoad({ filter: /.*/u, namespace: "generated-form" }, (args) => {
+        build.onLoad({ filter: /.*/, namespace: "generated-form" }, (args) => {
           const file = sourceFiles.get(args.path)!;
           return file.role === "style"
             ? { contents: `const style = document.createElement("style"); style.textContent = ${JSON.stringify(file.content)}; document.head.appendChild(style);`, loader: "js" }
@@ -875,7 +878,7 @@ test("generated form keeps repeated component ownership, current steps, and acti
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
-    await page.setContent('<main id="root"></main>');
+    await page.setContent('<style>body { margin: 0; }</style><main id="root"></main>');
     await page.addScriptTag({ content: output.outputFiles[0]!.text });
     await page.evaluate(() => (globalThis as unknown as {
       mountGenerated: (fixtures: Record<string, { label: string }>) => void;
@@ -905,7 +908,14 @@ test("generated form keeps repeated component ownership, current steps, and acti
       { placementId: "cancel", role: "secondary", order: 1 },
       { placementId: "next", role: "primary", order: 2 },
     ]);
-    assert.equal(comparePatternStructure(layout, form).status, "matched");
+    const captured = JSON.parse(await captureComponentSnapshot(page, "#root", "layout"));
+    assert.deepEqual(captured.form.groups.map((group: { groupId: string; fieldPlacementIds: string[] }) =>
+      [group.groupId, group.fieldPlacementIds]), form.form.groups.map((group) => [group.groupId, group.fieldPlacementIds]));
+    assert.deepEqual(captured.form.steps.map((step: { stepId: string; current: boolean }) =>
+      [step.stepId, step.current]), [["basics", true]]);
+    assert.deepEqual(captured.form.actions.map((action: { placementId: string; role: string }) =>
+      [action.placementId, action.role]), [["back", "secondary"], ["cancel", "secondary"], ["next", "primary"]]);
+    assert.equal(comparePatternStructure(layout, form).status, "matched", JSON.stringify(comparePatternStructure(layout, form)));
     for (const [field, mutate] of [
       ["form-group", (value: typeof form) => { value.form.groups.pop(); }],
       ["wizard-step", (value: typeof form) => { value.form.steps = []; }],

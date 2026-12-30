@@ -5922,7 +5922,9 @@ export class PackCreatorWorkspaceService {
         throw new Error("The comparison case is not linked to the saved page pattern.");
       }
       const placements = layout.placements as Array<{
+        placementId: string;
         componentId: string;
+        variantId: string | null;
         stateId: string | null;
       }>;
       const receipt = snapshot.selectedEvidence.find((item) =>
@@ -5936,24 +5938,23 @@ export class PackCreatorWorkspaceService {
           "Page-pattern comparison needs full-viewport evidence. Recapture the page without an element crop.",
         );
       }
-      const componentIds = [...new Set(placements.map((item) => item.componentId))];
-      const componentFixtures = Object.fromEntries(componentIds.map((componentId) => {
-        const placementState = placements.find((placement) =>
-          placement.componentId === componentId)?.stateId;
+      const componentFixtures: Record<string, PackJsonValue> = {};
+      for (const placement of placements) {
         const fixture = this.patternComparisonFixture(
           snapshot,
-          componentId,
+          placement.componentId,
           args.evidenceId,
           args.profileId,
-          placementState ?? null,
+          placement.stateId,
+          placement.variantId,
         );
         if (fixture === undefined) {
           throw new Error(
-            `The ${componentId} component has no capture fixture for this page screenshot.`,
+            `The ${placement.componentId} component has no capture fixture for this page screenshot.`,
           );
         }
-        return [componentId, fixture as PackJsonValue];
-      })) as Record<string, PackJsonValue>;
+        componentFixtures[placement.placementId] = fixture as PackJsonValue;
+      }
       const binding = await this.comparisonPatternPreview(
         workspace,
         args.patternId,
@@ -6275,10 +6276,24 @@ export class PackCreatorWorkspaceService {
     pageEvidenceId: string,
     profileId: string,
     componentStateId: string | null,
+    variantId: string | null = null,
   ): unknown {
     const component = snapshot.candidate?.output.components.find((item) =>
       item.componentId === componentId);
     if (!component) return undefined;
+    const variantFixtureIds = variantId
+      ? [
+        `capture-${variantId}`,
+        `capture-${componentId}-${variantId}`,
+        variantId,
+      ]
+      : [];
+    const variantFixture = variantFixtureIds
+      .map((fixtureId) => component.testFixtures.find((fixture) => fixture.fixtureId === fixtureId))
+      .find(Boolean);
+    if (variantFixture) {
+      return this.resolveComparisonFixture(component, variantFixture, pageEvidenceId);
+    }
     const pageFixture = component.testFixtures.find((fixture) =>
       fixture.fixtureId === `capture-${pageEvidenceId}`);
     if (pageFixture) {
@@ -6294,7 +6309,10 @@ export class PackCreatorWorkspaceService {
           receipt.provenance.captureContext.stateId === componentStateId)));
     for (const evidenceId of componentEvidenceIds) {
       const fixture = component.testFixtures.find((item) =>
-        item.fixtureId === `capture-${evidenceId}`);
+        item.fixtureId === (variantId
+          ? `capture-${evidenceId}-${variantId}`
+          : `capture-${evidenceId}`)) ??
+        component.testFixtures.find((item) => item.fixtureId === `capture-${evidenceId}`);
       if (fixture) return this.resolveComparisonFixture(component, fixture, evidenceId);
     }
     const generic = component.testFixtures.find((fixture) => fixture.fixtureId === "capture");
