@@ -169,6 +169,7 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   let instanceId = "";
   let closed = false;
   let mounted = false;
+  let dispatching = false;
   let observed: Snapshot["observedInteraction"];
   let timer: number | undefined;
   const channel = "demo-creator:prototype-stage";
@@ -215,10 +216,27 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
       }),
     };
   };
-  const wait = (): Promise<void> => new Promise((resolve) => {
-    const tick = () => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40)));
-    tick();
-  });
+  const stableState = (): string => {
+    const root = document.getElementById("root");
+    const fields = Array.from(root?.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      "input, select, textarea",
+    ) ?? []).map((field) => field.value);
+    return `${current()}|${root?.innerHTML ?? ""}|${JSON.stringify(fields)}`;
+  };
+  const wait = async (destination?: string): Promise<void> => {
+    const deadline = Date.now() + 5000;
+    let previous = "";
+    let stable = 0;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 40))));
+      if (destination && current() !== destination) { stable = 0; continue; }
+      const next = stableState();
+      stable = next === previous ? stable + 1 : 0;
+      previous = next;
+      if (stable >= 1) return;
+    }
+    throw new Error(destination ? `Interaction did not reach screen "${destination}".` : "The preview did not settle.");
+  };
   const target = (screenId: string, id: string, kind: PrototypeInteractionKindV1): HTMLElement => {
     const screens = marked("screen").filter(visible).filter((element) => attr(element, "screen") === screenId);
     const scope = screens.at(-1) ?? document.getElementById("root");
@@ -304,6 +322,7 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     observed = { interactionId: interaction.interactionId, screenId: interaction.screenId, target: interaction.target, kind: interaction.kind };
   };
   const observe = (event: Event) => {
+    if (dispatching) return;
     const element = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-prototype-target]") : null;
     if (!element) return;
     const id = attr(element, "target");
@@ -322,20 +341,29 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   const dispatch = async (action: Action) => {
     const interaction = validate(action);
     const element = target(interaction.screenId, interaction.target, interaction.kind);
-    note(interaction);
-    perform(element, interaction.kind, action.input);
-    if (interaction.kind === "hold") await new Promise((resolve) => setTimeout(resolve, 160));
-    await wait();
-    const result = snapshot();
-    if (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) {
-      throw new Error(`Interaction did not reach screen "${interaction.destinationScreenId}".`);
+    dispatching = true;
+    try {
+      perform(element, interaction.kind, action.input);
+      if (interaction.kind === "hold") await new Promise((resolve) => setTimeout(resolve, 160));
+      await wait(interaction.destinationScreenId);
+      const result = snapshot();
+      if (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) {
+        throw new Error(`Interaction did not reach screen "${interaction.destinationScreenId}".`);
+      }
+      note(interaction);
+      return snapshot();
+    } finally {
+      dispatching = false;
     }
-    return result;
   };
   const start = () => {
     if (closed || mounted) return;
     try {
       const value = snapshot();
+      if (value.activeScreenId !== manifest.initialScreenId) {
+        fail(undefined, new Error(`The preview did not mount initial screen "${manifest.initialScreenId}".`));
+        return;
+      }
       mounted = true;
       send({ type: "ready", snapshot: value });
     } catch {

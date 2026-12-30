@@ -177,9 +177,9 @@ import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
 import { PrototypeWorkspace, registerPrototypeIpc } from "./prototype-workspace.js";
 import {
   registerPrototypeStageProtocol,
-  registerPrototypeStageScheme,
   restrictPrototypeStageNavigation,
 } from "./prototype-stage.js";
+import { prototypeStageScheme } from "../shared/prototype-stage.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
@@ -238,8 +238,7 @@ import {
 } from "./electron-smoke.js";
 
 registerOutputStreamErrorHandlers();
-registerPackPreviewScheme(protocol);
-registerPrototypeStageScheme(protocol);
+registerPackPreviewScheme(protocol, [prototypeStageScheme]);
 
 const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");

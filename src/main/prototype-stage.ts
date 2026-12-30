@@ -87,6 +87,10 @@ export function restrictPrototypeStageNavigation(contents: StageContents): void 
     const id = key(frame);
     if (id) stages.set(id, candidate);
   };
+  const blocked = (candidate: string, restore = false) => {
+    const script = `for (const frame of document.querySelectorAll("iframe")) { if (frame.getAttribute("src") === ${JSON.stringify(`${prototypeStageScheme}://preview/${candidate}`)}) { frame.dispatchEvent(new Event("prototype-stage-navigation-blocked")); ${restore ? "frame.src = frame.src;" : ""} break; } }`;
+    void contents.mainFrame.executeJavaScript(script).catch(() => undefined);
+  };
   contents.on("did-frame-navigate", (_event, url, _code, _status, isMainFrame, processId, routingId) => {
     const candidate = prototypeStageCandidateId(url);
     if (!isMainFrame && candidate) {
@@ -100,8 +104,7 @@ export function restrictPrototypeStageNavigation(contents: StageContents): void 
     const known = processStages.get(processId);
     const candidate = stages.get(`${processId}:${routingId}`) ?? (known?.size === 1 ? known.values().next().value : undefined);
     if (isMainFrame || !candidate || prototypeStageCandidateId(url) || url === "about:blank") return;
-    const script = `for (const frame of document.querySelectorAll("iframe")) { if (frame.getAttribute("src") === ${JSON.stringify(`${prototypeStageScheme}://preview/${candidate}`)}) { frame.src = frame.src; break; } }`;
-    void contents.mainFrame.executeJavaScript(script).catch(() => undefined);
+    blocked(candidate, true);
   });
   contents.on("will-frame-navigate", (details) => {
     if (details.isMainFrame) return;
@@ -114,12 +117,16 @@ export function restrictPrototypeStageNavigation(contents: StageContents): void 
     if (!stageFrame && !details.url.startsWith(`${prototypeStageScheme}:`)) return;
     if (stageFrame && (details.initiator === frame || (prior && (candidate !== prior || details.url === frame?.url)))) {
       details.preventDefault();
+      if (candidate !== stageFrame) blocked(stageFrame);
       return;
     }
     if (details.url.startsWith(`${prototypeStageScheme}:`)) {
       if (!candidate) details.preventDefault();
       else if (frame) remember(frame, candidate);
-    } else if (details.url !== "about:blank" || stageFrame) details.preventDefault();
+    } else if (details.url !== "about:blank" || stageFrame) {
+      details.preventDefault();
+      if (stageFrame) blocked(stageFrame);
+    }
   });
   contents.session.webRequest.onBeforeRequest({ urls: ["<all_urls>"] }, (details, callback) => {
     const frame = details.frame;
