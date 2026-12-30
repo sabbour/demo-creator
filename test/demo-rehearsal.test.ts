@@ -72,8 +72,10 @@ test("preflight closes before a fresh audience, Right Arrow advances, and Replay
   assert.deepEqual(run.instances.map(({ disposable, closed }) => [disposable, closed]), [[true, true], [false, false]]);
   assert.equal(run.instances[1]!.state.visualState, "empty");
   assert.deepEqual(run.calls.filter((call) => call.disposable).map((call) => call.action.interactionId), ["name", "next", "back"]);
+  assert.ok(run.calls.filter((call) => call.disposable).every((call) => !call.action.motion));
   await rehearsal.advance();
   assert.equal(run.instances[1]!.state.visualState, "sample");
+  assert.equal(run.calls.find((call) => !call.disposable)?.action.motion, true);
   await rehearsal.advance();
   assert.equal(run.instances[1]!.state.activeScreenId, "details");
   await rehearsal.advance();

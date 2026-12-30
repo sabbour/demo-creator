@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { prototypeMotionSource, type PrototypeMotionEvent } from "./prototype-motion.js";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u);
 export const prototypeInteractionKindSchemaV1 = z.enum([
@@ -107,6 +108,7 @@ export const prototypeStageDispatchSchemaV1 = z.strictObject({
   interactionId: identifier,
   input: z.custom<PrototypeStageInputV1>(boundedPrototypeStageInput, "Interaction input exceeds the 16 KiB JSON limit.").optional(),
   preserve: z.boolean().optional(),
+  motion: z.boolean().optional(),
 });
 export type PrototypeStageDispatchV1 = z.infer<typeof prototypeStageDispatchSchemaV1>;
 
@@ -134,6 +136,14 @@ export const prototypeStageMessageSchemaV1 = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("dispatch"), instanceId: identifier, requestId: identifier, action: prototypeStageDispatchSchemaV1 }),
   z.strictObject({ type: z.literal("snapshot"), instanceId: identifier, requestId: identifier.optional(), snapshot: prototypeStageSnapshotSchemaV1 }),
   z.strictObject({ type: z.literal("result"), instanceId: identifier, requestId: identifier, snapshot: prototypeStageSnapshotSchemaV1 }),
+  z.strictObject({ type: z.literal("motion"), instanceId: identifier, requestId: identifier, event: z.strictObject({
+    phase: z.enum(["approach", "settle", "press", "release", "activate", "type"]), target: identifier,
+    point: z.strictObject({ x: z.number().finite(), y: z.number().finite(), pressed: z.boolean() }),
+    progress: z.number().int().nonnegative().optional(),
+  }) }),
+  z.strictObject({ type: z.literal("cancel"), instanceId: identifier, requestId: identifier }),
+  z.strictObject({ type: z.literal("key"), instanceId: identifier, key: z.string().max(32), repeat: z.boolean(),
+    ctrlKey: z.boolean(), metaKey: z.boolean(), altKey: z.boolean(), shiftKey: z.boolean() }),
   z.strictObject({ type: z.literal("error"), instanceId: identifier, requestId: identifier.optional(), error: z.string().max(4000) }),
   z.strictObject({ type: z.literal("close"), instanceId: identifier }),
 ]);
@@ -144,6 +154,7 @@ export interface PrototypeStageHost {
   readonly ready: Promise<PrototypeStageSnapshotV1>;
   getSnapshot(): Promise<PrototypeStageSnapshotV1>;
   dispatch(action: PrototypeStageDispatchV1): Promise<PrototypeStageSnapshotV1>;
+  cancel?(): void;
   close(): void;
 }
 
@@ -159,7 +170,7 @@ export function prototypeStageBridgeSource(manifest: PrototypeInteractionManifes
       { readonly type: "boolean"; readonly required?: boolean; readonly enum?: readonly boolean[] };
   }[];
 }): string {
-  return `(()=>{const __name=(target)=>target;(${prototypeStageBridge.toString()})(${JSON.stringify(manifest).replaceAll("<", "\\u003c")});})();`;
+  return `(()=>{const __name=(target)=>target;globalThis.__demoMotion=${prototypeMotionSource()};(${prototypeStageBridge.toString()})(${JSON.stringify(manifest).replaceAll("<", "\\u003c")});})();`;
 }
 
 export function upgradePrototypeStageBridge(html: string, manifest: Parameters<typeof prototypeStageBridgeSource>[0]): string {
@@ -172,7 +183,7 @@ export function upgradePrototypeStageBridge(html: string, manifest: Parameters<t
 }
 
 function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSource>[0]): void {
-  type Action = { interactionId: string; input?: unknown; preserve?: boolean };
+  type Action = { interactionId: string; input?: unknown; preserve?: boolean; motion?: boolean };
   type Snapshot = { activeScreenId: string; settled: boolean; observedInteraction?: {
     interactionId: string; screenId: string; target: string; kind: PrototypeInteractionKindV1;
   }; visualState?: string; controls?: { target: string; kind: PrototypeInteractionKindV1; available: boolean }[] };
@@ -183,6 +194,11 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   let dispatching = false;
   let observed: Snapshot["observedInteraction"];
   let timer: number | undefined;
+  let requestId: string | undefined;
+  let cancelled = false;
+  let motionFocused = false;
+  const motion = (globalThis as typeof globalThis & { __demoMotion?: ReturnType<typeof import("./prototype-motion.js").prototypeMotion> }).__demoMotion;
+  const scrollMarks = new Map<string, number>();
   const channel = "demo-creator:prototype-stage";
   const validId = (value: unknown): value is string =>
     typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(value);
@@ -213,21 +229,25 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   const visualState = (screenId: string): string => {
     const root = marked("screen").filter(visible).find((element) => attr(element, "screen") === screenId);
     if (!root) return "";
-    const entries: string[] = [];
+    const entries: string[] = [JSON.stringify([...scrollMarks])];
     const visit = (element: Element) => {
       if (!visible(element)) return;
+      if (element.closest("[data-demo-motion-pointer],[data-demo-motion-options]")) return;
       const style = getComputedStyle(element);
       if (style.visibility === "hidden" || style.display === "none") return;
       const field = element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
       const ownText = Array.from(element.childNodes).filter((item) => item.nodeType === Node.TEXT_NODE)
         .map((item) => item.textContent?.trim()).filter(Boolean).join(" ");
       const rect = element.getBoundingClientRect();
+      let x = rect.x + scrollX; let y = rect.y + scrollY;
+      let parent = element.parentElement;
+      while (parent) { x += parent.scrollLeft; y += parent.scrollTop; parent = parent.parentElement; }
       entries.push(JSON.stringify([ownText,
         "value" in field ? field.value : "", field instanceof HTMLInputElement ? field.checked : false,
         element.getAttribute("aria-expanded"), element.getAttribute("aria-selected"), element.getAttribute("aria-hidden"),
         style.opacity, style.transform, style.color, style.backgroundColor, style.fill, style.stroke,
         element.getAttribute("d"), element.getAttribute("points"), element.getAttribute("width"), element.getAttribute("height"),
-        element.scrollTop, element.scrollLeft, rect.x, rect.y, rect.width, rect.height]));
+        x, y, rect.width, rect.height]));
       for (const child of Array.from(element.children)) visit(child);
     };
     visit(root);
@@ -245,7 +265,7 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
       controls: controls.map((control) => {
         try {
           const element = target(activeScreenId, control.target, control.kind);
-          const available = !element.matches(":disabled") &&
+          const available = !element.matches(":disabled,[aria-disabled=true]") && !element.closest("[inert]") &&
             (control.kind !== "type" || "value" in element) &&
             (control.kind !== "select" || element instanceof HTMLSelectElement);
           return { ...control, available };
@@ -262,12 +282,12 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     ) ?? []).map((field) => field.value);
     return `${current()}|${root?.innerHTML ?? ""}|${JSON.stringify(fields)}`;
   };
-  const wait = async (destination?: string): Promise<void> => {
-    const deadline = Date.now() + 9000;
+  const wait = async (destination?: string, deadline = Date.now() + 10_000): Promise<void> => {
     let previous = "";
     let stable = 0;
     while (Date.now() < deadline) {
       await new Promise<void>((resolve) => setTimeout(resolve, 40));
+      if (closed || cancelled) throw new Error("The interaction was cancelled.");
       if (destination && current() !== destination) { stable = 0; continue; }
       const next = stableState();
       stable = next === previous ? stable + 1 : 0;
@@ -365,9 +385,12 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     if (!root) return { show: () => undefined, restore: () => undefined, remove: () => undefined };
     const html = root.innerHTML;
     const children = Array.from(root.childNodes);
+    const frozen = root.cloneNode(true) as HTMLElement;
     const fields = Array.from(root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select"))
       .map((field) => ({ value: field.value, checked: field instanceof HTMLInputElement ? field.checked : false }));
     const scroll = Array.from(root.querySelectorAll("*")).map((element) => ({ element, top: element.scrollTop, left: element.scrollLeft }));
+    const rootScroll = { top: root.scrollTop, left: root.scrollLeft };
+    const pageScroll = { x: scrollX, y: scrollY };
     let overlay: HTMLElement | undefined;
     const copyFields = (source: Element, target: Element) => {
       const from = Array.from(source.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input,textarea,select"));
@@ -383,10 +406,12 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
         if (item) { item.scrollTop = element.scrollTop; item.scrollLeft = element.scrollLeft; }
       }
     };
+    copyFields(root, frozen);
     return {
       show: () => {
         if (!preserve) return;
-        overlay = root.cloneNode(true) as HTMLElement;
+        if (overlay) return;
+        overlay = frozen.cloneNode(true) as HTMLElement;
         overlay.removeAttribute("id");
         overlay.setAttribute("data-prototype-transaction", "");
         overlay.setAttribute("aria-hidden", "true");
@@ -394,7 +419,13 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
         overlay.style.pointerEvents = "none"; overlay.style.overflow = "hidden";
         overlay.style.background = getComputedStyle(document.body).backgroundColor;
         root.after(overlay);
-        copyFields(root, overlay);
+        copyFields(frozen, overlay);
+        const mounted = Array.from(overlay.querySelectorAll("*"));
+        for (const [index, item] of scroll.entries()) {
+          const element = mounted[index];
+          if (element) { element.scrollTop = item.top; element.scrollLeft = item.left; }
+        }
+        overlay.scrollTop = rootScroll.top; overlay.scrollLeft = rootScroll.left;
       },
       restore: () => {
         if (root.innerHTML !== html) root.replaceChildren(...children);
@@ -407,8 +438,10 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
           }
         }
         for (const item of scroll) { if (item.element.isConnected) { item.element.scrollTop = item.top; item.element.scrollLeft = item.left; } }
+        root.scrollTop = rootScroll.top; root.scrollLeft = rootScroll.left;
+        scrollTo(pageScroll.x, pageScroll.y);
       },
-      remove: () => overlay?.remove(),
+      remove: () => { overlay?.remove(); overlay = undefined; },
     };
   };
   const observe = (event: Event) => {
@@ -432,12 +465,42 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     const interaction = validate(action);
     const element = target(interaction.screenId, interaction.target, interaction.kind);
     const transaction = capture(Boolean(action.preserve));
+    const deadline = Date.now() + 10_000;
+    const oldScroll = element.scrollTop;
+    const observer = new MutationObserver(() => {
+      if (!action.preserve) return;
+      try { if (current() !== interaction.screenId) transaction.show(); } catch { /* The screen is between renders. */ }
+    });
+    observer.observe(document.getElementById("root") ?? document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "style", "class"] });
     dispatching = true;
+    cancelled = false;
+    if (action.motion) motionFocused = true;
     try {
-      transaction.show();
-      perform(element, interaction.kind, action.input);
+      if (!action.motion) transaction.show();
+      motion?.reveal(element);
+      if (action.motion && motion) {
+        if (interaction.kind === "zoom" || interaction.kind === "altTab") throw new Error(`The preview does not support ${interaction.kind} interactions.`);
+        if (interaction.kind === "select") {
+          if (!(element instanceof HTMLSelectElement)) throw new Error("The preview target is not a select field.");
+          const option = Array.from(element.options).find((item) => item.value === String(action.input ?? ""));
+          if (!option || option.disabled) throw new Error("The selected value is unavailable.");
+        }
+        await motion.run({ target: interaction.target, kind: interaction.kind, input: action.input,
+          destination: () => Boolean(interaction.destinationScreenId && current() === interaction.destinationScreenId),
+          element: () => {
+            const screen = current();
+            if (screen !== interaction.screenId) {
+              if (screen === interaction.destinationScreenId && interaction.kind === "type" &&
+                  (element as HTMLInputElement).value === String(action.input ?? "")) return element;
+              throw new Error(`The action unexpectedly changed screen to "${screen}".`);
+            }
+            return target(interaction.screenId, interaction.target, interaction.kind);
+          } });
+      } else perform(element, interaction.kind, action.input);
+      if (cancelled || closed) throw new Error("The interaction was cancelled.");
       if (interaction.kind === "hold") await new Promise((resolve) => setTimeout(resolve, 160));
-      await wait(interaction.destinationScreenId);
+      if (interaction.kind === "scroll" && oldScroll !== element.scrollTop) scrollMarks.set(interaction.target, element.scrollTop);
+      await wait(interaction.destinationScreenId, deadline);
       const result = snapshot();
       if (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) {
         throw new Error(`Interaction did not reach screen "${interaction.destinationScreenId}".`);
@@ -446,12 +509,17 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
         throw new Error(`The action unexpectedly changed screen to "${result.activeScreenId}".`);
       }
       note(interaction);
+      transaction.remove();
       return snapshot();
     } catch (error) {
+      transaction.show();
       transaction.restore();
+      if (action.motion) { motion?.cancel(); return Promise.reject(error); }
       throw error;
     } finally {
-      transaction.remove();
+      if (!action.motion || !transaction) transaction.remove();
+      else if (!cancelled && !closed && !document.querySelector("[data-prototype-transaction]")) transaction.remove();
+      observer.disconnect();
       dispatching = false;
     }
   };
@@ -484,7 +552,8 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     port!.onmessage = (message) => {
       if (closed || !message.data || message.data.instanceId !== instanceId) return;
       const data = message.data;
-      if (data.type === "close") { closed = true; port?.close(); return; }
+      if (data.type === "close") { closed = true; motion?.cancel(); port?.close(); return; }
+      if (data.type === "cancel" && data.requestId === requestId) { cancelled = true; motion?.cancel(); return; }
       if (data.type === "getSnapshot" && validId(data.requestId) &&
           Object.keys(data).every((key) => ["type", "instanceId", "requestId"].includes(key))) {
         void wait().then(() => send({ type: "snapshot", requestId: data.requestId, snapshot: snapshot() }))
@@ -492,12 +561,14 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
       } else if (data.type === "dispatch" && validId(data.requestId) &&
           Object.keys(data).every((key) => ["type", "instanceId", "requestId", "action"].includes(key)) &&
           data.action && typeof data.action === "object" && !Array.isArray(data.action) &&
-          Object.keys(data.action).every((key) => ["interactionId", "input", "preserve"].includes(key)) &&
+          Object.keys(data.action).every((key) => ["interactionId", "input", "preserve", "motion"].includes(key)) &&
           validId(data.action.interactionId) &&
           (!("preserve" in data.action) || typeof data.action.preserve === "boolean") &&
+          (!("motion" in data.action) || typeof data.action.motion === "boolean") &&
           (!("input" in data.action) || data.action.input === undefined || boundedInput(data.action.input))) {
+        requestId = data.requestId;
         void dispatch(data.action).then((snapshot) => send({ type: "result", requestId: data.requestId, snapshot }))
-          .catch((error) => fail(data.requestId, error));
+          .catch((error) => fail(data.requestId, error)).finally(() => { if (requestId === data.requestId) requestId = undefined; });
       } else if (data.type === "dispatch" && validId(data.requestId)) {
         fail(data.requestId, new Error("Invalid interaction request."));
       }
@@ -537,5 +608,21 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
   document.addEventListener("input", observe, true);
   document.addEventListener("change", observe, true);
   document.addEventListener("mouseover", observe, true);
+  document.addEventListener("keydown", (event) => {
+    if (!motionFocused) return;
+    if (["ArrowRight", "ArrowLeft", "r", "R", "F11", "z", "Z", "c", "C", "Escape"].includes(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      send({ type: "key", key: event.key, repeat: event.repeat, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
+        altKey: event.altKey, shiftKey: event.shiftKey });
+    } else if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
+      event.preventDefault(); event.stopPropagation();
+    }
+  }, true);
+  document.addEventListener("demo-motion", (event) => {
+    if (requestId && (event as CustomEvent<PrototypeMotionEvent>).detail) {
+      send({ type: "motion", requestId, event: (event as CustomEvent<PrototypeMotionEvent>).detail });
+    }
+  });
   window.addEventListener("pagehide", () => { if (port) send({ type: "close" }); closed = true; port?.close(); });
 }

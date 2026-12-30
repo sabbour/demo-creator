@@ -25167,8 +25167,11 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
     const host = createPrototypeStageHost(frame, prototypeInteractionManifestSchemaV1.parse(applied.manifest), {
       onNavigationBlocked: () => {
         blocked = true;
+        host.cancel?.();
         rejectBlocked?.(new Error("Prototype preview navigation was blocked."));
       },
+      onMotion: (event) => { frame.dispatchEvent(new CustomEvent("prototype-stage-motion", { detail: event })); },
+      onKey: (event) => { if (!disposable) handleDemoRehearsalKey(event); },
     });
     void host.ready.then(() => {
       if (!disposable && frame.parentElement === mount) {
@@ -25177,7 +25180,7 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
       }
     }, () => undefined);
     const close = host.close.bind(host);
-    return { ready: host.ready, getSnapshot: host.getSnapshot,
+    return { ready: host.ready, getSnapshot: host.getSnapshot, ...(host.cancel ? { cancel: host.cancel } : {}),
       dispatch: (action) => {
         if (blocked) return Promise.reject(new Error("Prototype preview navigation was blocked."));
         return Promise.race([host.dispatch(action), new Promise<never>((_, reject) => { rejectBlocked = reject; })])

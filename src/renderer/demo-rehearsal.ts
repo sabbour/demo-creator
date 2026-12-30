@@ -12,7 +12,7 @@ export interface RehearsalState {
 }
 
 type Step = { cue: Cue; action: PlannedAction; cueIndex: number; actionIndex: number };
-type Stage = Pick<PrototypeStageHost, "ready" | "getSnapshot" | "dispatch" | "close">;
+type Stage = Pick<PrototypeStageHost, "ready" | "getSnapshot" | "dispatch" | "close"> & Partial<Pick<PrototypeStageHost, "cancel">>;
 export const rehearsalDeadline = 10_000;
 
 export function rehearsalSteps(edition: Edition, manifest: DemoManifest): Step[] {
@@ -58,11 +58,11 @@ function visible(before: PrototypeStageSnapshotV1, after: PrototypeStageSnapshot
   return Boolean(before.visualState && after.visualState && before.visualState !== after.visualState);
 }
 
-async function deadline<T>(operation: Promise<T>): Promise<T> {
+async function deadline<T>(operation: Promise<T>, cancel?: () => void): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([operation, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("The interaction did not settle within 10 seconds.")), rehearsalDeadline);
+      timer = setTimeout(() => { cancel?.(); reject(new Error("The interaction did not settle within 10 seconds.")); }, rehearsalDeadline);
     })]);
   } finally { if (timer !== undefined) clearTimeout(timer); }
 }
@@ -112,7 +112,7 @@ export class DemoRehearsal {
         let changed = false;
         for (const [index, step] of this.steps.entries()) {
           if (generation !== this.generation) return;
-          const next = await this.execute(preflight, snapshot, step);
+          const next = await this.execute(preflight, snapshot, step, false);
           if (visible(snapshot, next)) { changed = true; this.lastVisible = index; }
           snapshot = next;
         }
@@ -138,7 +138,7 @@ export class DemoRehearsal {
     }
   }
 
-  private async execute(stage: Stage, snapshot: PrototypeStageSnapshotV1, step: Step): Promise<PrototypeStageSnapshotV1> {
+  private async execute(stage: Stage, snapshot: PrototypeStageSnapshotV1, step: Step, motion: boolean): Promise<PrototypeStageSnapshotV1> {
     const interaction = demoActionMapping(step.cue, step.action, this.manifest)!;
     try {
       if (snapshot.activeScreenId !== step.cue.prototypeScreenId) {
@@ -148,8 +148,9 @@ export class DemoRehearsal {
       if (!control?.available) throw new Error(`Target "${interaction.target}" is missing, disabled, ambiguous, or unusable.`);
       if (!snapshot.settled) throw new Error("The preview has not settled.");
       const input = step.action.prototypeInteraction?.input;
-      const action: PrototypeStageDispatchV1 = { interactionId: interaction.interactionId, preserve: true, ...(input !== undefined ? { input } : {}) };
-      const result = await deadline(stage.dispatch(action));
+      const action: PrototypeStageDispatchV1 = { interactionId: interaction.interactionId, preserve: true,
+        ...(motion ? { motion: true } : {}), ...(input !== undefined ? { input } : {}) };
+      const result = await deadline(stage.dispatch(action), stage.cancel);
       if (!result.settled) throw new Error("The preview has not settled.");
       if (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) {
         throw new Error(`Expected screen "${interaction.destinationScreenId}", found "${result.activeScreenId}".`);
@@ -162,7 +163,7 @@ export class DemoRehearsal {
   }
 
   async advance(): Promise<void> {
-    if (this.busy || !this.stage || !this.snapshot || this.position > this.lastVisible) return;
+    if (this.busy || this.phase === "failed" || !this.stage || !this.snapshot || this.position > this.lastVisible) return;
     this.busy = true;
     this.phase = "running";
     this.message = "";
@@ -174,7 +175,7 @@ export class DemoRehearsal {
         const step = this.steps[this.position]!;
         const snapshot = await stage.getSnapshot();
         if (generation !== this.generation) return;
-        const next = await this.execute(stage, snapshot, step);
+        const next = await this.execute(stage, snapshot, step, true);
         if (generation !== this.generation) return;
         this.position += 1;
         const changed = visible(snapshot, next);
