@@ -234,6 +234,27 @@ try {
   await page.waitForFunction(() => !document.querySelector(".demo-rehearsal")?.classList.contains("audience-open"));
   await page.locator("#window-maximize").click();
   await page.waitForFunction(() => window.demoCreator.getWindowState().then((state) => !state.fullScreen));
+  await page.locator("#collapse-canvas").click();
+  await page.waitForTimeout(200);
+  await page.keyboard.press("F11");
+  await fullBounds();
+  assert.equal(await page.locator("#canvas-host").isVisible(), true);
+  assert.equal(await page.locator(".demo-rehearsal-audience").evaluate((element) => document.activeElement === element), true);
+  await page.keyboard.press("F11");
+  await page.waitForFunction(() => !document.querySelector(".demo-rehearsal")?.classList.contains("audience-open"));
+  await page.evaluate(() => {
+    window.fullscreenMotion = [];
+    document.querySelector(".demo-rehearsal-frames iframe")?.addEventListener("prototype-stage-motion",
+      (event) => window.fullscreenMotion.push(event.detail.phase));
+  });
+  await page.locator("#demo-next").click();
+  await page.waitForFunction(() => window.fullscreenMotion?.includes("approach"));
+  await page.waitForTimeout(200);
+  await page.keyboard.press("F11");
+  await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"));
+  assert.equal(await frame().locator("input").inputValue(), "Demo scanner");
+  await page.keyboard.press("F11");
+  await page.waitForFunction(() => !document.querySelector(".demo-rehearsal")?.classList.contains("audience-open"));
   const split = page.locator("#chat-splitter");
   if (await split.isVisible()) {
     const before = await canvasFit();
