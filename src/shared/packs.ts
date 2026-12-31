@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { packFidelityPolicySchemaV1 } from "./pack-usability.js";
 import { isAllowedPublicReferenceUrl } from "./reference-browser.js";
-import { packCaptureIdentitySchema } from "./pack-capture-identity.js";
+import { packCaptureGroupLimit, packCaptureIdentitySchema } from "./pack-capture-identity.js";
 
 export const packLimitsV1 = Object.freeze({
   sourceFiles: 64,
@@ -12,6 +12,9 @@ export const packLimitsV1 = Object.freeze({
   textBytes: 1024 * 1024,
   files: 42_000,
   diagnostics: 128,
+  evidence: packCaptureGroupLimit * 3 + 128,
+  componentEvidence: 128,
+  modelEvidence: 128,
   jsonDepth: 12,
   jsonNodes: 4096,
 });
@@ -225,7 +228,7 @@ export const packComponentSchemaV1 = z.strictObject({
     tokens: z.array(packPathSchema).max(32), themes: z.array(packPathSchema).max(32), layouts: z.array(packPathSchema).max(32),
     icons: z.array(packIconReferenceSchemaV1).max(128).optional().default([]),
   }),
-  evidenceIds: z.array(packIdSchema).max(128),
+  evidenceIds: z.array(packIdSchema).max(packLimitsV1.componentEvidence),
   assetIds: z.array(packIdSchema).max(128 + packLimitsDependencyV1.icons),
 });
 export type PackComponentV1 = z.infer<typeof packComponentSchemaV1>;
@@ -362,7 +365,7 @@ export const packCandidateOutputSchemaV1 = z.strictObject({
   // A draft can start with no components; the agent adds them as it captures the source.
   components: z.array(packComponentSchemaV1).max(64),
   files: z.array(packSourceFileSchemaV1).min(1).max(packLimitsV1.sourceFiles),
-  selectedEvidenceIds: z.array(packIdSchema).max(128),
+  selectedEvidenceIds: z.array(packIdSchema).max(packLimitsV1.evidence),
   selectedAssetIds: z.array(packIdSchema).max(128),
   findings: z.array(packFindingSchemaV1).max(packLimitsV1.diagnostics),
 });

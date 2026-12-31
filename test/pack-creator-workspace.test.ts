@@ -5491,6 +5491,129 @@ test("selection and Send disclosure expose exact evidence, suitability, and the 
   }), /current brief/i);
 });
 
+test("selection expands capture companions to 512 and keeps local evidence out of Pack Chat", async () => {
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => { throw new Error("Preparing Pack Chat must not send a model request."); });
+  const created = harness.service.create(harness.window, makeBrief());
+  const screenshots: PackEvidenceReceiptV1[] = [];
+  for (let index = 0; index < 171; index++) {
+    const base: PackEvidenceReceiptV1 = {
+      ...makeReceipt(`capture-shot-${index}`), supplyPurposes: ["local-review"],
+    };
+    const provenance = {
+      kind: "public-web" as const,
+      url: "https://example.test/overview",
+      workspaceId: "workspace-main",
+      workspaceRevision: 0,
+      workspaceGeneration: 1,
+      browserId: "e6312725-7228-4a2d-bcb9-8485808d8432",
+      browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main",
+        surfaceId: "overview",
+        targetId: "overview",
+        profileId: "desktop-light",
+        stateId: "default",
+        stateDescription: "Default state",
+      },
+    };
+    const screenshot = {
+      ...base, groupId: base.evidenceId, representation: "screenshot" as const, provenance,
+    };
+    const companions = (["dom", "styles"] as const).map((representation) => ({
+      ...base,
+      evidenceId: `capture-${representation}-${index}`,
+      groupId: base.evidenceId,
+      representation,
+      filePath: `references/capture-${representation}-${index}.json`,
+      provenance,
+    }));
+    screenshots.push(screenshot);
+    for (const receipt of [screenshot, ...companions]) {
+      harness.evidenceStore.register(receipt, {
+        bytes: evidenceBytes(), mimeType: "text/plain",
+      });
+    }
+  }
+
+  const fortyThreeGroups = harness.service.selectEvidence(
+    harness.window, makeBinding(created), screenshots.slice(0, 43).map((item) => item.evidenceId),
+  );
+  assert.equal(fortyThreeGroups.selectedEvidence.length, 129);
+  const chat = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(fortyThreeGroups), message: "Continue.", modelId: "model-live",
+  });
+  assert.deepEqual(chat.evidence, []);
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.selectedEvidence,
+    fortyThreeGroups.selectedEvidence);
+  assert.throws(() => harness.service.selectEvidence(
+    harness.window, makeBinding(fortyThreeGroups), screenshots.map((item) => item.evidenceId),
+  ), /Too big/u);
+  assert.equal(harness.service.currentSnapshot(harness.window)!.selectedEvidence.length, 129);
+
+  const selected = harness.service.selectEvidence(
+    harness.window, makeBinding(fortyThreeGroups), screenshots.slice(0, 170).map((item) => item.evidenceId),
+  );
+  assert.equal(selected.selectedEvidence.length, 510);
+  const candidate = makeCandidate(selected);
+  candidate.selectedEvidenceIds = screenshots.slice(0, 170).map((item) => item.evidenceId);
+  candidate.components[0]!.evidenceIds = [screenshots[0]!.evidenceId];
+  candidate.findings = [];
+  const replaced = harness.service["openWorkspaces"].get(harness.window)!.service.replaceCandidate(
+    candidate, makeBinding(selected),
+  );
+  assert.equal(replaced.candidate!.output.selectedEvidenceIds.length, 510);
+});
+
+test("Send disclosure blocks 129 outbound records without reading or approving evidence", async () => {
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => { throw new Error("No Pack Chat request is expected."); },
+  );
+  const receipts = Array.from({ length: 129 }, (_, index) => makeReceipt(`evidence-send-${index}`));
+  let reads = 0;
+  for (const receipt of receipts) {
+    harness.evidenceStore.register(receipt, {
+      bytes: evidenceBytes(), mimeType: "text/plain",
+    });
+  }
+  const originalRead = harness.evidenceStore.read.bind(harness.evidenceStore);
+  harness.evidenceStore.read = async (receipt) => {
+    reads++;
+    return originalRead(receipt);
+  };
+  const created = harness.service.create(harness.window, makeBrief());
+  const fortyTwoGroups = harness.service.selectEvidence(
+    harness.window, makeBinding(created), receipts.slice(0, 126).map((item) => item.evidenceId),
+  );
+  const withinLimit = await harness.service.getSendDisclosure(harness.window, "model-live");
+  assert.equal(withinLimit.canSend, true);
+  assert.equal(withinLimit.evidence.length, 126);
+  assert.equal(reads, 126);
+  reads = 0;
+  harness.service.selectEvidence(
+    harness.window, makeBinding(fortyTwoGroups), receipts.map((item) => item.evidenceId),
+  );
+  const disclosure = await harness.service.getSendDisclosure(harness.window, "model-live");
+  assert.equal(disclosure.canSend, false);
+  assert.equal(reads, 0);
+  assert.deepEqual(disclosure.selectedEvidenceIds, []);
+  assert.deepEqual(disclosure.approval.evidence, []);
+  assert.deepEqual(disclosure.evidence, []);
+  assert.match(disclosure.blockers.join(" "), /at most 128/iu);
+  await assert.rejects(harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    message: "Continue.",
+    modelId: "model-live",
+  }), /at most 128/iu);
+  assert.equal(reads, 0);
+});
+
 test("Send disclosure does not complete after its workspace closes during evidence preparation", async () => {
   const receipt = makeReceipt();
   const evidenceStore = new PackCreatorEvidenceStore();

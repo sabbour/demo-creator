@@ -648,6 +648,12 @@ function modelEvidence(snapshot: PackWorkspaceSnapshotV1): PackEvidenceReceiptV1
     receipt.provenance?.kind !== "synthetic-browser-fixture");
 }
 
+function assertPackChatEvidenceLimit(snapshot: PackWorkspaceSnapshotV1): void {
+  if (modelEvidence(snapshot).length > packLimitsV1.modelEvidence) {
+    throw new Error(`Pack Chat can send at most ${packLimitsV1.modelEvidence} reviewed evidence records.`);
+  }
+}
+
 function modelCoveragePlan(plan: PackWorkspaceSnapshotV1["coveragePlan"], allowed: ReadonlySet<string>) {
   if (!plan) return null;
   return {
@@ -5924,7 +5930,6 @@ export class PackCreatorWorkspaceService {
               );
             }
             if (existing) this.clearAgentCapturePreview(window, capture);
-            else this.markEarlierCaptureChoicesStale(window, capture);
             const receipt = existing ?? this.synthesizeDraftEvidence(
               window, capture, masking, geometry, pairedPayloads, paired?.siteBuildId, identityRead,
             ).receipt;
@@ -7012,51 +7017,63 @@ export class PackCreatorWorkspaceService {
       autoMask: masking.autoMask,
       captureGeometry: geometry,
     });
-    workspace.evidenceStore.register(receipt, {
-      bytes: new Uint8Array(bytes),
-      mimeType: "image/png",
-    });
-    workspace.service.attachDraftEvidence(receipt, {
-      bytes: new Uint8Array(bytes),
-      mimeType: "image/png",
-    }, workspaceBinding(snapshot));
+    const groupReceipts: Array<{
+      receipt: PackEvidenceReceiptV1;
+      bytes: Uint8Array;
+      mimeType: string;
+    }> = [{ receipt, bytes, mimeType: "image/png" }];
     if (pairedPayloads) {
       for (const [representation, payloadBytes] of [
         ["dom", pairedPayloads.domBytes],
         ["styles", pairedPayloads.stylesBytes],
       ] as const) {
         const textId = `evidence-${randomUUID()}`;
-        const textReceipt = packEvidenceReceiptSchemaV1.parse({
-          schemaVersion: 1,
-          evidenceId: textId,
-          sourceId: capture.referenceId,
-          assetId: null,
-          groupId: evidenceId,
-          representation,
-          filePath: `references/${textId}.${representation}.json`,
-          byteCount: payloadBytes.byteLength,
-          sha256: sha256(payloadBytes),
-          sourceRevision: snapshot.revision,
-          captureRevision: capture.provenance.navigationGeneration,
-          locator,
-          capturedAt: capture.capturedAt,
-          productBuild,
-          renderProfile,
-          redaction: "reviewed",
-          review: "pending",
-          supplyPurposes: ["local-review"],
-          provenance: capture.provenance,
-        });
-        workspace.evidenceStore.register(textReceipt, {
-          bytes: new Uint8Array(payloadBytes),
+        groupReceipts.push({
+          receipt: packEvidenceReceiptSchemaV1.parse({
+            schemaVersion: 1,
+            evidenceId: textId,
+            sourceId: capture.referenceId,
+            assetId: null,
+            groupId: evidenceId,
+            representation,
+            filePath: `references/${textId}.${representation}.json`,
+            byteCount: payloadBytes.byteLength,
+            sha256: sha256(payloadBytes),
+            sourceRevision: snapshot.revision,
+            captureRevision: capture.provenance.navigationGeneration,
+            locator,
+            capturedAt: capture.capturedAt,
+            productBuild,
+            renderProfile,
+            redaction: "reviewed",
+            review: "pending",
+            supplyPurposes: ["local-review"],
+            provenance: capture.provenance,
+          }),
+          bytes: payloadBytes,
           mimeType: "application/json",
         });
-        workspace.service.attachDraftEvidence(textReceipt, {
-          bytes: new Uint8Array(payloadBytes),
-          mimeType: "application/json",
-        }, workspaceBinding(workspace.service.currentSnapshot()));
       }
     }
+    workspace.service.preflightCaptureGroup(
+      [],
+      capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity
+        ? {
+          groupId: evidenceId,
+          tuple: identityRead?.tuple ?? null,
+          url: capture.provenance.url,
+          reason: identityRead ? identityRead.reason : "observation-unavailable",
+        }
+        : undefined,
+    );
+    this.markEarlierCaptureChoicesStale(window, capture);
+    for (const item of groupReceipts) {
+      workspace.evidenceStore.register(item.receipt, {
+        bytes: new Uint8Array(item.bytes),
+        mimeType: item.mimeType,
+      });
+    }
+    workspace.service.attachDraftEvidenceGroup(groupReceipts, workspaceBinding(snapshot));
     if (capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity) {
       workspace.service.recordCaptureIdentity(evidenceId, identityRead?.tuple ?? null, capture.provenance.url,
         identityRead ? identityRead.reason : "observation-unavailable");
@@ -9155,7 +9172,6 @@ export class PackCreatorWorkspaceService {
 
   async preparePackChat(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackChatReviewV1> {
     const request = packChatPrepareRequestSchemaV1.parse(requestValue);
-    this.clearComponentReviewPause(window);
     const workspace = this.requirePackChatWorkspace(window, request.binding);
     this.assertPackChatMigrationComplete(window, request.binding.workspaceId);
     if (this.activePackChatRequests.has(window)) {
@@ -9171,6 +9187,10 @@ export class PackCreatorWorkspaceService {
     if (workspace.kind === "icons" && request.packReferences?.length) {
       throw new Error("Icon Pack references are available only in Component Pack Chat.");
     }
+    if (workspace.kind === "component") {
+      assertPackChatEvidenceLimit(workspace.workspace.service.currentSnapshot());
+    }
+    this.clearComponentReviewPause(window);
     const packReferences = await this.validatePackChatReferences(
       request.message,
       request.packReferences ?? [],
@@ -10244,6 +10264,10 @@ export class PackCreatorWorkspaceService {
           chat,
           activeRequestId: null,
         };
+      }
+      if (workspace.kind === "component" && card?.options.some((option) =>
+        option.optionId === request.optionId && option.optionId === "continue-pack")) {
+        assertPackChatEvidenceLimit(workspace.workspace.service.currentSnapshot());
       }
     }
     if (this.activePackChoiceRequests.has(window)) {
@@ -12095,20 +12119,20 @@ export class PackCreatorWorkspaceService {
       supplyPurposes,
       provenance: pending.capture.provenance,
     });
-    let registered = false;
-    try {
-      workspace.evidenceStore.register(receipt, {
-        bytes: new Uint8Array(evidenceBytes),
-        mimeType: "image/png",
-      });
-      if (pairedPayloads) {
-        const textReview = review.groupTextReviewed === true ? "reviewed" : "pending";
-        for (const [representation, payloadBytes] of [
-          ["dom", pairedPayloads.domBytes],
-          ["styles", pairedPayloads.stylesBytes],
-        ] as const) {
-          const textId = `evidence-${randomUUID()}`;
-          const textReceipt = packEvidenceReceiptSchemaV1.parse({
+    const groupReceipts: Array<{
+      receipt: PackEvidenceReceiptV1;
+      bytes: Uint8Array;
+      mimeType: string;
+    }> = [{ receipt, bytes: evidenceBytes, mimeType: "image/png" }];
+    if (pairedPayloads) {
+      const textReview = review.groupTextReviewed === true ? "reviewed" : "pending";
+      for (const [representation, payloadBytes] of [
+        ["dom", pairedPayloads.domBytes],
+        ["styles", pairedPayloads.stylesBytes],
+      ] as const) {
+        const textId = `evidence-${randomUUID()}`;
+        groupReceipts.push({
+          receipt: packEvidenceReceiptSchemaV1.parse({
             schemaVersion: 1,
             evidenceId: textId,
             sourceId: pending.capture.referenceId,
@@ -12128,12 +12152,30 @@ export class PackCreatorWorkspaceService {
             review: textReview,
             supplyPurposes,
             provenance: pending.capture.provenance,
-          });
-          workspace.evidenceStore.register(textReceipt, {
-            bytes: new Uint8Array(payloadBytes),
-            mimeType: "application/json",
-          });
-        }
+          }),
+          bytes: payloadBytes,
+          mimeType: "application/json",
+        });
+      }
+    }
+    let registered = false;
+    try {
+      workspace.service.preflightCaptureGroup(
+        groupReceipts.map((item) => item.receipt),
+        provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity
+          ? {
+            groupId: evidenceId,
+            tuple: pending.identityRead?.tuple ?? null,
+            url: provenance.url,
+            reason: pending.identityRead ? pending.identityRead.reason : "observation-unavailable",
+          }
+          : undefined,
+      );
+      for (const item of groupReceipts) {
+        workspace.evidenceStore.register(item.receipt, {
+          bytes: new Uint8Array(item.bytes),
+          mimeType: item.mimeType,
+        });
       }
       registered = true;
     } finally {
@@ -12220,20 +12262,27 @@ export class PackCreatorWorkspaceService {
     const binding = workspaceBinding(snapshot);
     const briefHash = packBriefHash(snapshot.brief);
     const receipts = snapshot.selectedEvidence.filter((receipt) => receipt.review !== "rejected");
+    const sendLimitExceeded = receipts.length > packLimitsV1.modelEvidence;
+    const outboundReceipts = sendLimitExceeded ? [] : receipts;
     const review = {
       schemaVersion: 1 as const,
       binding,
       briefHash,
-      evidence: receipts.map((receipt) => ({
+      evidence: outboundReceipts.map((receipt) => ({
         evidenceId: receipt.evidenceId,
         sha256: receipt.sha256,
         purpose: "model-context" as const,
       })),
       modelId,
     };
-    const evidenceReview = workspace.evidenceStore.reviewItems(receipts.map((receipt) => receipt.evidenceId));
+    const evidenceReview = workspace.evidenceStore.reviewItems(
+      outboundReceipts.map((receipt) => receipt.evidenceId),
+    );
     const blockers = evidenceReview.flatMap((item) =>
       item.selected ? item.blockers.map((message) => `${item.receipt.evidenceId}: ${message}`) : []);
+    if (sendLimitExceeded) {
+      blockers.push(`At most ${packLimitsV1.modelEvidence} selected non-rejected evidence records can be sent.`);
+    }
     if (receipts.length === 0) blockers.push("Select at least one reviewed reference before Send.");
     if (!this.options.model.isModelAvailable(modelId)) blockers.push("Select a current available model before Send.");
 
@@ -12245,7 +12294,7 @@ export class PackCreatorWorkspaceService {
           snapshot.brief,
           review,
           binding,
-          receipts,
+          outboundReceipts,
           workspace.evidenceStore,
         );
         prompt = context.prompt;
@@ -12257,7 +12306,7 @@ export class PackCreatorWorkspaceService {
     this.assertDisclosureCurrent(window, workspace, binding);
 
     const evidence: PackEvidenceDisclosureV1[] = [];
-    for (const receipt of receipts) {
+    for (const receipt of outboundReceipts) {
       let preparedEvidence = prepared.get(receipt.evidenceId);
       if (!preparedEvidence) {
         try {
@@ -12306,14 +12355,16 @@ export class PackCreatorWorkspaceService {
       binding,
       briefHash,
       modelId,
-      selectedEvidenceIds: receipts.map((receipt) => receipt.evidenceId),
+      selectedEvidenceIds: outboundReceipts.map((receipt) => receipt.evidenceId),
       instructions,
       responseSchema: packCandidateOutputJsonSchemaV1,
       prompt,
       evidence,
       approval: review,
       canSend,
-      blockers,
+      blockers: blockers.length > 128
+        ? [...blockers.slice(0, 127), "Additional selected reference blockers are present."]
+        : blockers,
     });
     return disclosure;
   }

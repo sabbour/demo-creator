@@ -2977,6 +2977,26 @@ match, validation names only those still missing evidence. Do not add a hard
 blocker for optional gaps; the prototype retains its automatic build and
 safety checks under PACK-42.
 
+**Local evidence capacity ([#191](https://github.com/sabbour/demo-creator/issues/191) and
+[#192](https://github.com/sabbour/demo-creator/issues/192)).** A Component Pack
+draft holds up to 512 selected evidence records. This covers the screenshot,
+document structure, and styles for each of 128 capture groups, with room for
+128 other references. Candidate links use the same total limit, including
+companion records Main links automatically. Each component keeps its existing
+limit. Main preserves selected records, links, and review decisions when the
+author saves, reopens, builds, or continues the same draft.
+
+The workspace snapshot, which stores the draft and its build result, has a
+budget of 131,072 JSON nodes. A node is an object, an array, or a value.
+Main checks the capture group and its identity data before adding it to
+the draft. If the capture exceeds a local limit, Main reports the limit and
+keeps the previous selection and links. Existing depth, byte, and pending
+capture limits still apply.
+
+Model Send keeps its 128-record limit and requires the existing consent,
+review, and hash checks. If a Send selection exceeds that limit, show the
+reason and leave the local draft intact.
+
 ##### PACK-42 — Resolve each acceptance blocker
 
 **Superseded in the prototype.** Keep the automatic build and safety checks
@@ -3700,6 +3720,7 @@ late result after Stop, owner replacement, or window close.
 | Both entry points prepare the same saved candidate. | Start with a successful build, complete coverage, and no smoke result. In both entry points, verify validation and save before smoke. Leave evidence or isolation blocked and verify smoke runs on the buildable saved package without a library write. Pass all six checks but supply no passing smoke result for the saved package; verify no write. With both requirements met, verify the binding and hash recheck, one library write, and the Autopilot message “Autopilot accepted and saved version N to the Pack library.” | Planned |
 | Validation preserves current fidelity and is safe to retry. | Validate with passing component and pattern comparisons. Check that matching reports, artifacts, and cases survive. Retry with unchanged inputs and check the package bytes, hash, and revision. Change a case input and verify that the affected comparison must run again. | Planned |
 | Capture groups require one complete, reviewed observation. | Capture an element and use full-page and manual capture for bounded regions. Check the three receipt IDs, hashes, and shared observation fields. Change the page during the read, truncate a read, and leave one text payload unreviewed. Verify that none of those attempts yields a passing group. Select a leaf with more than seven external ancestors; check its style, a root with filtered descendants, and empty or unusable evidence. Verify saved parent indexes and screenshot-only recovery. | Planned |
+| Large local evidence selections stay usable. | Save 43 complete capture groups in one draft. Verify the candidate links each companion record, then reopen, build, and continue the same draft. Check 512 selected records, then attempt a capture that exceeds the limit and verify the previous draft is intact. Add a valid build result that takes the snapshot over 32,768 JSON nodes. Verify the 128-record Send limit and existing evidence eligibility checks. | Planned |
 | Selected groups share one build identity. | Use a stable site build ID across two pages. Change the ID between captures and verify a gap. Remove the ID and verify the **Fingerprint** label. Keep the HTML and URLs unchanged but change the script bytes between captures in one session, then repeat with stylesheet bytes. Verify a gap in both cases. Mix sessions and verify a gap. With neither identity, verify **Build not recorded**. | Planned |
 | Late files and failed attempts do not block a valid selection. | Capture the same document with different script lists. Verify the fingerprint includes each original list. Change a shared hash and verify validation stops. Reopen a draft with two incomplete attempts. Verify Autopilot targets the missing state and profile, waits for review of a matching replacement, and compares the new linked image. Check that both old attempts remain local. | Planned |
 | Capture waits for required responses. | Load a child frame, a denied script, and a cancelled request. Verify none contributes bytes or a gap. Delay a permitted stylesheet past the deadline, then finish it. Verify the first capture reports pending work and the next contains the stylesheet hash. Make the response unreadable and verify it blocks the fingerprint. | Planned |
