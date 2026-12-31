@@ -9199,7 +9199,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   harness.destroy();
 });
 
-async function realPackCaptureReviewHarness(t: TestContext) {
+async function realPackCaptureReviewHarness(t: TestContext, useResponseIdentity = false) {
   const directory = await mkdtemp(path.join(realpathSync("."), ".pack-review-regression-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const browserId = "77777777-7777-4777-8777-777777777777";
@@ -9211,6 +9211,10 @@ async function realPackCaptureReviewHarness(t: TestContext) {
     20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255,
   ])));
   let captureIndex = 0;
+  let captureOverrides: {
+    text?: string; color?: string; navigationGeneration?: number;
+    documentHash?: string; structureMissing?: boolean; stateId?: string; pixelsChanged?: boolean;
+  } = {};
   let maskNextCapture = false;
   let failWorkspacePointer = false;
   const base = createHarness(async () => null, true);
@@ -9236,35 +9240,46 @@ async function realPackCaptureReviewHarness(t: TestContext) {
     ...(base.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
     store: disk,
     getSharedBrowserId: () => browserId,
+    ...(useResponseIdentity ? {
+      bindCaptureResponseIdentity: () => async (groupId: string) => ({
+        groupId, documentUrl: address, documentHash: captureOverrides.documentHash ?? "a".repeat(64), resources: [],
+      }),
+    } : {}),
     decodeImage: (bytes) => {
       const image = decodeRgbaPng(bytes);
       return { width: image.width, height: image.height };
     },
     captureElementBox: async () => ({ x: 0, y: 0, width: 2, height: 2 }),
     captureBrowser: async () => ({
-      ...makeBrowserCapture(browserId, new Uint8Array(png)),
+      ...makeBrowserCapture(browserId, captureOverrides.pixelsChanged
+        ? new Uint8Array(encodeRgbaPng(4, 4, new Uint8Array(4 * 4 * 4).fill(255)))
+        : new Uint8Array(png)),
       origin: { kind: "public-web" as const, url: address },
       captureId: `browser-capture-review-${++captureIndex}`,
+      navigationGeneration: captureOverrides.navigationGeneration ?? 1,
       pixelWidth: 4,
       pixelHeight: 4,
     }),
     capturePairedComponentStructure: async (_window, _target, operation) => {
       const capture = await operation();
+      if (captureOverrides.structureMissing) {
+        return { capture, structure: { status: "gap" as const, gap: "The structure is incomplete." } };
+      }
       return {
         capture,
         structure: {
           status: "paired" as const,
-          siteBuildId: "heading-build-2026.12.31",
+          siteBuildId: useResponseIdentity ? null : "heading-build-2026.12.31",
           data: {
             selector: "body",
             nodes: [{
               parentIndex: null,
               tag: "h1",
               attributes: {},
-              text: captureIndex === 1 ? "Old heading" : "New heading",
+              text: captureOverrides.text ?? (captureIndex === 1 ? "Old heading" : "New heading"),
               styleIndex: 0,
             }],
-            styles: [{ color: captureIndex === 1 ? "rgb(20, 40, 60)" : "rgb(10, 20, 30)" }],
+            styles: [{ color: captureOverrides.color ?? (captureIndex === 1 ? "rgb(20, 40, 60)" : "rgb(10, 20, 30)") }],
             truncated: false,
           },
         },
@@ -9277,7 +9292,7 @@ async function realPackCaptureReviewHarness(t: TestContext) {
       framesChecked: 1,
       candidates: maskNextCapture ? [{
         kind: "field" as const,
-        rect: { x: 0, y: 0, width: 2, height: 2 },
+        rect: { x: 0, y: 0, width: 1, height: 1 },
         value: "alex@contoso.example",
         shape: "email" as const,
         placeholder: "[email]",
@@ -9315,15 +9330,16 @@ async function realPackCaptureReviewHarness(t: TestContext) {
   }, makeBinding(snapshot));
   await service.saveCandidate(base.window, makeBinding(snapshot));
 
-  const capture = async (masked: boolean) => {
+  const capture = async (masked: boolean, overrides: typeof captureOverrides = {}) => {
     maskNextCapture = masked;
+    captureOverrides = overrides;
     const current = service.currentSnapshot(base.window)!;
     const raw = await service.componentEvidenceTools(base.window)[0]!.handler!({
       referenceId: "source-main",
       surfaceId: "overview",
       targetId: "overview",
       profileId: current.brief.requestedCompatibility.renderProfiles[0]!.profileId,
-      stateId: "default",
+      stateId: overrides.stateId ?? "default",
       selector: "#heading",
     }, {
       sessionId: "capture-review-regression",
@@ -9334,7 +9350,7 @@ async function realPackCaptureReviewHarness(t: TestContext) {
     maskNextCapture = false;
     assert.equal(typeof raw, "string", JSON.stringify(raw));
     return JSON.parse(raw as string) as {
-      evidenceId: string; review: string; groupReview?: string; groupReviewNote?: string;
+      evidenceId: string; captureId: string; review: string; groupReview?: string; groupReviewNote?: string;
     };
   };
   const accept = async (evidenceId: string) => {
@@ -9453,9 +9469,88 @@ async function realPackCaptureReviewHarness(t: TestContext) {
     savedWithComparisons,
     comparisonPaths,
     accept,
+    capture,
     failNextWorkspacePointer: () => { failWorkspacePointer = true; },
   };
 }
+
+test("agent capture reuses an exact reviewed group without saving or queuing another review", async (t) => {
+  const h = await realPackCaptureReviewHarness(t);
+  const { service, base, disk, newCapture, capture, accept } = h;
+  const approved = await accept(newCapture.evidenceId);
+  const saved = (await disk.loadWorkspace(approved.workspaceId))!.snapshot;
+  const repeated = await capture(true);
+  assert.equal(repeated.evidenceId, newCapture.evidenceId);
+  assert.equal(repeated.captureId, newCapture.captureId);
+  assert.equal(repeated.review, "reviewed");
+  assert.equal(repeated.groupReview, "reviewed");
+  assert.deepEqual(service.currentSnapshot(base.window), approved);
+  assert.deepEqual((await disk.loadWorkspace(approved.workspaceId))!.snapshot, saved);
+
+  const original = approved.selectedEvidence.find((item) => item.evidenceId === repeated.evidenceId)!;
+  for (const overrides of [
+    { text: "Changed structure" },
+    { color: "rgb(110, 120, 130)" },
+    { stateId: "hover" },
+    { navigationGeneration: 2 },
+  ]) {
+    const changed = await capture(true, overrides);
+    assert.notEqual(changed.evidenceId, original.evidenceId);
+    const group = service.currentSnapshot(base.window)!.selectedEvidence
+      .filter((item) => item.groupId === changed.evidenceId);
+    assert.equal(group.length, 3);
+    assert.equal(group.find((item) => item.representation === "screenshot")?.sha256, original.sha256);
+    assert.equal(changed.groupReview, "pending");
+  }
+
+  const changedPixels = await capture(true, { pixelsChanged: true });
+  assert.notEqual(changedPixels.evidenceId, original.evidenceId);
+  assert.equal(changedPixels.groupReview, "pending");
+
+  const partial = await capture(true, { structureMissing: true });
+  assert.notEqual(partial.evidenceId, original.evidenceId);
+  assert.equal(partial.groupReview, undefined);
+  assert.deepEqual(service.currentSnapshot(base.window)!.selectedEvidence
+    .filter((item) => item.groupId === partial.evidenceId || item.evidenceId === partial.evidenceId)
+    .map((item) => [item.representation, item.sha256]), [["screenshot", original.sha256]]);
+
+  const current = service.currentSnapshot(base.window)!;
+  await service.decideAgentEvidence(base.window, {
+    schemaVersion: 1, binding: makeBinding(current), evidenceId: original.evidenceId,
+    sha256: original.sha256, decision: "reject",
+  });
+  const afterReject = await capture(true);
+  assert.notEqual(afterReject.evidenceId, original.evidenceId);
+  assert.equal(afterReject.groupReview, "pending");
+  const beforeScreenshotReview = service.currentSnapshot(base.window)!;
+  const screenshot = beforeScreenshotReview.selectedEvidence.find((item) => item.evidenceId === afterReject.evidenceId)!;
+  const screenshotOnly = await service.decideAgentEvidence(base.window, {
+    schemaVersion: 1, binding: makeBinding(beforeScreenshotReview), evidenceId: screenshot.evidenceId,
+    sha256: screenshot.sha256, decision: "accept", groupTextReviewed: false,
+  });
+  assert.deepEqual(screenshotOnly.selectedEvidence.filter((item) => item.groupId === screenshot.evidenceId)
+    .map((item) => [item.representation, item.review]), [
+    ["screenshot", "reviewed"], ["dom", "pending"], ["styles", "pending"],
+  ]);
+  const withoutGroupReview = await capture(true);
+  assert.notEqual(withoutGroupReview.evidenceId, afterReject.evidenceId);
+  assert.equal(withoutGroupReview.groupReview, "pending");
+});
+
+test("agent capture reuses a response-backed group while the document response matches", async (t) => {
+  const h = await realPackCaptureReviewHarness(t, true);
+  const approved = await h.accept(h.newCapture.evidenceId);
+  const repeated = await h.capture(true);
+  assert.equal(repeated.evidenceId, h.newCapture.evidenceId);
+  assert.deepEqual(h.service.currentSnapshot(h.base.window)!.captureSession, approved.captureSession);
+
+  const changedHash = "b".repeat(64);
+  const changed = await h.capture(true, { documentHash: changedHash });
+  assert.notEqual(changed.evidenceId, h.newCapture.evidenceId);
+  assert.equal(changed.groupReview, "pending");
+  assert.equal(h.service.currentSnapshot(h.base.window)!.captureSession?.tuples
+    .find((item) => item.groupId === changed.evidenceId)?.documentHash, changedHash);
+});
 
 function assertSavedFidelityComparisonArtifacts(
   stored: PackStoredWorkspaceV1,

@@ -1,6 +1,7 @@
 import { isPendingOriginApprovalError } from "./copilot.js";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { isDeepStrictEqual } from "node:util";
 import type { Tool } from "@microsoft/copilot-sdk";
 import { z } from "zod";
 import { parse as parsePublicSuffix } from "tldts";
@@ -12,6 +13,7 @@ import {
   captureIdentityGap,
   type PackCaptureResponseBindingResult,
   type PackCaptureResponseRead,
+  type PackCaptureTuple,
   captureIdentityReasonMessage,
   captureIdentityTupleReason,
 } from "../shared/pack-capture-identity.js";
@@ -36,6 +38,7 @@ import {
 } from "../shared/pack-creator.js";
 import {
   captureReviewBlocker,
+  componentCaptureGroup,
   componentCoverageMessage,
   componentFidelityCaptureAction,
   componentFidelityInputKey,
@@ -5831,7 +5834,7 @@ export class PackCreatorWorkspaceService {
           const geometry = {
             cssWidth,
             cssHeight,
-            pixelRatio,
+            pixelRatio: Math.round(pixelRatio * 10_000) / 10_000,
             crop: masking.crop ?? null,
             ...(elementBox ? { element: elementBox } : {}),
           };
@@ -5852,7 +5855,8 @@ export class PackCreatorWorkspaceService {
             assertNotStopped();
             const identityRead = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityRead;
             const paired = structure as PairedComponentStructure | null;
-            const { evidence, hasPairedPayloads } = this.synthesizeDraftEvidence(window, capture, masking, geometry, paired, identityRead);
+            const pairedPayloads = this.splitPairedStructurePayloads(paired);
+            const hasPairedPayloads = Boolean(pairedPayloads);
             const structureGap = paired?.gap ?? (paired && !hasPairedPayloads
               ? pairedComponentStructureDataGap(paired.data) ?? pairedCaptureSizeGap : null);
             const captureGap = [
@@ -5860,7 +5864,6 @@ export class PackCreatorWorkspaceService {
               capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity &&
                 !sanitizeSiteBuildId(paired?.siteBuildId) ? captureBuildGap(identityRead) : null,
             ].filter(Boolean).join(" ");
-            if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
             const missingReadOnlyOpenSignal = Boolean(
               input.selector &&
               !input.interaction &&
@@ -5868,21 +5871,36 @@ export class PackCreatorWorkspaceService {
               input.stateId !== "default" &&
               (checkedReadOnlyOpenState ? !observedOpenState : true),
             );
+            let existing: PackEvidenceReceiptV1 | undefined;
+            if (!captureGap && !missingReadOnlyOpenSignal && pairedPayloads && masking.autoMask.status === "masked") {
+              this.assertSaveOwnerCurrent(window, workspace, capture.binding);
+              existing = this.findReviewedCapture(
+                workspace, capture, masking, geometry, pairedPayloads, paired?.siteBuildId, identityRead,
+              );
+            }
+            if (existing) this.clearAgentCapturePreview(window, capture);
+            else this.markEarlierCaptureChoicesStale(window, capture);
+            const receipt = existing ?? this.synthesizeDraftEvidence(
+              window, capture, masking, geometry, pairedPayloads, paired?.siteBuildId, identityRead,
+            ).receipt;
+            const evidenceId = receipt.evidenceId;
+            if (content && !existing) this.capturedContent.set(evidenceId, content);
+            const stateId = input.stateId ?? "default";
             const followUp = missingReadOnlyOpenSignal
               ? {
                   nextStep: `The requested state "${input.stateId}" was not observably open on the page. ` +
                     "Saved this capture unlinked with no state coverage credit; use the manual link action in Canvas or capture again while the state is open.",
                 }
               : input.selector || input.elementId
-                ? this.recordCapturedState(workspace, evidence.receipt.evidenceId, input.stateId ?? "default", input.interaction)
-                : patternCaptureFollowUp(workspace.service.currentSnapshot(), evidence.receipt.evidenceId, profileId,
-                  input.stateId ?? "default");
-            this.refreshActivePackChatBinding(window, {
-              kind: "component",
-              workspace,
-            });
-            // This commit is the capture boundary. Stop waits for it instead of discarding completed evidence.
-            await this.saveComponentWorkspaceForAgent(window, workspace);
+                ? existing
+                  ? this.reviewedCaptureStateFollowUp(workspace, evidenceId, stateId, input.interaction)
+                  : this.recordCapturedState(workspace, evidenceId, stateId, input.interaction)
+                : patternCaptureFollowUp(workspace.service.currentSnapshot(), evidenceId, profileId, stateId);
+            if (!existing) {
+              this.refreshActivePackChatBinding(window, { kind: "component", workspace });
+              // Stop waits for this commit instead of discarding completed evidence.
+              await this.saveComponentWorkspaceForAgent(window, workspace);
+            }
             const captureReason = capture.provenance.kind === "public-web" &&
               !sanitizeSiteBuildId(paired?.siteBuildId) ? identityRead?.reason ?? null : null;
             const recovery = captureGap
@@ -5892,31 +5910,35 @@ export class PackCreatorWorkspaceService {
                   /capture (?:again|the current tab again)|select|wait|keep sharing|resolve/iu.test(captureGap)
                   ? captureGap
                   : `${captureGap} Capture again after the page is stable.`
-              : followUp.nextStep;
+              : followUp.nextStep ?? (existing ? "Use the existing reviewed evidence for this capture." : undefined);
             const captureTargets = paired?.captureTargets;
             const nextStep = captureTargets?.length
               ? structureGap
                 ? `${recovery} Use the captureTargets selectors for the missing required parts.`
                 : captureGap ? recovery
-                  : "Use the saved evidence for this region. If a required part is missing, capture one of the captureTargets selectors separately."
+                  : `${existing && recovery ? recovery : "Use the saved evidence for this region."} ` +
+                    "If a required part is missing, capture one of the captureTargets selectors separately."
               : recovery;
-            const groupReviewNote = hasPairedPayloads
+            const groupReview = existing ? "reviewed" : hasPairedPayloads ? "pending" : undefined;
+            const groupReviewNote = groupReview === "pending"
               ? "The capture group needs local review of page structure and styles. Do not recapture solely because this review is pending."
               : undefined;
             const response = {
-              evidenceId: evidence.receipt.evidenceId,
-              captureId: capture.captureId,
+              evidenceId,
+              captureId: existing ? `capture-${evidenceId.slice("evidence-".length)}` : capture.captureId,
+              ...(existing ? { reused: true } : {}),
               ...(captureReason ? { captureReason } : {}),
               ...(captureGap ? { captureGap } : {}),
               ...(captureTargets?.length ? { captureTargets } : {}),
               ...(structure ? {
                 structure: Object.assign({}, structure as PairedComponentStructure, {
-                  evidenceId: evidence.receipt.evidenceId,
+                  evidenceId,
                 }),
               } : {}),
               ...(surfaceId !== input.surfaceId ? { surfaceId } : {}),
-              review: evidence.receipt.review,
-              ...(groupReviewNote ? { groupReview: "pending", groupReviewNote } : {}),
+              review: receipt.review,
+              ...(groupReview ? { groupReview } : {}),
+              ...(groupReviewNote ? { groupReviewNote } : {}),
               ...(masking.autoMask.status === "masked"
                 ? { masksApplied: masking.autoMask.masks.length }
                 : { reviewNote: `Saved for author review: ${masking.autoMask.reason}` }),
@@ -5934,14 +5956,16 @@ export class PackCreatorWorkspaceService {
             const compact = {
               evidenceId: response.evidenceId,
               captureId: response.captureId,
+              ...(existing ? { reused: true } : {}),
               ...(captureReason ? { captureReason } : {}),
               ...(captureGap ? { captureGap } : {}),
               ...(captureTargets?.length ? { captureTargets } : {}),
               review: response.review,
-              ...(groupReviewNote ? { groupReview: "pending", groupReviewNote } : {}),
+              ...(groupReview ? { groupReview } : {}),
+              ...(groupReviewNote ? { groupReviewNote } : {}),
               ...(nextStep ? { nextStep } : {}),
               omittedFields: Object.keys(response).filter((key) =>
-                !["evidenceId", "captureId", "captureReason", "captureGap", "captureTargets", "review", "groupReview", "groupReviewNote", "nextStep"].includes(key)),
+                !["evidenceId", "captureId", "reused", "captureReason", "captureGap", "captureTargets", "review", "groupReview", "groupReviewNote", "nextStep"].includes(key)),
               omissionReason: "capture-result-size-limit",
               limitBytes: toolResultByteLimit,
             };
@@ -5989,6 +6013,20 @@ export class PackCreatorWorkspaceService {
    * Adds a captured state to each component that the capture links to, and to the component's
    * coverage plan entry, so state coverage counts it. Returns what changed or what the agent does next.
    */
+  private reviewedCaptureStateFollowUp(
+    workspace: OpenPackWorkspace,
+    evidenceId: string,
+    stateId: string,
+    interaction?: "hover" | "focus" | "open",
+  ): { nextStep?: string } {
+    const change = capturedStateChange(workspace.service.currentSnapshot(), evidenceId, stateId, interaction);
+    return change.output
+      ? { nextStep: `Add state "${stateId}" to the linked component's supportedStates with pack_component_write.` }
+      : change.plan
+        ? { nextStep: `Record the existing capture for state "${stateId}" in the coverage plan.` }
+        : change.nextStep ? { nextStep: change.nextStep } : {};
+  }
+
   private recordCapturedState(
     workspace: OpenPackWorkspace,
     evidenceId: string,
@@ -6801,14 +6839,69 @@ export class PackCreatorWorkspaceService {
     return { domText, domBytes, stylesText, stylesBytes };
   }
 
+  private findReviewedCapture(
+    workspace: OpenPackWorkspace,
+    capture: PackBrowserCapturePreviewV1,
+    masking: CaptureMasking,
+    geometry: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
+    pairedPayloads: NonNullable<ReturnType<PackCreatorWorkspaceService["splitPairedStructurePayloads"]>>,
+    siteBuildId: string | null | undefined,
+    identityRead: PackCaptureResponseRead | undefined,
+  ): PackEvidenceReceiptV1 | undefined {
+    const provenance = capture.provenance;
+    const context = provenance.kind === "public-web" ? provenance.captureContext : undefined;
+    if (provenance.kind !== "public-web" || !context ||
+        identityRead?.reason === "owner-or-tab-changed" || identityRead?.reason === "route-changed") return;
+    const snapshot = workspace.service.currentSnapshot();
+    const profile = snapshot.brief.requestedCompatibility.renderProfiles
+      .find((item) => item.profileId === capture.profileId);
+    const productBuild = sanitizeSiteBuildId(siteBuildId);
+    const responseIdentity = (tuple: PackCaptureTuple | null | undefined) =>
+      tuple && !captureIdentityTupleReason(tuple) ? [tuple.documentUrl, tuple.documentHash, tuple.resources] : null;
+    const observedIdentity = identityRead?.reason ? null : responseIdentity(identityRead?.tuple);
+    if (!productBuild && !observedIdentity) return;
+    const imageHash = masking.bytes ? sha256(masking.bytes) : capture.sha256;
+    const domHash = sha256(pairedPayloads.domBytes);
+    const stylesHash = sha256(pairedPayloads.stylesBytes);
+    return snapshot.selectedEvidence.find((receipt) => {
+      const prior = receipt.provenance;
+      const priorContext = prior?.kind === "public-web" ? prior.captureContext : undefined;
+      if (receipt.representation !== "screenshot" || receipt.review !== "reviewed" ||
+          receipt.sha256 !== imageHash || receipt.sourceId !== capture.referenceId ||
+          receipt.productBuild !== (productBuild ?? "Product build not recorded.") ||
+          !isDeepStrictEqual(receipt.renderProfile, profile) ||
+          !isDeepStrictEqual(receipt.captureGeometry, geometry) ||
+          receipt.autoMask?.status !== "masked" ||
+          !isDeepStrictEqual(receipt.autoMask.masks, masking.autoMask.masks) ||
+          prior?.kind !== "public-web" || !priorContext || prior.url !== provenance.url ||
+          prior.workspaceId !== provenance.workspaceId || prior.workspaceGeneration !== provenance.workspaceGeneration ||
+          prior.browserId !== provenance.browserId || prior.browserOwnerGeneration !== provenance.browserOwnerGeneration ||
+          prior.navigationGeneration !== provenance.navigationGeneration ||
+          priorContext.referenceId !== context.referenceId || priorContext.surfaceId !== context.surfaceId ||
+          priorContext.targetId !== context.targetId || priorContext.profileId !== context.profileId ||
+          (priorContext.stateId ?? "default") !== (context.stateId ?? "default")) return false;
+      const tuple = snapshot.captureSession?.tuples.find((item) => item.groupId === receipt.groupId);
+      if (tuple?.obsolete || !isDeepStrictEqual(responseIdentity(tuple), observedIdentity)) return false;
+      const group = componentCaptureGroup(snapshot.selectedEvidence, receipt);
+      return Boolean(group && group[1]!.sha256 === domHash && group[2]!.sha256 === stylesHash &&
+        group.every((item) => {
+          const content = workspace.evidenceStore.peek(item);
+          content?.bytes.fill(0);
+          content?.licenseBytes?.fill(0);
+          return Boolean(content);
+        }));
+    });
+  }
+
   private synthesizeDraftEvidence(
     window: ReferenceBrowserWindow,
     capture: PackBrowserCapturePreviewV1,
     masking: CaptureMasking,
-    geometry?: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
-    structure?: PairedComponentStructure | null,
+    geometry: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
+    pairedPayloads: ReturnType<PackCreatorWorkspaceService["splitPairedStructurePayloads"]>,
+    siteBuildId: string | null | undefined,
     identityRead?: PackCaptureResponseRead,
-  ): { evidence: PackEvidenceReviewItemV1; hasPairedPayloads: boolean } {
+  ): PackEvidenceReviewItemV1 {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
     const evidenceId = `evidence-${capture.captureId.slice("capture-".length)}`;
@@ -6816,8 +6909,7 @@ export class PackCreatorWorkspaceService {
     if (capture.provenance.kind === "accepted-pack") {
       throw new Error("An accepted Pack receipt cannot create browser evidence.");
     }
-    const pairedPayloads = this.splitPairedStructurePayloads(structure);
-    const productBuild = sanitizeSiteBuildId(structure?.siteBuildId) ?? "Product build not recorded.";
+    const productBuild = sanitizeSiteBuildId(siteBuildId) ?? "Product build not recorded.";
     const locator = capture.provenance.kind === "public-web"
       ? { kind: "public-url" as const, value: referenceLocatorUrl(capture.provenance.url) }
       : { kind: "opaque" as const, value: `synthetic-fixture:${capture.provenance.fixtureId}` };
@@ -6844,7 +6936,7 @@ export class PackCreatorWorkspaceService {
       supplyPurposes: ["local-review"],
       provenance: capture.provenance,
       autoMask: masking.autoMask,
-      ...(geometry ? { captureGeometry: { ...geometry, pixelRatio: Math.round(geometry.pixelRatio * 10_000) / 10_000 } } : {}),
+      captureGeometry: geometry,
     });
     workspace.evidenceStore.register(receipt, {
       bytes: new Uint8Array(bytes),
@@ -6899,11 +6991,17 @@ export class PackCreatorWorkspaceService {
       workspace.service.currentSnapshot().selectedEvidence.map((item) => item.evidenceId),
     ).find((item) => item.receipt.evidenceId === evidenceId);
     if (!selected) throw new Error("Captured Pack evidence could not be selected.");
-    const pending = this.pendingBrowserCaptures.get(window)?.get(capture.captureId);
+    this.clearAgentCapturePreview(window, capture);
+    return selected;
+  }
+
+  private clearAgentCapturePreview(window: ReferenceBrowserWindow, capture: PackBrowserCapturePreviewV1): void {
+    const previews = this.pendingBrowserCaptures.get(window);
+    const pending = previews?.get(capture.captureId);
     pending?.capture.bytes.fill(0);
-    this.pendingBrowserCaptures.get(window)?.delete(capture.captureId);
+    previews?.delete(capture.captureId);
+    if (previews?.size === 0) this.pendingBrowserCaptures.delete(window);
     capture.bytes.fill(0);
-    return { evidence: selected, hasPairedPayloads: Boolean(pairedPayloads) };
   }
 
 
@@ -11803,16 +11901,18 @@ export class PackCreatorWorkspaceService {
       }
       pending.set(capture.captureId, { binding: effectiveBinding, capture, ...(structure ? { structure } : {}),
         ...(identityRead ? { identityRead } : {}) });
-      for (const [priorCaptureId, prior] of pending) {
-        if (priorCaptureId !== capture.captureId &&
-            prior.binding.workspaceId === effectiveBinding.workspaceId) {
-          void this.markCaptureChoiceStale(
-            window, priorCaptureId, "The capture was replaced.").catch(() => undefined);
-        }
-      }
+      if (!options?.runOwnedWrite) this.markEarlierCaptureChoicesStale(window, capture);
       return { ...capture, bytes: new Uint8Array(capture.bytes) };
     } finally {
       captured.png.fill(0);
+    }
+  }
+
+  private markEarlierCaptureChoicesStale(window: ReferenceBrowserWindow, capture: PackBrowserCapturePreviewV1): void {
+    for (const [priorCaptureId, prior] of this.pendingBrowserCaptures.get(window) ?? []) {
+      if (priorCaptureId !== capture.captureId && prior.binding.workspaceId === capture.binding.workspaceId) {
+        void this.markCaptureChoiceStale(window, priorCaptureId, "The capture was replaced.").catch(() => undefined);
+      }
     }
   }
 
