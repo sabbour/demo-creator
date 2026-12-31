@@ -29,12 +29,8 @@ the host's default build contract without asking the author to restate it.
    `browser_snapshot`. Prefer a stable `selector` shown by that snapshot;
    pass its `frame` when present. A numbered `elementId` is valid only for
    the current snapshot and can change when a render profile resizes the page.
-   Without a region, the tool saves the full-surface image and
-   reports that the structure is missing. Request a separate narrow snapshot
-   only when the paired structure reports a concrete gap. Do not count
-   image-only evidence as a complete same-state measurement. Do not invent a
-   CSS selector from page text. Use a real surface ID from the brief as
-   `surfaceId`; pass a planned page pattern or component ID as `targetId`.
+   Use a real surface ID from the brief as `surfaceId`; pass a planned page
+   pattern or component ID as `targetId`.
    An unlinked target needs an explicit real surface when several surfaces
    exist. The host records the exact target for retry.
    Reuse a successful measurement or evidence ID. After a missing, hidden or
@@ -46,12 +42,13 @@ the host's default build contract without asking the author to restate it.
    image with a bounded read of page structure and styles. For a smaller
    region, pass its `selector` or current `elementId` from `browser_snapshot`.
    If the tool returns `captureGap`, report the reason before taking more
-   evidence. For a structure size limit, select a smaller region. If the page
-   loaded before sharing and build evidence is missing, ask the author to keep
-   sharing on and open the target from another page using the address bar. Do not reload the
-   page or repeat the same capture. Do not count image-only evidence as a
-   complete same-state measurement. Do not invent a
-   CSS selector from page text.
+   evidence. For a structure size limit, select a smaller region. Request a
+   separate narrow snapshot only when the paired structure reports a concrete
+   gap. If the page loaded before sharing and build evidence is missing, ask
+   the author to keep sharing on and open the target from another page using
+   the address bar. Do not reload the page or repeat the same capture. Do not
+   count image-only evidence as a complete same-state measurement. Do not
+   invent a CSS selector from page text.
 4. Batch related files with `pack_workspace_write_many`, the expected revision,
    and `pack_component_write`. Build small reusable components, not one page
    component per pattern, with named props and synthetic example data. Use

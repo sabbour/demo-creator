@@ -1159,36 +1159,6 @@ test("capture element boxes support visible CSS selectors in readable frames", a
       connect: async () => realBrowser,
     });
 
-    test("snapshot selectors are safe direct IDs and a profile change invalidates only the old numbered target", async () => {
-      const browser = await chromium.launch({ headless: true });
-      try {
-        const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
-        await page.route("https://example.test/**", (route) => route.fulfill({
-          contentType: "text/html", body: `<!doctype html><button id="go">Go</button>
-            <button id="tenant-123">Private</button><button id="resource-abc">Private resource</button>
-            <button id="12345678-1234-1234-1234-123456789abc">GUID</button><button>Positional</button>`,
-        }));
-        await page.goto("https://example.test/");
-        const owner = { kind: "pack" as const, id: "safe-selector", generation: 1, packScopeKey: "pack:safe-selector" };
-        const control = new BrowserAgentControl({
-          getTarget: () => ({ browserId, port: 43210 }), getOwnerToken: () => owner,
-          onStateChanged: () => {}, connect: async () => browser,
-        });
-        await control.approvePackOrigin("https://example.test", owner.packScopeKey);
-        await control.share(browserId, true);
-        const snapshot = await control.captureBrowserElementSnapshot(owner);
-        const go = snapshot.elements.find((item) => item.text === "Go")!;
-        assert.equal(go.selector, "#go");
-        assert.equal(snapshot.elements.find((item) => item.text === "Positional")?.selector, undefined);
-        assert.equal(snapshot.elements.filter((item) => item.text.startsWith("Private") || item.text === "GUID")
-          .every((item) => item.selector === undefined), true);
-        const restore = await control.applyCaptureProfile({ profileId: "narrow", width: 400, height: 400, uiScale: 100 });
-        await page.locator("#go").evaluate((element) => element.setAttribute("name", "changed"));
-        await assert.rejects(control.captureElementBox(undefined, go.id), /stale|current browser_snapshot/u);
-        assert.ok((await control.captureElementBox(go.selector)).width > 0);
-        await restore();
-      } finally { await browser.close(); }
-    });
     await control.approvePackOrigin("https://example.test", owner.packScopeKey);
     await control.share(browserId, true);
 
@@ -1197,6 +1167,37 @@ test("capture element boxes support visible CSS selectors in readable frames", a
   } finally {
     await realBrowser.close();
   }
+});
+
+test("snapshot selectors are safe direct IDs and a profile change invalidates only the old numbered target", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html", body: `<!doctype html><button id="go">Go</button>
+        <button id="tenant-123">Private</button><button id="resource-abc">Private resource</button>
+        <button id="12345678-1234-1234-1234-123456789abc">GUID</button><button>Positional</button>`,
+    }));
+    await page.goto("https://example.test/");
+    const owner = { kind: "pack" as const, id: "safe-selector", generation: 1, packScopeKey: "pack:safe-selector" };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }), getOwnerToken: () => owner,
+      onStateChanged: () => {}, connect: async () => browser,
+    });
+    await control.approvePackOrigin("https://example.test", owner.packScopeKey);
+    await control.share(browserId, true);
+    const snapshot = await control.captureBrowserElementSnapshot(owner);
+    const go = snapshot.elements.find((item) => item.text === "Go")!;
+    assert.equal(go.selector, "#go");
+    assert.equal(snapshot.elements.find((item) => item.text === "Positional")?.selector, undefined);
+    assert.equal(snapshot.elements.filter((item) => item.text.startsWith("Private") || item.text === "GUID")
+      .every((item) => item.selector === undefined), true);
+    const restore = await control.applyCaptureProfile({ profileId: "narrow", width: 400, height: 400, uiScale: 100 });
+    await page.locator("#go").evaluate((element) => element.setAttribute("name", "changed"));
+    await assert.rejects(control.captureElementBox(undefined, go.id), /stale|current browser_snapshot/u);
+    assert.ok((await control.captureElementBox(go.selector)).width > 0);
+    await restore();
+  } finally { await browser.close(); }
 });
 
 test("direct browser actions reject stale element IDs instead of reinterpreting them", async () => {

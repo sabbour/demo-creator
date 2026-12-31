@@ -8420,6 +8420,53 @@ test("browser capture with an existing candidate binds a new same-origin referen
   );
 });
 
+test("pack_capture_evidence skips identical target failures before profile work and allows a changed target", async (t) => {
+  const dir = await makeTestDirectory();
+  t.after(() => dir.cleanup());
+  const browserId = randomUUID();
+  let targetState = "missing";
+  let profiles = 0;
+  let boxes = 0;
+  let captures = 0;
+  const harness = createHarness(async () => null, true, async () => {
+    captures++;
+    const png = Uint8Array.from(encodeRgbaPng(20, 20, Buffer.alloc(20 * 20 * 4)));
+    return { ...makeBrowserCapture(browserId, png), pixelWidth: 20, pixelHeight: 20 };
+  }, dir.path, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    () => browserId, {
+      captureTargetState: async () => targetState,
+      applyCaptureProfile: async () => { profiles++; return async () => {}; },
+      captureElementBox: async () => {
+        boxes++;
+        if (targetState === "missing") {
+          throw new Error("The component selector must match exactly one visible region (matched 0 elements).");
+        }
+        return { x: 0, y: 0, width: 1000, height: 700 };
+      },
+    });
+  t.after(() => harness.destroy());
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(created.workspaceId, "source-main", "https://example.test/");
+  const canvas = harness.service.canvasTools(harness.window).find((item) => item.name === "canvas_invoke_action")!;
+  await canvas.handler!({ action: "set-coverage-plan", expectedRevision: created.revision, input: {
+    plan: { schemaVersion: 1, pages: {}, components: [] },
+  } }, { sessionId: "s", toolCallId: "plan", toolName: "canvas_invoke_action", arguments: {} });
+  const tool = harness.service.componentEvidenceTools(harness.window)[0]!;
+  const call = (selector = "#region") => tool.handler!({
+    surfaceId: "overview", selector,
+  }, { sessionId: "s", toolCallId: "capture", toolName: "pack_capture_evidence", arguments: {} }) as Promise<{
+    resultType?: string; textResultForLlm?: string;
+  } | string>;
+  assert.equal((await call() as { resultType: string }).resultType, "failure");
+  assert.equal((await call() as { resultType: string }).resultType, "failure");
+  assert.deepEqual([profiles, boxes, captures], [1, 1, 0]);
+  targetState = "visible";
+  const result = await call();
+  assert.equal(typeof result, "string", JSON.stringify(result));
+  assert.deepEqual([profiles, boxes, captures], [2, 2, 1]);
+  assert.ok(JSON.parse(result as string).evidenceId);
+});
+
 test("pack_capture_evidence keeps a run active when same-origin capture saves a new reference", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   const modelStarted = deferred<void>();
@@ -8491,53 +8538,6 @@ test("pack_capture_evidence keeps a run active when same-origin capture saves a 
     binding: makeBinding(current),
     message: "Capture the overview from this page.",
     modelId: "model-live",
-  });
-
-  test("pack_capture_evidence skips identical target failures before profile work and allows a changed target", async (t) => {
-    const dir = await makeTestDirectory();
-    t.after(() => dir.cleanup());
-    const browserId = randomUUID();
-    let targetState = "missing";
-    let profiles = 0;
-    let boxes = 0;
-    let captures = 0;
-    const harness = createHarness(async () => null, true, async () => {
-      captures++;
-      const png = Uint8Array.from(encodeRgbaPng(20, 20, Buffer.alloc(20 * 20 * 4)));
-      return { ...makeBrowserCapture(browserId, png), pixelWidth: 20, pixelHeight: 20 };
-    }, dir.path, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-      () => browserId, {
-        captureTargetState: async () => targetState,
-        applyCaptureProfile: async () => { profiles++; return async () => {}; },
-        captureElementBox: async () => {
-          boxes++;
-          if (targetState === "missing") {
-            throw new Error("The component selector must match exactly one visible region (matched 0 elements).");
-          }
-          return { x: 0, y: 0, width: 1000, height: 700 };
-        },
-      });
-    t.after(() => harness.destroy());
-    const created = harness.service.create(harness.window, makeBrief());
-    await harness.store.saveReference(created.workspaceId, "source-main", "https://example.test/");
-    const canvas = harness.service.canvasTools(harness.window).find((item) => item.name === "canvas_invoke_action")!;
-    await canvas.handler!({ action: "set-coverage-plan", expectedRevision: created.revision, input: {
-      plan: { schemaVersion: 1, pages: {}, components: [] },
-    } }, { sessionId: "s", toolCallId: "plan", toolName: "canvas_invoke_action", arguments: {} });
-    const tool = harness.service.componentEvidenceTools(harness.window)[0]!;
-    const call = (selector = "#region") => tool.handler!({
-      surfaceId: "overview", selector,
-    }, { sessionId: "s", toolCallId: "capture", toolName: "pack_capture_evidence", arguments: {} }) as Promise<{
-      resultType?: string; textResultForLlm?: string;
-    } | string>;
-    assert.equal((await call() as { resultType: string }).resultType, "failure");
-    assert.equal((await call() as { resultType: string }).resultType, "failure");
-    assert.deepEqual([profiles, boxes, captures], [1, 1, 0]);
-    targetState = "visible";
-    const result = await call();
-    assert.equal(typeof result, "string", JSON.stringify(result));
-    assert.deepEqual([profiles, boxes, captures], [2, 2, 1]);
-    assert.ok(JSON.parse(result as string).evidenceId);
   });
 
   test("Pack workspace admits steering once and rejects stale owner or request", async () => {
