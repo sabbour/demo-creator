@@ -1162,8 +1162,10 @@ test("Component Pack editor puts pending groups first and only loads images for 
       fixture.renderComponentPackEditor(document.querySelector<HTMLElement>("#host")!, snapshot, {
         onDraftChat() {}, onOpenBrowser() {}, async onPreview() {}, async onRetryPreview() {},
         async loadEvidence(evidenceId) {
-          if (evidenceId === "dom") return { mimeType: "application/json", bytes: new TextEncoder().encode('{"nodes":[{"text":"Example"}]}') };
-          if (evidenceId === "styles") return { mimeType: "application/json", bytes: new TextEncoder().encode('{"styles":[]}') };
+          if (evidenceId === "dom") return { mimeType: "application/json", bytes: new TextEncoder().encode(
+            '{"projection":"viewport-layout","nodes":[{"tag":"body","text":""},{"tag":"nav","text":""}]}') };
+          if (evidenceId === "styles") return { mimeType: "application/json", bytes: new TextEncoder().encode(
+            '{"projection":"viewport-layout","styles":[{"display":"block"}]}') };
           return { mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) };
         },
         async onReviewEvidence(id, decision, textReviewed) { decisions.push([id, decision, textReviewed]); },
@@ -1184,6 +1186,7 @@ test("Component Pack editor puts pending groups first and only loads images for 
     assert.equal(result.pending, 1);
     assert.match(result.first, /Needs review/u);
     assert.match(result.first, /page structure and styles.*screenshot passed automatic masking/u);
+    assert.match(result.first, /Captured page layout and styles.*Navigation.*2 layout boxes/u);
     assert.equal(result.history, 0);
     assert.match(result.next, /Review pending captures/u);
     assert.equal(result.focus, true);

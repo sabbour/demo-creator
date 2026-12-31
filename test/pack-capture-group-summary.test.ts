@@ -31,3 +31,19 @@ test("capture group summary returns failure for invalid or incomplete JSON", () 
   assert.deepEqual(summarizePackCaptureGroup("{", '{"styles":[]}'), { ok: false });
   assert.deepEqual(summarizePackCaptureGroup('{"nodes":[]}', "{}"), { ok: false });
 });
+
+test("viewport layout review names regions without treating them as page text", () => {
+  const dom = JSON.stringify({ projection: "viewport-layout", nodes: [
+    { tag: "body", text: "" },
+    { tag: "div", attributes: { role: "navigation" }, text: "Private field" },
+    { tag: "h1", text: "" },
+    { tag: "h2", text: "" },
+  ] });
+  const result = summarizePackCaptureGroup(dom, '{"projection":"viewport-layout","styles":[{}]}');
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.summary.viewportRegions, ["Page", "Navigation", "Heading"]);
+  assert.deepEqual(result.summary.texts, []);
+  assert.equal(result.summary.elementCount, 4);
+  assert.deepEqual(summarizePackCaptureGroup(dom, '{"styles":[{}]}'), { ok: false });
+});

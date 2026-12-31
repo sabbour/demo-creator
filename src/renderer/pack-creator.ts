@@ -6307,10 +6307,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
             capturePreview.domPreview,
             capturePreview.stylesPreview,
           );
-          capture.append(node("h4", "Captured page text and styles"));
+          const regions = summary.ok ? summary.summary.viewportRegions : undefined;
+          capture.append(node("h4", !summary.ok ? "Capture details"
+            : regions ? "Captured page layout and styles" : "Captured page text and styles"));
           if (summary.ok) {
             const list = node("ul");
-            for (const text of summary.summary.texts) list.append(node("li", text));
+            for (const text of regions ?? summary.summary.texts) list.append(node("li", text));
             if (summary.summary.additionalTextCount > 0) {
               list.append(node(
                 "li",
@@ -6319,7 +6321,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
             }
             capture.append(list);
             const counts = [
-              `${summary.summary.elementCount} elements`,
+              `${summary.summary.elementCount} ${regions ? "layout boxes" : "elements"}`,
               `${summary.summary.styleSetCount} style sets`,
             ];
             if (summary.summary.replacedValueCount > 0) {
@@ -6330,7 +6332,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
             capture.append(node("p", counts.join(" · ")));
             captureGroupTextReviewed = true;
           } else {
-            capture.append(node("p", "The captured page text cannot be shown."));
+            capture.append(node("p", "Demo Creator could not read the capture details."));
           }
         }
         capture.append(node(

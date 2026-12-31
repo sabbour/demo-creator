@@ -40,6 +40,7 @@ import {
 import type { BrowserAgentTarget } from "./browser-session.js";
 import {
   capturePairedComponentSnapshot,
+  type PairedComponentTarget,
   componentCaptureToolDefinitions,
   captureComponentState,
   componentCaptureToolNames,
@@ -9809,7 +9810,7 @@ export class BrowserAgentControl {
   }
 
   async capturePairedComponentStructure<T>(
-    target: { selector?: string; elementId?: string; frame?: string },
+    target: PairedComponentTarget,
     operation: () => Promise<T>,
     readTimeoutMs?: number,
   ): Promise<{
