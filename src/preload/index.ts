@@ -492,6 +492,7 @@ const api: DesktopApi = {
   useAutomaticVideoTools: (choice) => ipcRenderer.invoke(videoToolsChannels.automatic, choice),
   browseVideoTools: () => ipcRenderer.invoke(videoToolsChannels.browse),
   openVideoToolsDownloadGuide: () => ipcRenderer.invoke(videoToolsChannels.guide),
+  reserveDemoVideo: () => ipcRenderer.invoke(demoVideoChannels.reserve),
   startDemoVideo: (request) => ipcRenderer.invoke(demoVideoChannels.start, request),
   generateDemoVideoSpeech: (id) => ipcRenderer.invoke(demoVideoChannels.speech, id),
   selectDemoVideo: (selection) => ipcRenderer.invoke(demoVideoChannels.select, selection),

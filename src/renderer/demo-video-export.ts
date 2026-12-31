@@ -3,7 +3,8 @@ import type { DemoManifest } from "../shared/demo-actions.js";
 import { demoActionMapping } from "../shared/demo-actions.js";
 import type { PrototypeStageHost, PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { rehearsalSteps } from "./demo-rehearsal.js";
-import { demoVideoAutoChoice, type DemoVideoClip, type DemoVideoJob, type DemoVideoProgress } from "../shared/demo-video-export.js";
+import { demoVideoAutoChoice, type DemoVideoApi, type DemoVideoClip, type DemoVideoJob,
+  type DemoVideoProgress, type DemoVideoStart } from "../shared/demo-video-export.js";
 
 export const demoVideoFps = 30;
 export const demoVideoWidth = 1280;
@@ -13,6 +14,25 @@ export type VideoStage = Pick<PrototypeStageHost, "ready" | "dispatch" | "close"
   clock(frame: number): Promise<void>;
 };
 export type VideoChoices = { cueId: string; actionId: string; wordIndex: number }[];
+
+export async function beginDemoVideo(
+  api: DemoVideoApi,
+  request: Omit<DemoVideoStart, "reservationId">,
+  signal: AbortSignal,
+): Promise<DemoVideoJob | null> {
+  const reservationId = await api.reserveDemoVideo();
+  const cancel = () => { void api.cancelDemoVideo(reservationId).catch(() => undefined); };
+  if (signal.aborted) { cancel(); return null; }
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const job = await api.startDemoVideo({ ...request, reservationId });
+    if (!signal.aborted) return job;
+    if (job) await api.cancelDemoVideo(job.jobId).catch(() => undefined);
+    return null;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
 
 export function videoChoices(job: DemoVideoJob, clips: DemoVideoClip[]): VideoChoices {
   return job.cues.flatMap((cue) => {
