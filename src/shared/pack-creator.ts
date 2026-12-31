@@ -121,6 +121,9 @@ export const packComponentFidelityResultSchemaV1 = z.strictObject({
     width: z.number().int().nonnegative().nullable(),
     height: z.number().int().nonnegative().nullable(),
   }),
+  unmaskedShare: z.number().min(0).max(1).optional(),
+  textExcludedPixels: z.number().int().nonnegative().optional(),
+  textCoversUnmaskedPixels: z.boolean().optional(),
   textDifferences: z.array(z.strictObject({
     text: z.string().max(4096),
     property: z.enum(["missing", "extra", "font-family", "font-size", "font-weight", "color", "line-height", "position"]),

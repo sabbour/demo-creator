@@ -58,7 +58,7 @@ export function previewTextRunsScript(origin: { x: number; y: number }): string 
       const top = Math.min(...rects.map((rect) => rect.top));
       const style = getComputedStyle(parent);
       runs.push({
-        text: text.slice(0, 400),
+        text: text.slice(0, 401),
         box: {
           x: left - ${origin.x}, y: top - ${origin.y},
           width: Math.max(...rects.map((rect) => rect.right)) - left,
@@ -75,11 +75,11 @@ export function previewTextRunsScript(origin: { x: number; y: number }): string 
   })()`;
 }
 
-function parsePreviewTextRuns(value: unknown): PreviewTextRun[] {
+function parsePreviewTextRuns(value: unknown): { runs: PreviewTextRun[]; complete: boolean } {
   if (!Array.isArray(value)) throw new PackPreviewRendererHostError("The isolated Pack preview returned invalid text runs.");
   const text = (item: unknown, max: number) => typeof item === "string" ? item.slice(0, max) : "";
   const number = (item: unknown) => typeof item === "number" && Number.isFinite(item) ? item : 0;
-  return value.slice(0, 400).map((run: { text?: unknown; box?: Record<string, unknown>; style?: Record<string, unknown> }) => ({
+  const runs = value.slice(0, 400).map((run: { text?: unknown; box?: Record<string, unknown>; style?: Record<string, unknown> }) => ({
     text: text(run?.text, 400),
     box: { x: number(run?.box?.x), y: number(run?.box?.y), width: number(run?.box?.width), height: number(run?.box?.height) },
     style: {
@@ -88,6 +88,8 @@ function parsePreviewTextRuns(value: unknown): PreviewTextRun[] {
       lineHeight: text(run?.style?.lineHeight, 40),
     },
   }));
+  return { runs, complete: value.length < 400 && value.every((run) =>
+    typeof run?.text === "string" && run.text.length <= 400) };
 }
 
 export const packPreviewScheme = "pack-preview";
@@ -682,6 +684,7 @@ export class PackPreviewRendererHost {
     pixelRatio: number;
     structure?: Record<string, unknown>;
     textRuns?: PreviewTextRun[];
+    textScanComplete?: boolean;
   }> {
     const binding = packPreviewBindingSchemaV1.parse(bindingValue);
     const active = this.active;
@@ -816,10 +819,12 @@ export class PackPreviewRendererHost {
         throw new PackPreviewRendererHostError("The isolated Pack preview returned an invalid structure.");
       }
       const origin = target.frameBox ? { x: target.frameBox.x, y: target.frameBox.y } : { x: 0, y: 0 };
-      const textRuns = target.textRuns
+      const text = target.textRuns
         ? parsePreviewTextRuns(await execute(previewTextRunsScript(origin)))
         : undefined;
-      return { png, pixelRatio, ...(structure ? { structure } : {}), ...(textRuns ? { textRuns } : {}) };
+      return { png, pixelRatio, ...(structure ? { structure } : {}), ...(text ? {
+        textRuns: text.runs, textScanComplete: text.complete,
+      } : {}) };
     } finally {
       try {
         if (framed && this.active === active && !active.closed) {

@@ -223,13 +223,30 @@ test("the source text scan and the preview text runs agree on the same menu, and
 });
 
 test("text boxes map to capture pixels with the same scale and crop as masks", () => {
-  const content = { texts: [{ text: "Create", masked: false, box: { x: 5, y: 3, width: 20, height: 10 } }], icons: [] };
+  const content = { texts: [
+    { text: "Create", masked: false, box: { x: 5, y: 3, width: 20, height: 10 } },
+    { text: "Secret", masked: true, box: { x: 0, y: 0, width: 100, height: 100 } },
+  ], icons: [] };
   assert.deepEqual(
     captureTextBoxes(content, { pixelRatio: 2, crop: { x: 21, y: 41 }, element: { x: 10.5, y: 20.25 } }),
     [{ x: 10, y: 5.5, width: 40, height: 20 }],
   );
   assert.deepEqual(captureTextBoxes(content, { pixelRatio: 1.25, crop: null }), [{ x: 6.25, y: 3.75, width: 25, height: 12.5 }]);
   assert.equal(captureTextBoxes(content, { pixelRatio: 1, crop: { x: 0, y: 0 } }), null, "an old crop has no element origin");
+});
+
+test("source text scans mark capped runs and long text as incomplete", () => {
+  const region = { x: 0, y: 0, width: 100, height: 100 };
+  const scan = (texts: string[]): CaptureMaskScan => ({
+    address: "", viewport: { width: 100, height: 100 }, scroll: { x: 0, y: 0 }, framesChecked: 1, failure: null,
+    candidates: texts.map((text) => ({
+      kind: "text", text, rects: [{ x: 1, y: 1, width: 1, height: 1 }], accountContext: false, bannerControl: false,
+    })),
+  });
+  assert.equal(capturedContentFromScan(scan([]), region, [])?.textScanComplete, true);
+  assert.equal(capturedContentFromScan(scan(["Heading"]), region, [])?.textScanComplete, true);
+  assert.equal(capturedContentFromScan(scan(["x".repeat(401)]), region, [])?.textScanComplete, false);
+  assert.equal(capturedContentFromScan(scan(Array.from({ length: 400 }, () => "Heading")), region, [])?.textScanComplete, false);
 });
 
 test("captures stay pending when a visible frame cannot be read", async () => {

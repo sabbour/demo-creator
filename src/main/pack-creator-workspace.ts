@@ -1621,7 +1621,7 @@ export interface PackCreatorWorkspaceOptions {
       structure?: boolean;
       textRuns?: boolean;
     },
-  ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown>; textRuns?: TextRun[] }>;
+  ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown>; textRuns?: TextRun[]; textScanComplete?: boolean }>;
   /** Shows a hover, focus, or open state on one element while the operation runs, then restores it. */
   withComponentState?<T>(
     window: ReferenceBrowserWindow,
@@ -6095,7 +6095,7 @@ export class PackCreatorWorkspaceService {
       }
       const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, previewBinding);
       const previewPng = aligned.preview;
-      const text = this.textCheckInputs(receipt, aligned.textRuns);
+      const text = this.textCheckInputs(receipt, aligned.textRuns, aligned.textScanComplete);
       const comparison = withTextCheck(compareComponentPngs(aligned.source, previewPng, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
         ...(text ? { textBoxes: text.boxes } : {}),
@@ -6220,7 +6220,7 @@ export class PackCreatorWorkspaceService {
       const preview = aligned.preview;
       const actualStructure = aligned.structure ??
         await this.options.capturePreviewStructure(window, binding);
-      const text = this.textCheckInputs(receipt, aligned.textRuns);
+      const text = this.textCheckInputs(receipt, aligned.textRuns, aligned.textScanComplete);
       const pixels = withTextCheck(compareComponentPngs(aligned.source, preview, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
         ...(text ? { textBoxes: text.boxes } : {}),
@@ -6325,7 +6325,8 @@ export class PackCreatorWorkspaceService {
     binding: PackPreviewBindingV1,
     structure = false,
     fullViewport = false,
-  ): Promise<{ source: Uint8Array; preview: Uint8Array; structure?: Record<string, unknown>; textRuns?: TextRun[] }> {
+  ): Promise<{ source: Uint8Array; preview: Uint8Array; structure?: Record<string, unknown>; textRuns?: TextRun[];
+    textScanComplete?: boolean }> {
     const geometry = receipt.captureGeometry;
     if (!geometry || !this.options.capturePreviewAt) {
       return { source: sourceBytes, preview: await this.options.capturePreview!(window, binding) };
@@ -6358,6 +6359,7 @@ export class PackCreatorWorkspaceService {
           pixelRatio: geometry.pixelRatio,
           frame: true,
           structure,
+          textRuns: true,
         }
       : {
           cssWidth: geometry.cssWidth,
@@ -6386,12 +6388,23 @@ export class PackCreatorWorkspaceService {
           width: visible.width * scale,
           height: visible.height * scale,
         });
+        if (shot.textRuns) {
+          shot.textRuns = shot.textRuns.flatMap((run) => {
+            const left = Math.max(run.box.x, visible.x), top = Math.max(run.box.y, visible.y);
+            const right = Math.min(run.box.x + run.box.width, visible.x + visible.width);
+            const bottom = Math.min(run.box.y + run.box.height, visible.y + visible.height);
+            return right > left && bottom > top ? [{
+              ...run, box: { x: left - visible.x, y: top - visible.y, width: right - left, height: bottom - top },
+            }] : [];
+          });
+        }
       }
     }
     return {
       ...alignPngPair(sourceBytes, previewPng, geometry.pixelRatio / shot.pixelRatio),
       ...(shot.structure ? { structure: shot.structure } : {}),
       ...(shot.textRuns ? { textRuns: shot.textRuns } : {}),
+      ...(shot.textScanComplete !== undefined ? { textScanComplete: shot.textScanComplete } : {}),
     };
   }
 
@@ -6622,18 +6635,28 @@ export class PackCreatorWorkspaceService {
    * The captured text boxes in image pixels and the text runs to check (PACK-51). Null when the
    * capture's text is not available in this app session or the preview did not report its text.
    */
-  private textCheckInputs(receipt: PackEvidenceReceiptV1, previewRuns: TextRun[] | undefined) {
+  private textCheckInputs(
+    receipt: PackEvidenceReceiptV1, previewRuns: TextRun[] | undefined, previewScanComplete?: boolean,
+  ) {
     const content = this.capturedContent.get(receipt.evidenceId);
     const geometry = receipt.captureGeometry;
     if (!content || !geometry || !previewRuns) return null;
     const boxes = captureTextBoxes(content, geometry);
     if (!boxes) return null;
+    const sourceRuns = content.texts.filter((item) => !item.masked && item.text.trim());
+    const completeStyle = (style: TextRun["style"]) => Boolean(style &&
+      style.fontFamily && style.fontSize && style.fontWeight && style.color && style.lineHeight);
+    const differences = compareTextRuns(
+      content.texts.map((item) => ({ text: item.text, box: item.box, style: item.style, masked: item.masked })),
+      previewRuns,
+    ).filter((item) => (item.property !== "missing" || previewScanComplete !== false) &&
+      (item.property !== "extra" || content.textScanComplete !== false));
     return {
       boxes,
-      differences: compareTextRuns(
-        content.texts.map((item) => ({ text: item.text, box: item.box, style: item.style, masked: item.masked })),
-        previewRuns,
-      ),
+      complete: content.textScanComplete === true && previewScanComplete === true &&
+        sourceRuns.length > 0 && sourceRuns.every((item) => completeStyle(item.style)) &&
+        previewRuns.every((item) => completeStyle(item.style)),
+      differences,
     };
   }
 

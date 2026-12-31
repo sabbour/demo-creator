@@ -126,6 +126,7 @@ import { captureIdentityDigest, captureIdentityGroupsMatch, captureIdentitySelec
   packCaptureIdentityMessage, type PackCaptureTuple, type PackCaptureSession, type PackCaptureResponseReason } from "../shared/pack-capture-identity.js";
 import {
   isPackPatternTextPositionDifference,
+  packComponentTextOnlyEvidenceV1,
   packConsumerCheckCheckerVersion,
   packFidelityPolicyDefaultsV1,
   packFidelityPolicyV1,
@@ -805,6 +806,7 @@ function currentFidelityEvidencePaths(
       ? value.differingPixels === result.differingPixels &&
         value.comparedPixels === result.comparedPixels &&
         value.maskedPixelRatio === result.maskedPixelRatio &&
+        (result.textCoversUnmaskedPixels === undefined || value.textCoversUnmaskedPixels === result.textCoversUnmaskedPixels) &&
         (!result.textDifferences || same(value.textDifferences ?? [], result.textDifferences))
       : same(value.structureDifferences, result.structureDifferences);
   };
@@ -932,23 +934,32 @@ function retainedFidelityResults<T extends PackComponentFidelityResultV1 | PackP
 function componentFidelityStatus(
   strictVisual: boolean,
   result: Pick<PackComponentFidelityResultV1,
-    "status" | "differingPixelRatio" | "dimensionDelta" | "textDifferences">,
+    "status" | "differingPixelRatio" | "dimensionDelta" | "textDifferences" | "comparedPixels" |
+    "differingPixels" | "maskedPixelRatio" | "unmaskedShare" | "textExcludedPixels" | "textCoversUnmaskedPixels">,
 ): PackComponentFidelityResultV1["status"] {
+  const textOnly = packComponentTextOnlyEvidenceV1(result);
+  const differences = result.textDifferences ?? [];
+  if (result.status === "differences-found" && result.differingPixelRatio === null && differences.length &&
+      (strictVisual || differences.some((item) => item.property !== "position"))) {
+    return "differences-found";
+  }
   if (result.status === "differences-found" &&
-      (result.differingPixelRatio ?? 0) <=
-        packFidelityPolicyDefaultsV1.maxDifferingPixelRatio &&
+      (result.differingPixelRatio === null || result.differingPixelRatio <=
+        packFidelityPolicyDefaultsV1.maxDifferingPixelRatio) &&
       (result.textDifferences ?? []).length === 0) {
     return "evidence-missing";
   }
   if (result.status === "differences-found" && !result.textDifferences &&
-      (result.differingPixelRatio ?? 0) > packFidelityPolicyDefaultsV1.maxDifferingPixelRatio) {
+      result.differingPixelRatio !== null &&
+      result.differingPixelRatio > packFidelityPolicyDefaultsV1.maxDifferingPixelRatio) {
     return "evidence-missing";
   }
   return packVisualFidelityOutcomeV1({
     strictVisual,
-    evidenceMissing: result.status === "evidence-missing",
+    evidenceMissing: result.status === "evidence-missing" && !(textOnly && result.textDifferences?.length),
     differingPixelRatio: result.differingPixelRatio,
     dimensionDelta: result.dimensionDelta,
+    textOnlyEvidence: textOnly,
     hasBlockingFailure: (result.textDifferences ?? []).some((item) => item.property !== "position"),
     hasPositionOrSizeDifference:
       (result.textDifferences ?? []).some((item) => item.property === "position"),
@@ -1786,7 +1797,8 @@ export class PackCreatorService {
     const policy = packFidelityPolicyV1(strictVisual);
     const fidelity = (this.snapshot.fidelity ?? []).map((result) => {
       const current = result.inputKey === componentFidelityInputKey(this.snapshot, result);
-      const complete = result.differingPixelRatio !== null &&
+      const complete = (result.differingPixelRatio !== null || packComponentTextOnlyEvidenceV1(result) ||
+        result.status === "differences-found" && Boolean(result.textDifferences?.length)) &&
         result.dimensionDelta.width !== null && result.dimensionDelta.height !== null;
       let textDifferences = result.textDifferences;
       if (current && complete && !textDifferences && result.status === "differences-found") {
@@ -2610,6 +2622,8 @@ export class PackCreatorService {
       const canReuseFidelity = priorFidelity?.status === "passing" &&
         sameValidationInputHashes(priorFidelity.inputHashes, inputHashes) &&
         retainedFidelity.length === (this.snapshot.fidelity?.length ?? 0) &&
+        retainedFidelity.every((result) => result.status !== "matched" || result.differingPixelRatio !== null ||
+          packComponentTextOnlyEvidenceV1(result) && !result.textDifferences?.length) &&
         retainedPatternFidelity.length === (this.snapshot.patternFidelity?.length ?? 0) &&
         priorFidelity.evidencePaths.length === reusableFidelityEvidencePaths.size &&
         priorFidelity.evidencePaths.every((path) => reusableFidelityEvidencePaths.has(path));
@@ -2859,7 +2873,13 @@ export class PackCreatorService {
       status: input.comparison.status,
       differingPixelRatio: input.comparison.differingPixelRatio,
       dimensionDelta: input.comparison.dimensionDelta,
-      textDifferences: input.comparison.textDifferences ?? [],
+      comparedPixels: input.comparison.comparedPixels,
+      differingPixels: input.comparison.differingPixels,
+      maskedPixelRatio: input.comparison.maskedPixelRatio,
+      unmaskedShare: input.comparison.unmaskedShare,
+      textExcludedPixels: input.comparison.textExcludedPixels,
+      textCoversUnmaskedPixels: input.comparison.textCoversUnmaskedPixels,
+      textDifferences: input.comparison.textDifferences,
     });
 
     const currentResults = (this.snapshot.fidelity ?? []).filter((entry) =>
@@ -2944,6 +2964,8 @@ export class PackCreatorService {
         dimensionDelta: input.comparison.dimensionDelta,
         ...(input.comparison.unmaskedShare !== undefined ? { unmaskedShare: input.comparison.unmaskedShare } : {}),
         ...(input.comparison.countedShare !== undefined ? { countedShare: input.comparison.countedShare } : {}),
+        ...(input.comparison.textExcludedPixels !== undefined ? { textExcludedPixels: input.comparison.textExcludedPixels } : {}),
+        ...(input.comparison.textCoversUnmaskedPixels !== undefined ? { textCoversUnmaskedPixels: input.comparison.textCoversUnmaskedPixels } : {}),
         ...(input.comparison.textDifferences ? { textDifferences: input.comparison.textDifferences } : {}),
       }),
     ];
@@ -3002,14 +3024,20 @@ export class PackCreatorService {
       comparedPixels: input.comparison.comparedPixels,
       maskedPixelRatio: input.comparison.maskedPixelRatio,
       dimensionDelta: input.comparison.dimensionDelta,
-      textDifferences: input.comparison.textDifferences ?? [],
+      ...(input.comparison.unmaskedShare !== undefined ? { unmaskedShare: input.comparison.unmaskedShare } : {}),
+      ...(input.comparison.textExcludedPixels !== undefined ? { textExcludedPixels: input.comparison.textExcludedPixels } : {}),
+      ...(input.comparison.textCoversUnmaskedPixels !== undefined ? { textCoversUnmaskedPixels: input.comparison.textCoversUnmaskedPixels } : {}),
+      ...(input.comparison.textDifferences ? { textDifferences: input.comparison.textDifferences } : {}),
       fidelityPolicy,
       evidencePaths: ownPaths,
       reason: resultStatus === "warning"
         ? input.comparison.gap ?? "The visual comparison exceeds the strict visual limit."
-        : input.comparison.gap ?? (resultStatus === "differences-found"
-        ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
-        : null),
+        : resultStatus === "evidence-missing" && input.comparison.status !== "evidence-missing"
+          ? "Run a current comparison for this component."
+          : input.comparison.gap ?? (resultStatus === "differences-found"
+            ? input.comparison.differingPixelRatio === null ? "The text check found differences."
+              : `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
+            : resultStatus === "evidence-missing" ? "Run a current comparison for this component." : null),
       comparedAt: new Date().toISOString(),
       inputKey: componentFidelityInputKey(this.snapshot, input),
     };
@@ -3371,6 +3399,10 @@ export class PackCreatorService {
         blockers.push("Complete the Component Pack coverage checklist before library acceptance.");
       }
     }
+    if (this.snapshot.fidelity?.some((result) => result.status === "matched" && result.differingPixelRatio === null &&
+        (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length))) {
+      blockers.push("Run a complete text check that covers every unmasked pixel before library acceptance.");
+    }
     let packageContentHash: string | null = null;
     if (!candidate || !this.draftPackage) {
       blockers.push("A materialized Pack candidate is required.");
@@ -3443,6 +3475,11 @@ export class PackCreatorService {
       const coverage = componentPackCoverage(this.snapshot);
       const gaps = [...coverage.blockers, ...coverage.fidelityMissing, ...coverage.residualGaps];
       if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
+    }
+    if (this.snapshot.fidelity?.some((result) => result.status === "matched" && result.differingPixelRatio === null &&
+        (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length))) {
+      throw new PackCreatorError("required-evidence",
+        "Run a complete text check that covers every unmasked pixel before library acceptance.");
     }
     if (!this.dependencies.library) {
       throw new PackCreatorError("persistence-failure", "The local Pack library is not available in this app build.");

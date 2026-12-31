@@ -117,6 +117,23 @@ export function packFidelityPolicyV1(
   };
 }
 
+export function packComponentTextOnlyEvidenceV1(input: {
+  differingPixelRatio: number | null;
+  comparedPixels: number;
+  differingPixels: number;
+  maskedPixelRatio: number | null;
+  unmaskedShare?: number | undefined;
+  textExcludedPixels?: number | undefined;
+  textCoversUnmaskedPixels?: boolean | undefined;
+  textDifferences?: readonly unknown[] | undefined;
+}): boolean {
+  return input.differingPixelRatio === null && input.comparedPixels === 0 && input.differingPixels === 0 &&
+    input.maskedPixelRatio !== null && input.maskedPixelRatio < 1 &&
+    input.unmaskedShare !== undefined && input.unmaskedShare > 0 &&
+    input.textExcludedPixels !== undefined && input.textExcludedPixels > 0 &&
+    input.textCoversUnmaskedPixels === true && Array.isArray(input.textDifferences);
+}
+
 export function packVisualFidelityOutcomeV1(input: {
   strictVisual: boolean;
   evidenceMissing: boolean;
@@ -124,14 +141,16 @@ export function packVisualFidelityOutcomeV1(input: {
   dimensionDelta: { width: number | null; height: number | null };
   hasBlockingFailure: boolean;
   hasPositionOrSizeDifference?: boolean;
+  textOnlyEvidence?: boolean;
 }): "matched" | "warning" | "differences-found" | "evidence-missing" {
-  if (input.evidenceMissing || input.differingPixelRatio === null ||
+  if (input.evidenceMissing || (input.differingPixelRatio === null && !input.textOnlyEvidence) ||
       input.dimensionDelta.width === null || input.dimensionDelta.height === null ||
       input.dimensionDelta.width > 0 || input.dimensionDelta.height > 0) {
     return "evidence-missing";
   }
   if (input.hasBlockingFailure) return "differences-found";
   const pixelOverLimit =
+    input.differingPixelRatio !== null &&
     input.differingPixelRatio > packFidelityPolicyDefaultsV1.maxDifferingPixelRatio;
   if (!pixelOverLimit && !input.hasPositionOrSizeDifference) return "matched";
   return input.strictVisual ? "differences-found" : "warning";

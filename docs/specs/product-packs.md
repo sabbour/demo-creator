@@ -1108,7 +1108,13 @@ rules when it reuses a saved result.
   text boxes leave that share unchanged. If masks hide the state or
   cover the whole capture, record an evidence gap instead of a pass.
   If no pixels remain to compare, report no pixel score rather than a
-  0% difference.
+  0% difference. Text can establish a match only when a complete source and
+  preview text check covers every unmasked pixel and finds no differences.
+  Require at least one unmasked source text run and its computed styles.
+  An empty preview scan is valid and reports source text as missing; an
+  unavailable or truncated scan, an empty source scan, or missing styles
+  cannot establish a match. Save the text coverage with the comparison and
+  recheck it before reuse or library acceptance.
 - **Text:** Render the captured text and icons through the component's
   capture fixture. For each visible, unmasked text run, require the same
   text and exact matches for computed font family, size, weight, color,
