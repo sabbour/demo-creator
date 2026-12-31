@@ -420,17 +420,21 @@ export async function capturePairedComponentSnapshot<T>(input: {
   observe: NonNullable<ComponentCaptureToolOptions["captureObservation"]>;
   capture: () => Promise<T>;
   frameOptions?: CaptureFrameOptions;
+  readTimeoutMs?: number;
 }): Promise<{ capture: T; structure: PairedComponentStructure }> {
   let before: ComponentCaptureObservation | null = null;
   let beforeBuildId: string | null = null;
   let raw: string | null = null;
   let readGap: string | null = null;
+  let deadline = Date.now() + (input.readTimeoutMs ?? captureReadTimeoutMs);
+  const read = <R>(operation: () => Promise<R>) =>
+    boundedCaptureOperation(operation(), Math.max(1, deadline - Date.now()), "paired capture read");
   try {
-    before = await input.observe(input.page, input.target);
-    beforeBuildId = await readSiteBuildId(input.page);
+    before = await read(() => input.observe(input.page, input.target));
+    beforeBuildId = await read(() => readSiteBuildId(input.page));
     const selector = before?.selector ?? input.target.selector;
     if (!selector) throw new Error("The selected browser region is no longer available.");
-    raw = await captureComponentSnapshot(input.page, selector, "component", input.frameOptions, true);
+    raw = await read(() => captureComponentSnapshot(input.page, selector, "component", input.frameOptions, true));
   } catch (error) {
     readGap = error instanceof Error ? error.message : String(error);
   }
@@ -438,10 +442,11 @@ export async function capturePairedComponentSnapshot<T>(input: {
   const capture = await input.capture();
   let after: ComponentCaptureObservation | null = null;
   let afterBuildId: string | null = null;
+  deadline = Date.now() + (input.readTimeoutMs ?? captureReadTimeoutMs);
   try {
     if (before) {
-      after = await input.observe(input.page, input.target);
-      afterBuildId = await readSiteBuildId(input.page);
+      after = await read(() => input.observe(input.page, input.target));
+      afterBuildId = await read(() => readSiteBuildId(input.page));
     }
   } catch (error) {
     readGap ??= error instanceof Error ? error.message : String(error);
@@ -457,7 +462,9 @@ export async function capturePairedComponentSnapshot<T>(input: {
     };
   }
   if (readGap || !raw) {
-    return { capture, structure: { status: "gap", gap: readGap ?? "The structural read failed." } };
+    return { capture, structure: {
+      status: "gap", siteBuildId: beforeBuildId, gap: readGap ?? "The structural read failed.",
+    } };
   }
 
   const complete = JSON.parse(compactComponentCaptureStructure(raw)) as Record<string, unknown>;

@@ -60,9 +60,9 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
   try {
     const page = await browser.newPage();
     const observer = new PackCaptureResponses();
-    observer.observe(page);
+    assert.equal(await observer.observe(page), true);
     await page.goto(`${origin}/first?private=1`);
-    const first = await observer.snapshot(page, "group-one", page.url());
+    const first = await observer.bind(page)("group-one", page.url());
     assert.ok(first);
     assert.equal(first.documentUrl, `${origin}/first`);
     assert.equal(first.documentHash, hash(html));
@@ -70,13 +70,21 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
       { url: `${origin}/app.js`, hash: hash(script) },
       { url: `${origin}/style.css`, hash: hash(style) },
     ]);
+    const beforeRoute = observer.bind(page);
+    await page.evaluate(() => {
+      history.pushState({}, "", "/temporary");
+      history.pushState({}, "", "/first?private=1");
+    });
+    assert.equal(await beforeRoute("group-stale-route", page.url()), null);
     await page.evaluate(() => { history.pushState({}, "", "/route?private=2"); location.hash = "panel"; });
-    const route = await observer.snapshot(page, "group-two", page.url());
+    const route = await observer.bind(page)("group-two", page.url());
     assert.deepEqual(route, { ...first, groupId: "group-two" });
+    const beforeReplacement = observer.bind(page);
     script = "window.loaded = false;";
     style = "body{color:blue}";
     await page.reload();
-    const changed = await observer.snapshot(page, "group-three", page.url());
+    assert.equal(await beforeReplacement("group-stale", page.url()), null);
+    const changed = await observer.bind(page)("group-three", page.url());
     assert.ok(changed);
     assert.equal(changed.resources[0]!.hash, hash(script));
     assert.equal(changed.resources[1]!.hash, hash(style));
@@ -86,12 +94,25 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
       const script = document.createElement("script"); script.src = "/missing.js"; document.body.append(script);
     });
     await page.waitForTimeout(100);
-    const missing = await observer.snapshot(page, "group-four", page.url());
+    const missing = await observer.bind(page)("group-four", page.url());
     assert.equal(missing?.missingResources, true);
     const fresh = await browser.newPage();
     await fresh.goto(`${origin}/old`);
-    observer.observe(fresh);
-    assert.equal(await observer.snapshot(fresh, "legacy", fresh.url()), null);
+    const context = fresh.context();
+    const cdp = await context.newCDPSession(fresh);
+    const openSession = context.newCDPSession.bind(context);
+    context.newCDPSession = (target) => target === fresh ? Promise.resolve(cdp) : openSession(target);
+    assert.equal(await observer.observe(fresh), true);
+    const beforeNavigation = observer.bind(fresh);
+    assert.equal(await beforeNavigation("legacy", fresh.url()), null);
+    await fresh.goto(`${origin}/shared`);
+    assert.equal(await beforeNavigation("legacy", fresh.url()), null);
+    const shared = await observer.bind(fresh)("group-shared", fresh.url());
+    assert.deepEqual(shared, { ...changed, groupId: "group-shared", documentUrl: `${origin}/shared` });
+    const { frame } = (await cdp.send("Page.getFrameTree")).frameTree;
+    assert.ok("emit" in cdp && typeof cdp.emit === "function");
+    cdp.emit("Page.frameNavigated", { frame, type: "BackForwardCacheRestore" });
+    assert.equal(await observer.bind(fresh)("group-restored", fresh.url()), null);
   } finally {
     await browser.close();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));

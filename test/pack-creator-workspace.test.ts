@@ -13932,22 +13932,30 @@ test("workspace reads wait for a queued candidate mutation without blocking sche
 test("workspace records Main-observed response tuples and keeps them after a capture review", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   const url = "http://127.0.0.1:55997/items/new";
-  const harness = createHarness(async () => null, true, async () => ({
-    ...makeBrowserCapture(browserId), origin: { kind: "public-web", url },
-  }), realpathSync("."), () => ({ width: 1, height: 1 }));
+  const steps: string[] = [];
+  const harness = createHarness(async () => null, true, async () => {
+    steps.push("screenshot");
+    return { ...makeBrowserCapture(browserId), origin: { kind: "public-web", url } };
+  }, realpathSync("."), () => ({ width: 1, height: 1 }));
   const seen: string[] = [];
   const service = new PackCreatorWorkspaceService({
     ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
-    captureResponseIdentity: async (_window, groupId, address) => {
-      seen.push(groupId);
-      return { groupId, documentUrl: address, documentHash: "a".repeat(64),
-        resources: [{ url: "http://127.0.0.1:55997/app.js", hash: "b".repeat(64) }] };
+    bindCaptureResponseIdentity: (_window, boundBrowserId) => {
+      assert.equal(boundBrowserId, browserId);
+      steps.push("bind");
+      return async (groupId, address) => {
+        steps.push("read");
+        seen.push(groupId);
+        return { groupId, documentUrl: address, documentHash: "a".repeat(64),
+          resources: [{ url: "http://127.0.0.1:55997/app.js", hash: "b".repeat(64) }] };
+      };
     },
   });
   const created = service.create(harness.window, makeBrief());
   const referenceId = created.brief.sourceIds[0]!;
   await harness.store.saveReference(created.workspaceId, referenceId, url);
   const preview = await service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId, referenceId));
+  assert.deepEqual(steps, ["bind", "screenshot", "read"]);
   const item = service.reviewBrowserEvidence(harness.window, {
     schemaVersion: 1, binding: makeBinding(service.currentSnapshot(harness.window)!),
     captureId: preview.captureId, sha256: preview.sha256, contentReviewed: true,
@@ -14119,7 +14127,7 @@ test("pack_capture_evidence saves a redacted capture group with site build ID an
   );
 });
 
-test("full-page pack_capture_evidence records the site build ID when the page has meta[name='build-id']", async () => {
+test("full-page pack_capture_evidence pairs the viewport and reports missing build evidence", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   let currentBuildId: string | null = "workshop-2026.12.15";
   const harness = createHarness(
@@ -14137,7 +14145,14 @@ test("full-page pack_capture_evidence records the site build ID when the page ha
   const serviceWithBuildId = new PackCreatorWorkspaceService({
     ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
     getSharedBrowserId: () => browserId,
-    readSiteBuildId: async () => currentBuildId,
+    capturePairedComponentStructure: async (_window, target, capture) => {
+      assert.deepEqual(target, { selector: "body" });
+      return { capture: await capture(), structure: {
+        status: "paired", siteBuildId: currentBuildId,
+        data: { nodes: [{ tag: "body", parentIndex: null, styleIndex: 0 }], styles: [{ color: "black" }] },
+      } };
+    },
+    bindCaptureResponseIdentity: () => async () => null,
   });
   const brief = makeBrief();
   const created = serviceWithBuildId.create(harness.window, brief);
@@ -14165,10 +14180,14 @@ test("full-page pack_capture_evidence records the site build ID when the page ha
     stateId: "default",
   }, { sessionId: "session", toolCallId: "cap-build-1", toolName: "pack_capture_evidence", arguments: {} });
   assert.equal(typeof withMetaRaw, "string", JSON.stringify(withMetaRaw));
-  const withMeta = JSON.parse(withMetaRaw as string) as { evidenceId: string };
+  const withMeta = JSON.parse(withMetaRaw as string) as { evidenceId: string; captureGap?: string };
+  assert.equal(withMeta.captureGap, undefined);
   const receiptWithMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
     .find((item) => item.evidenceId === withMeta.evidenceId)!;
   assert.equal(receiptWithMeta.productBuild, "workshop-2026.12.15");
+  assert.deepEqual(serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
+    .filter((item) => item.groupId === withMeta.evidenceId).map((item) => item.representation).sort(),
+  ["dom", "screenshot", "styles"]);
 
   currentBuildId = null;
   const withoutMetaRaw = await captureTool.handler!({
@@ -14178,7 +14197,8 @@ test("full-page pack_capture_evidence records the site build ID when the page ha
     stateId: "default",
   }, { sessionId: "session", toolCallId: "cap-build-2", toolName: "pack_capture_evidence", arguments: {} });
   assert.equal(typeof withoutMetaRaw, "string", JSON.stringify(withoutMetaRaw));
-  const withoutMeta = JSON.parse(withoutMetaRaw as string) as { evidenceId: string };
+  const withoutMeta = JSON.parse(withoutMetaRaw as string) as { evidenceId: string; captureGap?: string };
+  assert.match(withoutMeta.captureGap ?? "", /Keep sharing on/);
   const receiptWithoutMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
     .find((item) => item.evidenceId === withoutMeta.evidenceId)!;
   assert.equal(receiptWithoutMeta.productBuild, "Product build not recorded.");

@@ -894,6 +894,15 @@ ordinal order. Strip credentials, query strings, and fragments from URLs.
 Keep response payloads, private URL details, and the tuple inventory out of
 the Pack.
 
+Bind the response observation before taking the image. A different document,
+including a history restore without a new response, does not inherit the
+previous document's observation. Keep the observation across route changes
+within the same document, but report a gap if the route changes during capture.
+If a page loaded before observation and has no site build ID, show the missing
+build evidence at capture time. Ask the author to keep sharing on and open
+the target from another page using the address bar. Do not reload the page
+automatically.
+
 Before validation, Main explicitly freezes the inventory and closes it to
 further captures. Sort the tuples by their JSON text in ordinal order.
 Compute SHA-256 over the UTF-8 compact JSON array `[origin, tuples]`.
