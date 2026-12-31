@@ -20,6 +20,12 @@ export interface ComposerPackControlsState {
   onMode(mode: PackChatExecutionMode): void;
 }
 
+export interface ComposerBrowserDriverState {
+  models: ModelChoice[];
+  modelId: string;
+  onModel(value: string): void;
+}
+
 export interface ComposerSettingsState {
   models: ModelChoice[];
   modelId: string;
@@ -29,6 +35,7 @@ export interface ComposerSettingsState {
   onModel(value: string): void;
   onEffort(value: string): void;
   packControls?: ComposerPackControlsState;
+  browserDriver?: ComposerBrowserDriverState;
   toolPermissions?: ComposerToolPermissionsState;
   onMenuOpenChange?(token: object, open: boolean): void | Promise<void>;
 }
@@ -286,6 +293,7 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
           : null,
       h("span", { className: "composer-trigger-label" }, label)));
   const packControls = state.packControls;
+  const browserDriver = state.browserDriver;
   const toolPermissions = state.toolPermissions;
   const activeMode = packControls?.mode ?? "interactive";
   const activeModeLabel = activeMode === "plan" ? "Plan"
@@ -337,6 +345,24 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
             onQuery: setQuery,
             onSelect: state.onModel,
           }))),
+      ...(browserDriver ? [
+        menu({ key: "browser-driver", positioning: { position: "after", align: "end" } },
+          h(MenuTrigger, { disableButtonEnhancement: true },
+            h(MenuItem, {
+              secondaryContent: browserDriver.models.find(item => item.id === browserDriver.modelId)?.name ??
+                "Standard",
+              "aria-label": "Choose Browser driver",
+            }, "Browser driver")),
+          h(MenuPopover, { className: "composer-menu model-menu" },
+            h(ModelChoiceList, {
+              id: "composer-browser-driver-search",
+              models: browserDriver.models,
+              selectedId: browserDriver.modelId,
+              query,
+              onQuery: setQuery,
+              onSelect: browserDriver.onModel,
+            }))),
+      ] : []),
       ...(model?.supportsReasoningEffort && model.supportedReasoningEfforts.length ? [
         menu({ key: "effort", positioning: { position: "after", align: "end" } },
           h(MenuTrigger, { disableButtonEnhancement: true },

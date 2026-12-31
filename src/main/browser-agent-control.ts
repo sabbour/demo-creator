@@ -3231,6 +3231,7 @@ export class BrowserAgentControl {
 
     async scrollBrowserPage(
       direction: "up" | "down",
+      snapshot: BrowserElementSnapshot,
       expectedOwner: BrowserOwnerToken | null = this.options.getOwnerToken?.() ?? null,
       signal?: AbortSignal,
       approval?: { start(): void; end(): void },
@@ -3241,25 +3242,33 @@ export class BrowserAgentControl {
       if (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null)) {
         throw new Error("The browser workspace owner changed.");
       }
-      const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId);
-      if (this.unapprovedOriginFor(address, expectedOwner)) {
-        throw new Error("The page is no longer approved for this Pack.");
-      }
       const generation = this.generation;
-      const tab = this.activeTabId;
-      if (this.options.isPlanMode?.() || signal?.aborted) throw new Error("Browser input is blocked.");
+      const assertCurrent = () => {
+        if (this.options.isPlanMode?.() || signal?.aborted) throw new Error("Browser input is blocked.");
+        if (this.browserId !== snapshot.browserId || this.activeTabId !== snapshot.tabId ||
+            (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null))) {
+          throw new BrowserElementSnapshotStaleError();
+        }
+        const { page, address } = this.currentPage(generation, snapshot.browserId, snapshot.tabId);
+        const cached = this.browserElementSnapshots.get(page);
+        if (!cached || cached.address !== address || safePageAddress(address) !== snapshot.address ||
+            cached.snapshot.documentKey !== snapshot.documentKey || cached.snapshot.revision !== snapshot.revision ||
+            (this.browserElementSnapshotRevisions.get(page) ?? 0) !== snapshot.revision) {
+          throw new BrowserElementSnapshotStaleError();
+        }
+        if (this.unapprovedOriginFor(address, expectedOwner)) {
+          throw new Error("The page is no longer approved for this Pack.");
+        }
+        return page;
+      };
+      const page = assertCurrent();
       if (approval && !this.isPackAllSitesActive()) {
         await this.requestAndCheckPackApproval({
           page, expectedOwner, action: "scroll", controlLabel: `Scroll ${direction}`,
           reason: "The custom Browser model suggested this action.", signal, onApprovalWait: approval,
         });
       }
-      const current = this.currentPage(generation, this.browserId, tab);
-      if (signal?.aborted || this.options.isPlanMode?.() || this.activeTabId !== tab ||
-          current.page !== page || current.address !== address || this.unapprovedOriginFor(current.address, expectedOwner) ||
-          (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null))) {
-        throw new Error("The shared page changed or the request stopped.");
-      }
+      if (assertCurrent() !== page) throw new BrowserElementSnapshotStaleError();
       await page.mouse.wheel(0, direction === "up" ? -600 : 600);
       this.invalidateBrowserElementSnapshot(page);
     }

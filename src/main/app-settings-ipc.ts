@@ -160,7 +160,8 @@ export function registerAppSettingsIpc(
   }
   type Changes = Omit<SaveCustomModelEndpointRequest, "endpoint">;
   async function prepare<T extends ProviderConnection>(next: T, previous: T | null, changes: Changes) {
-    if (next.credentialRevision && next.credentialRevision !== previous?.credentialRevision) {
+    if (next.configRevision !== previous?.configRevision ||
+        (next.credentialRevision && next.credentialRevision !== previous?.credentialRevision)) {
       throw new EndpointSecurityError("endpoint_invalid", "The saved connection changed. Reopen it before editing.");
     }
     delete next.credentialRevision;
@@ -208,31 +209,39 @@ export function registerAppSettingsIpc(
   async function saveEndpoint(payload: SaveCustomModelEndpointRequest) {
     const previous = await settings.getCustomModelEndpoint(payload.endpoint.id);
     const { next, unchanged, credentials } = await prepare(payload.endpoint, previous, payload);
+    next.configRevision = randomUUID();
     next.readyModelIds = next.models.filter(model =>
       (unchanged && previous?.readyModelIds?.includes(model.id) &&
         previous.models.some(item => modelIdentity(item) === modelIdentity(model))) ||
       passed.get(`${next.id}/${model.id}`) === testIdentity(next, credentials, model)
     ).map(model => model.id);
-    await publishConnection(store, previous, next, credentials,
-      () => settings.saveCustomModelEndpoint(next, extraAllowedHosts),
-      () => previous ? settings.saveCustomModelEndpoint(previous, extraAllowedHosts) : settings.removeCustomModelEndpoint(next.id));
-    discardDrafts(next.id);
     const changed = !unchanged || JSON.stringify(previous?.models.map(modelIdentity)) !== JSON.stringify(next.models.map(modelIdentity));
-    if (next.role !== "decision") modelOptions.onChatConfigChanged?.(next.id, changed);
-    else if (changed) modelOptions.onDecisionConfigChanged?.(next.id);
+    const invalidate = () => {
+      discardDrafts(next.id);
+      if (next.role !== "decision") modelOptions.onChatConfigChanged?.(next.id, changed);
+      else if (changed) modelOptions.onDecisionConfigChanged?.(next.id);
+    };
+    await publishConnection(store, previous, next, credentials,
+      () => settings.saveCustomModelEndpoint(next, extraAllowedHosts, invalidate),
+      () => previous ? settings.saveCustomModelEndpoint(previous, extraAllowedHosts, invalidate)
+        : settings.removeCustomModelEndpoint(next.id, invalidate));
     return status(next);
   }
   async function saveHosted(connection: DecisionConnection, changes: Changes) {
     const previous = (await settings.getDecisionConnection()).connection;
     const { next, unchanged, credentials } = await prepare(connection, previous, changes);
+    next.configRevision = randomUUID();
     next.ready = Boolean((unchanged && previous?.ready && previous.deployment === next.deployment) ||
       passed.get(`${hostedId}/`) === testIdentity(next, credentials));
     await publishConnection(store, previous, next, credentials,
-      () => settings.saveDecisionConnection(next, extraAllowedHosts),
-      () => previous ? settings.saveDecisionConnection(previous, extraAllowedHosts) : settings.removeDecisionConnection());
+      () => settings.saveDecisionConnection(next, extraAllowedHosts, invalidateHosted),
+      () => previous ? settings.saveDecisionConnection(previous, extraAllowedHosts, invalidateHosted)
+        : settings.removeDecisionConnection(invalidateHosted));
+    return decisionConnectionStateSchema.parse({ connection: next, keyStatus: await keyStatus(next), storageError: null });
+  }
+  function invalidateHosted() {
     discardDrafts(hostedId);
     modelOptions.onDecisionConfigChanged?.(hostedId);
-    return decisionConnectionStateSchema.parse({ connection: next, keyStatus: await keyStatus(next), storageError: null });
   }
   ipc.handle(appSettingsChannels.getRequestDiagnostics, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
@@ -370,12 +379,14 @@ export function registerAppSettingsIpc(
     return serialize(async () => {
       const previous = await settings.getCustomModelEndpoint(endpointId);
       if (!previous) return { removed: false };
+      const invalidate = () => {
+        discardDrafts(endpointId);
+        if (previous.role === "decision") modelOptions.onDecisionConfigChanged?.(endpointId);
+        else modelOptions.onChatConfigChanged?.(endpointId, true);
+      };
       await publishConnection(store, previous, null, { headers: {} },
-        () => settings.removeCustomModelEndpoint(endpointId),
-        () => settings.saveCustomModelEndpoint(previous, extraAllowedHosts));
-      discardDrafts(endpointId);
-      if (previous.role === "decision") modelOptions.onDecisionConfigChanged?.(endpointId);
-      else modelOptions.onChatConfigChanged?.(endpointId, true);
+        () => settings.removeCustomModelEndpoint(endpointId, invalidate),
+        () => settings.saveCustomModelEndpoint(previous, extraAllowedHosts, invalidate));
       return { removed: true };
     });
   });
@@ -417,8 +428,6 @@ export function registerAppSettingsIpc(
     const token = Symbol();
     try {
       const { next, credentials, unchanged, model } = await serialize(async () => {
-        latest.set(id, token);
-        passed.delete(id);
         const previous = await settings.getCustomModelEndpoint(payload.endpointId);
         const endpoint = payload.endpoint ?? structuredClone(previous);
         if (endpoint?.id !== payload.endpointId) throw new EndpointSecurityError("endpoint_invalid", "Save the endpoint first.");
@@ -428,6 +437,8 @@ export function registerAppSettingsIpc(
         if (draft.next.auth === "apiKey" && !draft.credentials.apiKey) {
           throw new EndpointSecurityError("key_required", "Enter the API key again.");
         }
+        latest.set(id, token);
+        passed.delete(id);
         return { ...draft, model };
       });
       let result: ConnectionTestResult = { ok: true, code: "ok", message: "Model connection works." };
@@ -440,7 +451,8 @@ export function registerAppSettingsIpc(
         if (latest.get(id) !== token) return { ok: false, code: "endpoint_invalid", message: "Settings changed. Test again." };
         latest.delete(id);
         const saved = await settings.getCustomModelEndpoint(next.id);
-        const exact = unchanged && saved && saved.credentialRevision === next.credentialRevision &&
+        const exact = unchanged && saved && saved.configRevision === next.configRevision &&
+          saved.credentialRevision === next.credentialRevision &&
           saved.models.some(item => modelIdentity(item) === modelIdentity(model));
         if (exact) {
           const ready = new Set(saved.readyModelIds);
@@ -481,9 +493,8 @@ export function registerAppSettingsIpc(
     return serialize(async () => {
       const previous = (await settings.getDecisionConnection()).connection;
       if (previous) await publishConnection(store, previous, null, { headers: {} },
-        () => settings.removeDecisionConnection(), () => settings.saveDecisionConnection(previous, extraAllowedHosts));
-      discardDrafts(hostedId);
-      modelOptions.onDecisionConfigChanged?.(hostedId);
+        () => settings.removeDecisionConnection(invalidateHosted),
+        () => settings.saveDecisionConnection(previous, extraAllowedHosts, invalidateHosted));
       return decisionConnectionStateSchema.parse({ connection: null, keyStatus: await keyStatus(null), storageError: null });
     });
   });
@@ -523,12 +534,13 @@ export function registerAppSettingsIpc(
     const token = Symbol();
     try {
       const { next, credentials, unchanged } = await serialize(async () => {
-        latest.set(id, token);
-        passed.delete(id);
         const previous = (await settings.getDecisionConnection()).connection;
         const connection = payload.connection ?? structuredClone(previous);
         if (!connection) throw new EndpointSecurityError("endpoint_invalid", "Configure a Foundry Decision-1 endpoint and deployment first.");
-        return prepare(connection, previous, { apiKey: payload.draftKey });
+        const draft = await prepare(connection, previous, { apiKey: payload.draftKey });
+        latest.set(id, token);
+        passed.delete(id);
+        return draft;
       });
       if (!credentials.apiKey) throw new EndpointSecurityError("key_required", "Enter the API key again.");
       const result = await decisionClient.testConnection({
@@ -538,7 +550,8 @@ export function registerAppSettingsIpc(
         if (latest.get(id) !== token) return { ok: false, code: "endpoint_invalid", message: "Settings changed. Test again." };
         latest.delete(id);
         const saved = (await settings.getDecisionConnection()).connection;
-        const exact = unchanged && saved && saved.credentialRevision === next.credentialRevision &&
+        const exact = unchanged && saved && saved.configRevision === next.configRevision &&
+          saved.credentialRevision === next.credentialRevision &&
           saved.deployment === next.deployment;
         if (exact) {
           await settings.saveDecisionConnection({ ...saved, ready: result.ok }, extraAllowedHosts);

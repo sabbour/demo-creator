@@ -3797,14 +3797,20 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
     );
     const idle = copilot.waitForRequestIdle();
     await sendStarted.promise;
+    const driverRun = copilot.currentRun();
+    const attempt = copilot.currentRequestSignal();
+    assert.ok(driverRun);
     t.mock.timers.tick(chatModelTurnIdleTimeoutMs + 1);
     await new Promise<void>((resolve) => setImmediate(resolve));
     await retryStarted.promise;
+    assert.notEqual(copilot.currentRequestSignal(), attempt);
+    assert.equal(copilot.currentRun(), driverRun);
     assert.equal(fake.abortCount, 1);
     assert.equal(fake.sendCount, 2);
     sendGate.resolve();
     await request;
     await idle;
+    assert.equal(copilot.currentRun(), undefined);
     assert.equal(copilot.isRequestInFlight(), false);
     assert.ok(lifecycle.some(({ event, details }) =>
       event === "copilot-request-pause" &&

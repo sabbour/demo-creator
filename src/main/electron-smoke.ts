@@ -460,6 +460,119 @@ export async function runElectronStartupSmoke(window: BrowserWindow, projectFile
   }
 }
 
+async function runProviderSettingsSmoke(window: BrowserWindow): Promise<void> {
+  await evaluate(window, `return window.demoCreator.saveCustomModelEndpoint({
+    endpoint: {
+      id: "saved-fixture",
+      name: "Saved fixture",
+      type: "openai",
+      role: "chat",
+      wireApi: "completions",
+      baseUrl: "https://fixture.example.test/v1",
+      auth: "none",
+      models: [{
+        id: "fixture-model",
+        deployment: "fixture-model",
+        label: "Fixture model",
+        capabilities: {
+          structuredOutput: false,
+          toolCalling: false,
+          vision: { enabled: false },
+          reasoningEfforts: []
+        },
+        limits: {
+          maxPromptTokens: 1000,
+          maxContextWindowTokens: 2000,
+          maxOutputTokens: 500
+        }
+      }]
+    },
+    keyAction: "clear",
+    customHeadersAction: "clear"
+  });`);
+  await waitFor(window, 'document.querySelector("#settings-button")', "Settings command");
+  await clickSelectorByPointer(window, "#settings-button");
+  await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "Settings dialog");
+  await waitFor(window, 'document.querySelector("#chat-edit-saved-fixture")',
+    "saved endpoint Edit action");
+  await clickSelectorByPointer(window, "#chat-edit-saved-fixture");
+  await waitFor(window, 'document.querySelector("#chat-endpoint-name")', "saved endpoint editor");
+  await evaluate(window, `
+    const form = document.querySelector("#chat-endpoint-name")?.closest("form");
+    [...form.querySelectorAll("button")].find(button =>
+      button.textContent?.trim() === "Cancel")?.click();
+    return true;
+  `);
+  await waitFor(window, 'Boolean(document.activeElement?.closest("#chat-edit-saved-fixture"))',
+    "saved endpoint Edit focus restoration");
+  for (const width of [1280, 640]) {
+    window.setContentSize(width, 900);
+    for (const role of ["chat", "decision"] as const) {
+      const sectionLabel = role === "chat" ? "Chat and generation" : "OpenAI-compatible connections";
+      await evaluate(window, `
+        const section = [...document.querySelectorAll("section")]
+          .find(item => item.getAttribute("aria-label") === ${JSON.stringify(sectionLabel)});
+        [...(section?.querySelectorAll("button") ?? [])]
+          .find(button => button.textContent?.trim() === "Add endpoint")?.click();
+        return Boolean(section);
+      `);
+      await waitFor(window, `document.querySelector("#${role}-endpoint-name")`, `${role} endpoint editor`);
+      const fields = await evaluate(window, `
+        const form = document.querySelector("#${role}-endpoint-name")?.closest("form");
+        const key = form?.querySelector("#${role}-endpoint-key");
+        const keyInput = key?.matches("input") ? key : key?.querySelector("input");
+        const headers = form?.querySelector("#${role}-endpoint-headers");
+        const headersInput = headers?.matches("textarea") ? headers : headers?.querySelector("textarea");
+        return {
+          provider: Boolean(form?.querySelector("#${role}-endpoint-provider [role='combobox']")),
+          api: Boolean(form?.querySelector("#${role}-endpoint-api [role='combobox']")),
+          key: keyInput?.getAttribute("type"),
+          headers: headersInput?.getAttribute("id"),
+          narration: document.querySelector("#settings-category-narration")?.textContent?.trim()
+        };
+      `);
+      assert.deepEqual(fields, {
+        provider: true,
+        api: true,
+        key: "password",
+        headers: `${role}-endpoint-headers`,
+        narration: "Narration",
+      });
+      await evaluate(window, `
+        const form = document.querySelector("#${role}-endpoint-name")?.closest("form");
+        [...form.querySelectorAll("button")]
+          .find(button => button.textContent?.trim() === "Save endpoint")?.click();
+        return true;
+      `);
+      await waitFor(window, `document.querySelector("#${role}-name-error")`,
+        `${role} endpoint validation error`);
+      assert.equal(await evaluate(window,
+        `return Boolean(document.activeElement?.closest("#${role}-endpoint-name"))`),
+        true, "Validation must focus the field.");
+      await captureSmokeScreenshot(window, `provider-settings-${role}-${width}.png`);
+      assert.deepEqual(await evaluate(window, `
+        const dialog = document.querySelector("#settings-dialog");
+        return {
+          page: document.documentElement.scrollWidth > innerWidth,
+          dialog: dialog.scrollWidth > dialog.clientWidth + 1
+        };
+      `), { page: false, dialog: false }, `${role} form must fit ${width}px.`);
+      await evaluate(window, `
+        const form = document.querySelector("#${role}-endpoint-name")?.closest("form");
+        [...form.querySelectorAll("button")]
+          .find(button => button.textContent?.trim() === "Cancel")?.click();
+        return true;
+      `);
+      await waitFor(window, `!document.querySelector("#${role}-endpoint-name")`,
+        `${role} editor close`);
+      assert.equal(await evaluate(window,
+        `return Boolean(document.activeElement?.closest("#${role}-add-endpoint"))`),
+        true, "Cancel must restore Add endpoint focus.");
+    }
+  }
+  console.log("[electron-smoke] provider settings layout and controls passed");
+}
+
 export async function runElectronSmoke(
   window: BrowserWindow,
   projectDirectory: string,
@@ -475,6 +588,10 @@ export async function runElectronSmoke(
   failNextRecentWrite: () => void,
   cancelNextProjectOpen: () => void
 ): Promise<void> {
+  if (process.env.DEMO_CREATOR_SMOKE_PROVIDERS_ONLY === "true") {
+    await runProviderSettingsSmoke(window);
+    return;
+  }
   let projectFile = path.join(projectDirectory, "demo.yaml");
   const firstAddedEditionName = "Edition 2";
   const secondAddedEditionName = "Edition 3";

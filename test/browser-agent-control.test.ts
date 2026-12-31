@@ -608,6 +608,25 @@ test("executeBrowserElementAction preserves direct execution and enforces one-ac
     await control.share(browserId, true);
 
     const seen = await control.captureBrowserElementSnapshot(currentOwner);
+    const waitForScroll = { start() {}, end() {} };
+    for (const stale of [{ tabId: "other-tab" }, { documentKey: "old" }, { revision: seen.revision + 1 }]) {
+      await assert.rejects(
+        control.scrollBrowserPage("down", { ...seen, ...stale }, currentOwner, undefined, waitForScroll),
+        /stale/u,
+      );
+    }
+    assert.equal(approvalRequests.length, 0);
+    const revoked = new AbortController();
+    let requestScroll!: () => void;
+    const scrollRequested = new Promise<void>(resolve => { requestScroll = resolve; });
+    pendingApproval = { resolve: () => {}, onRequested: requestScroll };
+    const scroll = control.scrollBrowserPage("down", seen, currentOwner, revoked.signal, waitForScroll);
+    await scrollRequested;
+    revoked.abort();
+    pendingApproval.resolve({ decision: "approve-once" });
+    await assert.rejects(scroll, /blocked|stopped/u);
+    pendingApproval = null;
+    approvalRequests.length = 0;
     const getDeleteLink = seen.elements.find((e) => e.text.includes("Delete Item"))!;
     const jsPostLink = seen.elements.find((e) => e.text.includes("Overview"))!;
     const favTab = seen.elements.find((e) => e.text.includes("Favorites"))!;
@@ -965,7 +984,7 @@ test("executeBrowserElementAction preserves direct execution and enforces one-ac
 
     // Takeover (stop sharing) stops exploration and scrolling through real BrowserAgentControl.
     await control.stop();
-    await assert.rejects(control.scrollBrowserPage("up", currentOwner), /not sharing a browser page/u);
+    await assert.rejects(control.scrollBrowserPage("up", seen, currentOwner), /not sharing a browser page/u);
     const afterTakeover = await explorePackBrowser({
       goal: "Continue after takeover",
       mode: "active",

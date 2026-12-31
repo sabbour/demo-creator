@@ -179,6 +179,7 @@ export const customModelEndpointSchema = z.object({
   name: z.string().min(1).max(100),
   type: customModelProviderTypeSchema,
   role: z.enum(["chat", "decision"]).optional(),
+  configRevision: z.string().uuid().optional(),
   credentialRevision: z.string().uuid().optional(),
   hasCustomHeaders: z.boolean().optional(),
   readyModelIds: z.array(z.string()).max(64).optional(),
@@ -294,6 +295,7 @@ export const connectionTestResultSchema = z.object({
 export type ConnectionTestResult = z.infer<typeof connectionTestResultSchema>;
 
 export const decisionConnectionSchema = z.object({
+  configRevision: z.string().uuid().optional(),
   credentialRevision: z.string().uuid().optional(),
   ready: z.boolean().optional(),
   endpoint: z.string().min(1).max(500),

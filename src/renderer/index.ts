@@ -2992,12 +2992,25 @@ function applyDecisionModelInventory(endpoints: RendererCustomEndpoint[]): void 
     })),
   );
   refreshDefaultModelsSettings();
+  if (packScreen) renderChatPanel();
 }
 async function refreshDecisionModelInventory(): Promise<void> {
   const endpoints = (await window.demoCreator.listCustomModelEndpoints())
     .filter(({ endpoint }) => (endpoint.role ?? "chat") === "decision")
     .map(customEndpointView);
   applyDecisionModelInventory(endpoints);
+}
+async function refreshHostedDecisionReadiness(): Promise<void> {
+  const state = await window.demoCreator.getDecisionConnection();
+  decisionConnectionReady = state.connection?.ready === true &&
+    state.keyStatus.configured && state.keyStatus.available;
+  refreshDefaultModelsSettings();
+  updateM1dReferenceBrowserPanel();
+  if (packScreen) renderChatPanel();
+}
+async function refreshDecisionReadinessAfterTest(role: "custom" | "hosted"): Promise<void> {
+  if (role === "custom") await refreshDecisionModelInventory();
+  else await refreshHostedDecisionReadiness();
 }
 const customModelsPane = customModelSettings({
   list: async () =>
@@ -3046,9 +3059,7 @@ const customModelsPane = customModelSettings({
     const result = await window.demoCreator.testCustomModelEndpointModel(
       customEndpointTestRequest(endpoint, modelId, credentials),
     );
-    if (result.ready && endpoint.role === "decision") {
-      await refreshDecisionModelInventory();
-    }
+    if (endpoint.role === "decision") await refreshDecisionReadinessAfterTest("custom");
     return {
       ok: result.ok,
       ready: result.ready ?? result.ok,
@@ -3062,29 +3073,34 @@ const customModelsPane = customModelSettings({
         endpoint: status.connection.endpoint,
         deployment: status.connection.deployment,
         keySaved: status.keyStatus.configured,
+        ...(status.connection.configRevision
+          ? { configRevision: status.connection.configRevision }
+          : {}),
       } : null;
     },
-    save: async (endpoint, deployment, draftKey) => {
+    save: async (endpoint, deployment, draftKey, configRevision) => {
       const status = await window.demoCreator.saveDecisionConnection(
-        { endpoint, deployment, auth: "apiKey" },
+        { endpoint, deployment, auth: "apiKey", ...(configRevision ? { configRevision } : {}) },
         draftKey,
       );
       decisionConnectionReady = status.connection?.ready === true &&
         status.keyStatus.configured && status.keyStatus.available;
       refreshDefaultModelsSettings();
       updateM1dReferenceBrowserPanel();
-      return { keySaved: decisionConnectionReady };
+      if (packScreen) renderChatPanel();
+      return {
+        keySaved: decisionConnectionReady,
+        ...(status.connection?.configRevision
+          ? { configRevision: status.connection.configRevision }
+          : {}),
+      };
     },
-    test: async (endpoint, deployment, draftKey) => {
+    test: async (endpoint, deployment, draftKey, configRevision) => {
       const result = await window.demoCreator.testDecisionConnection(
-        { endpoint, deployment, auth: "apiKey" },
+        { endpoint, deployment, auth: "apiKey", ...(configRevision ? { configRevision } : {}) },
         draftKey,
       );
-      if (result.ready === true) {
-        decisionConnectionReady = true;
-        refreshDefaultModelsSettings();
-        updateM1dReferenceBrowserPanel();
-      }
+      await refreshDecisionReadinessAfterTest("hosted");
       return result.message;
     },
   },
@@ -4555,6 +4571,7 @@ let modelChoices: ModelChoice[] = [];
 let decisionModelChoices: ModelChoice[] = [];
 let modelDefaults: ModelDefaults = {};
 let modelDefaultsLoaded = false;
+let defaultModelSaveGeneration = 0;
 let decisionConnectionReady = false;
 let packBrowserDriver: "standard" | "decision-1" = "standard";
 let defaultModelsControl: ReturnType<typeof mountDefaultModelsSettings> | undefined;
@@ -4604,30 +4621,55 @@ function resolvedDefaultModels(): Record<DefaultModelRole, string> {
   };
 }
 
+function browserDriverChoices(): ModelChoice[] {
+  return [
+    {
+      id: "standard",
+      name: "Standard",
+      vendorGroup: "Other",
+      supportsReasoningEffort: false,
+      supportedReasoningEfforts: [],
+    },
+    {
+      id: "decision-1",
+      name: "Microsoft Foundry Decision-1",
+      vendorGroup: "Microsoft",
+      supportsReasoningEffort: false,
+      supportedReasoningEfforts: [],
+      ...(!decisionConnectionReady
+        ? { unavailableReason: "Configure and save a Decision-1 connection first." }
+        : {}),
+    },
+    ...decisionModelChoices,
+  ];
+}
+
+function persistDefaultModel(role: DefaultModelRole, modelId: string): void {
+  const requestId = ++defaultModelSaveGeneration;
+  void (async () => {
+    try {
+      const status = await window.demoCreator.setModelDefault(role, modelId);
+      if (requestId !== defaultModelSaveGeneration) return;
+      modelDefaults = status.defaults;
+      if (role === "browser") {
+        packBrowserDriver = modelId === "decision-1" ? "decision-1" : "standard";
+      }
+      refreshDefaultModelsSettings();
+      updateM1dReferenceBrowserPanel();
+      if (role === "browser" && packScreen) renderChatPanel();
+    } catch (error) {
+      if (requestId === defaultModelSaveGeneration) setNotice(rendererErrorText(error), true);
+    }
+  })();
+}
+
 function refreshDefaultModelsSettings(): void {
   defaultModelsControl ??= mountDefaultModelsSettings(defaultModelsHost, () => ({
     models: modelChoices,
     decisionModels: decisionModelChoices,
     defaults: resolvedDefaultModels(),
     decisionReady: decisionConnectionReady,
-    onChange: (role, modelId) => {
-      void (async () => {
-        try {
-          const status = await window.demoCreator.setModelDefault(role, modelId);
-          modelDefaults = status.defaults;
-          if (role === "browser") {
-            if (modelId === "standard" || modelId === "decision-1") {
-              const driver = await window.demoCreator.setPackBrowserDriver(modelId);
-              packBrowserDriver = driver.driver;
-            }
-          }
-          refreshDefaultModelsSettings();
-          updateM1dReferenceBrowserPanel();
-        } catch (error) {
-          setNotice(rendererErrorText(error), true);
-        }
-      })();
-    },
+    onChange: persistDefaultModel,
   }));
   defaultModelsControl.refresh();
 }
@@ -7679,6 +7721,13 @@ function renderChatPanel(): void {
       packControls: {
         mode: isPackChat ? packChatExecutionMode : storyChatExecutionMode,
         onMode: isPackChat ? setPackChatExecutionMode : setStoryChatExecutionMode,
+      },
+    } : {}),
+    ...(isPackChat ? {
+      browserDriver: {
+        models: browserDriverChoices(),
+        modelId: resolvedDefaultModels().browser,
+        onModel: (modelId) => persistDefaultModel("browser", modelId),
       },
     } : {}),
     toolPermissions: {

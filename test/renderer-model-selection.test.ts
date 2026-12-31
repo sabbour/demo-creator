@@ -1281,3 +1281,69 @@ test("Browser defaults use only ready custom Decision models", async () => {
   ];
   assert.equal((resolve() as { browser: string }).browser, "standard");
 });
+
+test("Browser default writes once and ignores stale selection responses", async () => {
+  const source = await readRendererSource();
+  const resolvers: Array<(value: { defaults: Record<string, string> }) => void> = [];
+  const writes: string[] = [];
+  let renders = 0;
+  const context: TestContext = {
+    defaultModelSaveGeneration: 0,
+    modelDefaults: {},
+    packBrowserDriver: "standard",
+    packScreen: true,
+    renderChatPanel: () => { renders++; },
+    refreshDefaultModelsSettings: () => {},
+    updateM1dReferenceBrowserPanel: () => {},
+    rendererErrorText: (error: unknown) => String(error),
+    setNotice: () => {},
+    window: { demoCreator: {
+      setModelDefault: (_role: string, modelId: string) => {
+        writes.push(modelId);
+        return new Promise<{ defaults: Record<string, string> }>(resolve => resolvers.push(resolve));
+      },
+      setPackBrowserDriver: () => assert.fail("Browser selection must use one IPC write."),
+    } },
+  };
+  const persist = loadFunction(source, "persistDefaultModel", context);
+  persist("browser", "older-custom");
+  persist("browser", "newer-custom");
+  resolvers[1]!({ defaults: { browser: "newer-custom" } });
+  await new Promise(resolve => setImmediate(resolve));
+  resolvers[0]!({ defaults: { browser: "older-custom" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(writes, ["older-custom", "newer-custom"]);
+  assert.deepEqual(context.modelDefaults, { browser: "newer-custom" });
+  assert.equal(renders, 1);
+});
+
+test("Decision retest refreshes saved readiness after success and failure", async () => {
+  const source = await readRendererSource();
+  const calls: string[] = [];
+  const context: TestContext = {
+    refreshDecisionModelInventory: async () => { calls.push("custom"); },
+    refreshHostedDecisionReadiness: async () => { calls.push("hosted"); },
+  };
+  const refresh = loadFunction(source, "refreshDecisionReadinessAfterTest", context);
+  await refresh("custom");
+  await refresh("hosted");
+  assert.deepEqual(calls, ["custom", "hosted"]);
+});
+
+test("Browser driver choices are separate from chat models", async () => {
+  const source = await readRendererSource();
+  const context: TestContext = {
+    decisionConnectionReady: true,
+    decisionModelChoices: [{
+      id: "decision-endpoint/model",
+      name: "Browser model",
+      vendorGroup: "Other",
+      supportsReasoningEffort: false,
+      supportedReasoningEfforts: [],
+    }],
+  };
+  const choices = loadFunction(source, "browserDriverChoices", context)() as ModelChoice[];
+  assert.deepEqual(JSON.parse(JSON.stringify(choices.map(choice => choice.id))),
+    ["standard", "decision-1", "decision-endpoint/model"]);
+  assert.equal(choices.some(choice => choice.id === "chat-model"), false);
+});
