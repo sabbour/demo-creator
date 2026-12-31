@@ -319,11 +319,16 @@ test("settings search selects the first matching category and checks all categor
     }
   });
   const refreshedSections: string[] = [];
+  let narrationHidden = 0;
   const context: Record<string, any> = {
     settingsSearchQuery: "voice",
+    copilotSettingsSearchTerms: "",
     activeSettingsSection: "video",
     settingsCategory: node(),
     settingsVoiceCategory: node(),
+    settingsNarrationCategory: node(),
+    settingsNarrationResults: { hidden: true },
+    narrationPane: { hide() { narrationHidden++; } },
     settingsPackPreviewCategory: node(),
     settingsVideoCategory: node(),
     settingsPermissionsCategory: node(),
@@ -355,9 +360,20 @@ test("settings search selects the first matching category and checks all categor
   assert.equal(context.settingsSearchNoResults.hidden, true);
   assert.deepEqual(refreshedSections, ["voice"]);
 
+  context.settingsSearchQuery = "azure";
+  applySearch();
+  assert.equal(context.settingsNarrationResults.hidden, false);
+  assert.deepEqual(refreshedSections, ["voice", "narration"]);
+  context.activeSettingsSection = "voice";
+  context.settingsSearchQuery = "";
+  applySearch();
+  assert.equal(narrationHidden, 1);
+  context.activeSettingsSection = "narration";
+  applySearch();
   context.settingsSearchQuery = "not-a-setting";
   applySearch();
   assert.equal(context.settingsSearchNoResults.hidden, false);
+  assert.equal(narrationHidden, 2);
 });
 
 test("a pending enrichment setting can be reversed by saving the opposite value", async () => {

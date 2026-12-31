@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   savedSpeechConfigurationSchema,
-  speechSelectionSchema,
+  sameSpeechIdentity,
+  testSpeechRequestSchema,
   type SavedSpeechConfiguration,
+  type SpeechIdentity,
   type SpeechSelection,
+  type SpeechSettingsState,
 } from "../shared/narration.js";
 
 export type SpeechStatus =
@@ -32,20 +35,17 @@ export interface SpeechProviderAudio {
   words: readonly SpeechProviderWord[];
 }
 
-export interface SpeechProviderIdentity {
-  account: string;
-  tenantId: string;
-  principalId: string;
-  subscriptionId: string;
-}
+export type SpeechProviderIdentity = SpeechIdentity;
 
 export interface SpeechProvider {
   readonly unavailableReason: string | null;
-  assertIdentity?(identity: SpeechProviderIdentity, signal: AbortSignal): Promise<void>;
+  getIdentity(signal: AbortSignal): Promise<SpeechProviderIdentity>;
+  assertIdentity(identity: SpeechProviderIdentity, signal: AbortSignal): Promise<void>;
   test(
     selection: SpeechSelection,
     text: string,
     signal: AbortSignal,
+    identity: SpeechProviderIdentity,
   ): Promise<SpeechProviderAudio & { identity: SpeechProviderIdentity }>;
   synthesize(
     configuration: SavedSpeechConfiguration,
@@ -73,16 +73,17 @@ const maxWordPaddingMs = 5_000;
 const defaultTimeoutMs = 30_000;
 interface TestedConfiguration {
   testRevision: string;
-  selection: SpeechSelection;
+  requestId: string;
   configuration: SavedSpeechConfiguration;
-  clip: SpeechClip;
   generation: number;
 }
 
 export class SpeechNarrationService implements SpeechService {
   private tested: TestedConfiguration | null = null;
   private testGeneration = 0;
-  private readyRevision: string | null = null;
+  private ready: { revision: string; requestId: string; controller: AbortController } | null = null;
+  private checkedIdentity: SpeechProviderIdentity | null = null;
+  private checkRequestId: string | null = null;
 
   constructor(
     private readonly store: SpeechSettingsStore,
@@ -91,9 +92,12 @@ export class SpeechNarrationService implements SpeechService {
   ) {}
 
   async getStatus(): Promise<SpeechStatus> {
+    return this.statusFor(await this.readConfiguration());
+  }
+
+  private statusFor(configuration: SavedSpeechConfiguration | null): SpeechStatus {
     if (this.provider.unavailableReason) return { ready: false, reason: this.provider.unavailableReason };
-    const configuration = await this.readConfiguration();
-    return configuration && this.readyRevision === configuration.revision
+    return configuration && this.ready?.revision === configuration.revision
       ? {
           ready: true,
           revision: configuration.revision,
@@ -109,20 +113,31 @@ export class SpeechNarrationService implements SpeechService {
         };
   }
 
-  async getSettingsState(): Promise<{
-    saved: SavedSpeechConfiguration | null;
-    tested: SavedSpeechConfiguration | null;
-    ready: boolean;
-    reason: string | null;
-  }> {
+  async getSettingsState(): Promise<SpeechSettingsState> {
     const saved = await this.readConfiguration();
-    const status = await this.getStatus();
+    const status = this.statusFor(saved);
     return {
       saved,
       tested: this.tested?.configuration ?? null,
+      checkedIdentity: this.checkedIdentity && { ...this.checkedIdentity },
       ready: status.ready,
       reason: status.ready ? null : status.reason,
     };
+  }
+
+  async checkAccount(signal: AbortSignal, requestId: string = randomUUID()): Promise<SpeechSettingsState> {
+    this.invalidateTest();
+    const generation = this.testGeneration;
+    const identity = await this.withTimeout(
+      childSignal => this.provider.getIdentity(childSignal),
+      signal,
+    );
+    throwIfAborted(signal);
+    if (generation !== this.testGeneration) throw new Error("Check the Azure account again.");
+    if (!this.checkedIdentity || !sameSpeechIdentity(this.checkedIdentity, identity)) this.clearReadiness();
+    this.checkedIdentity = { ...identity };
+    this.checkRequestId = requestId;
+    return this.getSettingsState();
   }
 
   async test(
@@ -133,14 +148,23 @@ export class SpeechNarrationService implements SpeechService {
     requiresSave: boolean;
     tested: SavedSpeechConfiguration;
   } & SpeechClip> {
-    const selection = speechSelectionSchema.parse(value);
+    const { requestId, checkedIdentity: displayed, ...selection } = testSpeechRequestSchema.parse(value);
     if (this.provider.unavailableReason) throw new Error(this.provider.unavailableReason);
+    const checkedIdentity = this.checkedIdentity;
+    if (!checkedIdentity || !sameSpeechIdentity(checkedIdentity, displayed)) {
+      this.revokeAuthorization();
+      throw new Error("Check the Azure account before testing the Narration voice.");
+    }
     const generation = ++this.testGeneration;
     this.tested = null;
     const response = await this.withTimeout(
-      childSignal => this.provider.test(selection, sampleText, childSignal),
+      childSignal => this.provider.test(selection, sampleText, childSignal, checkedIdentity),
       signal,
     );
+    if (!sameSpeechIdentity(checkedIdentity, response.identity)) {
+      this.revokeAuthorization();
+      throw new Error("The Azure account changed. Check the account and test the voice again.");
+    }
     const clip = validateSpeechProviderAudio(response);
     const revision = configurationRevision(selection, response.identity);
     const configuration = savedSpeechConfigurationSchema.parse({
@@ -158,36 +182,55 @@ export class SpeechNarrationService implements SpeechService {
     if (generation !== this.testGeneration) {
       throw new Error("The Narration test is stale. Test the current selection again.");
     }
-    this.tested = { testRevision, selection, configuration, clip, generation };
     const requiresSave = saved?.revision !== configuration.revision;
-    if (!requiresSave) this.readyRevision = saved.revision;
-    else this.readyRevision = null;
+    this.tested = requiresSave ? { testRevision, requestId, configuration, generation } : null;
+    this.clearReadiness();
+    if (!requiresSave) this.ready = { revision, requestId, controller: new AbortController() };
     return { testRevision, requiresSave, tested: configuration, ...clip };
   }
 
-  invalidateTest(): void {
+  cancelRequest(requestId: string): void {
+    if (this.checkRequestId === requestId) this.revokeAuthorization();
+    if (this.ready?.requestId === requestId) this.clearReadiness();
+    if (this.tested?.requestId === requestId) this.invalidateTest();
+  }
+
+  private invalidateTest(): void {
     this.testGeneration++;
     this.tested = null;
   }
 
-  async save(testRevision: string): Promise<SpeechSettingsState> {
+  private clearReadiness(): void {
+    this.ready?.controller.abort(new Error("The Narration selection changed. Test the voice again."));
+    this.ready = null;
+  }
+
+  private revokeAuthorization(): void {
+    this.invalidateTest();
+    this.clearReadiness();
+    this.checkedIdentity = null;
+    this.checkRequestId = null;
+  }
+
+  async save(testRevision: string, signal = new AbortController().signal): Promise<SpeechSettingsState> {
     const tested = this.tested;
     if (!tested || tested.testRevision !== testRevision) {
       throw new Error("The Narration selection changed or was not tested. Test it again before saving.");
     }
-    if (this.provider.assertIdentity) {
-      await this.withTimeout(
-        signal => this.provider.assertIdentity!(tested.configuration, signal),
-        new AbortController().signal,
-      );
-    }
+    await this.withTimeout(
+      child => this.provider.assertIdentity(tested.configuration, child),
+      signal,
+    );
+    throwIfAborted(signal);
     if (tested.generation !== this.testGeneration ||
         this.tested?.testRevision !== tested.testRevision) {
       throw new Error("The Narration selection changed or was not tested. Test it again before saving.");
     }
     await this.store.setSpeechConfiguration(tested.configuration);
-    this.readyRevision = tested.configuration.revision;
-    this.tested = null;
+    if (tested.generation === this.testGeneration) {
+      this.ready = { revision: tested.configuration.revision, requestId: tested.requestId, controller: new AbortController() };
+      this.tested = null;
+    }
     return this.getSettingsState();
   }
 
@@ -197,14 +240,19 @@ export class SpeechNarrationService implements SpeechService {
     }
     if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error("Narration revision is invalid.");
     if (this.provider.unavailableReason) throw new Error(this.provider.unavailableReason);
+    const authorization = this.ready;
+    if (!authorization || authorization.revision !== revision) {
+      throw new Error("The saved Narration selection changed. Get the current revision and try again.");
+    }
+    const authorized = AbortSignal.any([signal, authorization.controller.signal]);
     const configuration = await this.requireCurrentRevision(revision);
     const response = await this.withTimeout(
       childSignal => this.provider.synthesize(configuration, text, childSignal),
-      signal,
+      authorized,
     );
     const clip = validateSpeechProviderAudio(response);
     await this.requireCurrentRevision(revision);
-    throwIfAborted(signal);
+    throwIfAborted(authorized);
     return clip;
   }
 
@@ -217,7 +265,7 @@ export class SpeechNarrationService implements SpeechService {
     const current = await this.readConfiguration();
     if (!current ||
         current.revision !== revision ||
-        this.readyRevision !== revision) {
+        this.ready?.revision !== revision) {
       throw new Error("The saved Narration selection changed. Get the current revision and try again.");
     }
     return current;
@@ -251,6 +299,10 @@ export class SpeechNarrationService implements SpeechService {
     try {
       return await Promise.race([operationPromise, timeout, cancelled]);
     } catch (error) {
+      if (error instanceof SpeechProviderError && (error.code === "identity" || error.code === "signin")) {
+        this.revokeAuthorization();
+        throw error;
+      }
       if (external.aborted) throw abortError(external.reason);
       if (controller.signal.aborted) throw new Error("Narration timed out.");
       if (error instanceof SpeechProviderError) throw error;
@@ -362,5 +414,3 @@ function throwIfAborted(signal: AbortSignal): void {
 function abortError(reason?: unknown): Error {
   return reason instanceof Error ? reason : new Error("Narration was cancelled.");
 }
-
-type SpeechSettingsState = Awaited<ReturnType<SpeechNarrationService["getSettingsState"]>>;

@@ -148,22 +148,25 @@ input** controls local dictation and has separate settings.
 2. Open **Settings > Narration**. Enter the full Azure resource ID, the
    resource's region, and a voice short name available in that region.
 
-3. Read the fixed sample and cost notice, then select **Test voice**. The app
-   sends the sample to Azure Speech. The request can incur charges.
+3. Select **Check account**. Review the account, tenant, user ID (principal)
+   and subscription. If the account is wrong, switch accounts in the Azure
+   CLI and select **Check account** again.
 
-4. Check the tested account, tenant, and subscription beside the controls.
-   Select **Play sample** to listen, then select **Save**. The app saves the
+4. Read the fixed sample and cost notice. Select **Test voice** to send the
+   sample to Azure Speech with the displayed account. The request can incur
+   charges. Select **Play sample** to listen, then select **Save**. The app saves the
    tested identifiers in `app-settings.json`; the Azure credential stays in
    the main process. A failed test or save keeps the previous saved selection.
 
-5. After restarting the app, select **Test voice** again before using Narration.
-   A successful test of the unchanged saved selection makes the voice ready
-   immediately. After changing the selection, test it and select **Save**.
-   If you switch Azure accounts, test the voice with the selected account again.
+5. After restarting the app, select **Check account**, then **Test voice**
+   before using Narration. A successful test of the unchanged saved selection
+   makes the voice ready immediately. After changing the selection, test it
+   and select **Save**. If you switch Azure accounts, check the account and
+   test the voice again. An account mismatch clears the earlier test approval.
 
-For sign-in, access, resource, region, voice, or timing errors, follow the
-message beside the controls and select **Test voice** to retry. Each test
-requires a new action.
+Leaving Narration cancels the request and stops playback. If Azure Speech
+is still stopping, wait before you retry. If the message persists, restart
+Demo Creator. For other errors, follow the instructions beside the controls.
 
 ## Plan an edition
 

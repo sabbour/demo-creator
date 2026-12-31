@@ -57,7 +57,7 @@ import { createReferenceBrowserApi } from "./reference-browser.js";
 import { createBrowserAgentApi } from "./browser-agent.js";
 import { voiceIpcChannels, voicePreferencesSchema } from "../shared/voice.js";
 import {
-  cancelSpeechTestRequestSchema,
+  speechRequestIdSchema,
   narrationChannels,
   saveSpeechRequestSchema,
   speechSettingsStateSchema,
@@ -383,11 +383,14 @@ const api: DesktopApi = {
   getNarrationSettings: async () => speechSettingsStateSchema.parse(
     await ipcRenderer.invoke(narrationChannels.get)
   ),
+  checkNarrationAccount: async (requestId) => speechSettingsStateSchema.parse(
+    await ipcRenderer.invoke(narrationChannels.checkAccount, speechRequestIdSchema.parse({ requestId }))
+  ),
   testNarration: async (request) => speechTestResultSchema.parse(
     await ipcRenderer.invoke(narrationChannels.test, testSpeechRequestSchema.parse(request))
   ),
   cancelNarrationTest: (requestId) => ipcRenderer.invoke(
-    narrationChannels.cancelTest, cancelSpeechTestRequestSchema.parse({ requestId })
+    narrationChannels.cancelTest, speechRequestIdSchema.parse({ requestId })
   ),
   saveNarration: async (testRevision) => speechSettingsStateSchema.parse(
     await ipcRenderer.invoke(narrationChannels.save, saveSpeechRequestSchema.parse({ testRevision }))

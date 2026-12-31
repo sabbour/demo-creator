@@ -4,7 +4,7 @@ import test from "node:test";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 
-test("Narration Settings rejects a late edit result and keeps a failed Save testable", async () => {
+test("Narration keeps the checked account, draft and sample together across refresh, edits and navigation", async () => {
   const bundle = await build({
     stdin: {
       contents: `
@@ -39,9 +39,10 @@ test("Narration Settings rejects a late edit result and keeps a failed Save test
     wav.writeUInt32LE(4_800, 40);
     await page.evaluate((wavBase64) => {
       (globalThis as unknown as { __name: (target: unknown) => unknown }).__name = target => target;
+      let serial = 0;
       Object.defineProperty(globalThis.crypto, "randomUUID", {
         configurable: true,
-        value: () => "00000000-0000-4000-8000-000000000001",
+        value: () => String(++serial),
       });
       const identity = {
         account: "author@example.com",
@@ -53,16 +54,24 @@ test("Narration Settings rejects a late edit result and keeps a failed Save test
         voice: "en-US-JennyNeural",
         revision: "a".repeat(64),
       };
-      let call = 0;
+      const checked = { account: "checked@example.com", tenantId: "tenant", principalId: "current", subscriptionId: "subscription" };
+      const local = { saved: identity, tested: null as typeof identity | null, ready: false,
+        checkedIdentity: null as typeof checked | null, reason: "Test a voice." };
+      const state = { cancelled: 0, saveCalls: 0, played: false, playbackFailed: false, paused: 0, checks: 0, tests: 0 };
       (globalThis as unknown as { __state: unknown }).__state = {
-        cancelled: 0, saveCalls: 0, played: false, playbackFailed: false,
+        counters: state, local,
+      };
+      const nativePause = HTMLMediaElement.prototype.pause;
+      HTMLMediaElement.prototype.pause = function () {
+        state.paused++;
+        nativePause.call(this);
       };
       const nativePlay = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function () {
         const result = nativePlay.call(this);
         void result.then(
-          () => { (globalThis as any).__state.played = true; },
-          () => { (globalThis as any).__state.playbackFailed = true; },
+          () => { state.played = true; },
+          () => { state.playbackFailed = true; },
         );
         return result;
       };
@@ -70,47 +79,95 @@ test("Narration Settings rejects a late edit result and keeps a failed Save test
         (globalThis as any).__releaseSave = resolve;
       });
       (globalThis as unknown as { demoCreator: unknown }).demoCreator = {
-        getNarrationSettings: async () => ({
-          saved: null, tested: null, ready: false, reason: "Test a voice."
-        }),
-        testNarration: async () => {
-          call++;
+        getNarrationSettings: async () => structuredClone(local),
+        checkNarrationAccount: async () => {
+          state.checks++;
+          local.checkedIdentity = checked;
+          return structuredClone(local);
+        },
+        testNarration: async ({ resourceId, region, voice, checkedIdentity }: import("../src/shared/narration.js").TestSpeechRequest) => {
+          if (checkedIdentity.principalId !== checked.principalId) throw new Error("Wrong account");
+          state.tests++;
+          const tested = { ...identity, ...checked, resourceId, region, voice };
           const result = {
             testRevision: "b".repeat(64),
             requiresSave: true,
-            tested: identity,
+            tested,
             wavBase64,
             durationMs: 100,
             words: [{ text: "Hello", startMs: 0, endMs: 100 }],
           };
-          if (call === 1) {
+          if (state.tests === 1 || state.tests === 3) {
             await new Promise<void>((resolve) => {
               (globalThis as unknown as { __resolveTest: () => void }).__resolveTest = resolve;
             });
+          } else {
+            local.tested = tested;
           }
           return result;
         },
         cancelNarrationTest: async () => {
-          (globalThis as any).__state.cancelled++;
+          state.cancelled++;
+          local.tested = null;
         },
         saveNarration: async () => {
-          (globalThis as any).__state.saveCalls++;
+          state.saveCalls++;
           await saveGate;
+          if (state.saveCalls === 2) {
+            local.checkedIdentity = local.tested = null;
+            throw new Error("Check the account again.");
+          }
           throw new Error("The Narration settings could not be saved.");
         },
       };
     }, wav.toString("base64"));
     await page.evaluate(bundle.outputFiles[0]!.text);
-    await page.evaluate(() => {
+    await page.evaluate(async () => {
       const pane = (globalThis as any).createNarrationSettingsPane();
-      document.querySelector("#host")!.append(pane.element);
-      (globalThis as any).pane = pane;
+      const host = document.querySelector("#host")!;
+      host.append(pane.element);
+      (globalThis as any).narrationPane = pane;
+      await pane.refresh();
     });
+    const refresh = () => page.evaluate(() => (globalThis as any).narrationPane.refresh());
+    const hide = () => page.evaluate(() => (globalThis as any).narrationPane.hide());
+    const counters = () => page.evaluate(() => (globalThis as any).__state.counters);
+    const testVoice = page.locator("#settings-narration-test");
+    const save = page.locator("#settings-narration-save");
+    assert.equal(await testVoice.isDisabled(), true);
+    assert.equal((await counters()).checks, 0);
+    assert.equal((await counters()).tests, 0);
+    await page.evaluate(() => {
+      const app = (globalThis as any).demoCreator;
+      const get = app.getNarrationSettings;
+      app.getNarrationSettings = async () => {
+        const snapshot = await get();
+        await new Promise<void>(resolve => { (globalThis as any).__releaseRefresh = resolve; });
+        return snapshot;
+      };
+      (globalThis as any).__pendingRefresh = (globalThis as any).narrationPane.refresh();
+      app.getNarrationSettings = get;
+    });
+    await page.locator("#settings-narration-check-account").click();
+    await page.evaluate(async () => {
+      (globalThis as any).__releaseRefresh();
+      await (globalThis as any).__pendingRefresh;
+    });
+    assert.equal(await testVoice.isEnabled(), true);
+    await refresh();
+    assert.equal(await testVoice.isEnabled(), true);
+    assert.match(await page.locator("#host").innerText(), /checked@example\.com.*Principal: current/);
+    assert.equal((await counters()).tests, 0);
     await page.locator("#settings-narration-resource").fill("/resource/one");
     await page.locator("#settings-narration-region").fill("westus");
-    await page.locator("#settings-narration-voice").fill("en-US-JennyNeural");
+    await page.locator("#settings-narration-voice").fill("en-US-OtherNeural");
+    await refresh();
+    assert.equal(await page.locator("#settings-narration-voice").inputValue(), "en-US-OtherNeural");
     await page.locator("#settings-narration-test").click();
-    await page.waitForTimeout(50);
+    await refresh();
+    assert.equal(await page.locator("#settings-narration-resource").inputValue(), "/resource/one");
+    assert.equal(await testVoice.isDisabled(), true);
+    assert.equal(await save.isDisabled(), true);
     assert.equal(
       await page.evaluate(() => typeof (globalThis as any).__resolveTest),
       "function",
@@ -124,25 +181,54 @@ test("Narration Settings rejects a late edit result and keeps a failed Save test
 
     await page.locator("#settings-narration-test").click();
     await page.waitForFunction(() => !(document.querySelector("#settings-narration-save") as HTMLButtonElement).disabled);
-    assert.match(await page.locator("#host").textContent() ?? "", /author@example\.com/);
+    await refresh();
+    assert.equal(await page.locator("#settings-narration-resource").inputValue(), "/resource/two");
+    assert.equal(await save.isEnabled(), true);
+    assert.match(await page.locator("#host").textContent() ?? "", /checked@example\.com/);
     await page.locator("#settings-narration-play").click();
     await page.waitForFunction(() =>
-      (globalThis as any).__state.played || (globalThis as any).__state.playbackFailed);
-    assert.equal(await page.evaluate(() => (globalThis as any).__state.played), true);
-    assert.equal(await page.evaluate(() => (globalThis as any).__state.playbackFailed), false);
+      (globalThis as any).__state.counters.played || (globalThis as any).__state.counters.playbackFailed);
+    assert.equal((await counters()).played, true);
+    await hide();
+    assert.equal((await counters()).paused, 1);
+    await refresh();
+    assert.equal(await page.locator("#settings-narration-play").isHidden(), true);
     await page.locator("#settings-narration-save").click();
+    await refresh();
     assert.equal(await page.locator("#settings-narration-resource").isDisabled(), true);
     assert.equal(await page.locator("#settings-narration-test").isDisabled(), true);
     await page.evaluate(() => (globalThis as any).__releaseSave());
     await page.waitForFunction(() => !(document.querySelector("#settings-narration-resource") as HTMLInputElement).disabled);
     assert.match(await page.locator(".settings-status").textContent() ?? "", /could not be saved/);
     assert.equal(await page.locator("#settings-narration-save").isDisabled(), false);
-    assert.deepEqual(await page.evaluate(() => (globalThis as any).__state), {
-      cancelled: 1,
-      saveCalls: 1,
-      played: true,
-      playbackFailed: false,
+    await save.click();
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await testVoice.isDisabled(), true);
+    assert.equal((await counters()).saveCalls, 2);
+    await page.locator("#settings-narration-check-account").click();
+    await testVoice.click();
+    await hide();
+    assert.equal((await counters()).cancelled, 3);
+    await page.evaluate(() => (globalThis as any).__resolveTest());
+    await refresh();
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await page.locator("#settings-narration-play").isHidden(), true);
+    await testVoice.click();
+    assert.equal(await save.isEnabled(), true);
+    await page.locator("#settings-narration-voice").fill("en-US-ThirdNeural");
+    assert.equal((await counters()).cancelled, 4);
+    await refresh();
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await page.locator("#settings-narration-voice").inputValue(), "en-US-ThirdNeural");
+    await page.evaluate(() => {
+      const app = (globalThis as any).demoCreator;
+      const test = app.testNarration;
+      app.testNarration = (value: object) => test({ ...value, voice: "en-US-DifferentNeural" });
     });
+    await testVoice.click();
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await page.locator("#settings-narration-play").isHidden(), true);
+    assert.equal((await counters()).saveCalls, 2);
   } finally {
     await browser.close();
   }
