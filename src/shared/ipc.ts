@@ -207,7 +207,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
   getVoicePreferences(): Promise<import("./voice.js").VoicePreferences>;
   setVoicePreferences(preferences: import("./voice.js").VoicePreferences): Promise<void>;
   getNarrationSettings(): Promise<import("./narration.js").SpeechSettingsState>;
-  testNarration(request: import("./narration.js").SpeechSelection & { requestId: string }): Promise<import("./narration.js").SpeechTestResult>;
+  checkNarrationAccount(requestId: string): Promise<import("./narration.js").SpeechSettingsState>;
+  testNarration(request: import("./narration.js").TestSpeechRequest): Promise<import("./narration.js").SpeechTestResult>;
   cancelNarrationTest(requestId: string): Promise<void>;
   saveNarration(testRevision: string): Promise<import("./narration.js").SpeechSettingsState>;
   openMicrophonePreferences(): Promise<void>;

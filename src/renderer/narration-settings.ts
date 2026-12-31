@@ -1,3 +1,7 @@
+import {
+  sameSpeechIdentity, type SavedSpeechConfiguration, type SpeechIdentity, type SpeechSelection,
+  type SpeechSettingsState,
+} from "../shared/narration.js";
 import { settingsRow, settingsSection } from "./settings-layout.js";
 
 export interface NarrationSettingsPane {
@@ -22,11 +26,13 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
 
   const account = document.createElement("p");
   account.className = "settings-row-description";
+  account.setAttribute("aria-live", "polite");
+  const checkAccountButton = button("Check account", "settings-narration-check-account");
   section.append(row(
     "Azure account",
-    account,
-    "Sign in with the Azure CLI. Use az account show to view the active account, and az login or az account set to change it.",
-  ));
+    checkAccountButton,
+    "Use az login to sign in to the Azure command-line interface (CLI). Use az account set to switch subscriptions.",
+  ), account);
 
   const sample = document.createElement("p");
   sample.textContent = "Demo Creator keeps every spoken word aligned with the story.";
@@ -43,7 +49,6 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
   status.className = "settings-status";
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
-  saveButton.disabled = true;
   section.append(
     row(
       "Test and save",
@@ -54,11 +59,22 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
     status,
   );
 
+  let checked: SpeechIdentity | null = null;
   let requestId: string | null = null;
-  let testedRevision: string | null = null;
+  let tested: { requestId: string; testRevision: string; configuration: SavedSpeechConfiguration } | null = null;
   let sampleUrl: string | null = null;
   let sampleAudio: HTMLAudioElement | null = null;
-  let busy = false;
+  let saving = false;
+  let draftDirty = false;
+  let generation = 0;
+
+  function updateControls(): void {
+    checkAccountButton.disabled = saving || !!requestId;
+    testButton.disabled = saving || !!requestId || !checked;
+    cancelButton.hidden = !requestId;
+    saveButton.disabled = saving || !tested || !selectionMatches(tested.configuration);
+  }
+  updateControls();
 
   function stopSample(): void {
     sampleAudio?.pause();
@@ -67,157 +83,191 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
     playButton.hidden = true;
   }
 
-  const invalidate = async () => {
-    testedRevision = null;
-    saveButton.disabled = true;
+  function invalidate(): void {
+    const current = ++generation;
+    const cancelled = requestId ?? tested?.requestId;
+    requestId = null;
+    tested = null;
     stopSample();
-    if (requestId) {
-      const cancelled = requestId;
-      requestId = null;
-      try {
-        await window.demoCreator.cancelNarrationTest(cancelled);
-      } catch (error) {
+    updateControls();
+    if (cancelled) {
+      void window.demoCreator.cancelNarrationTest(cancelled).catch((error: unknown) => {
+        if (generation !== current) return;
         status.textContent = error instanceof Error
           ? error.message
-          : "The Narration test could not be cancelled.";
-      }
+          : "The Narration request could not be cancelled.";
+      });
     }
-  };
+  }
   for (const control of [resourceId, region, voice]) {
     control.addEventListener("input", () => {
-      void invalidate();
-      status.textContent = "Selection changed. Test this selection before saving.";
+      draftDirty = true;
+      invalidate();
+      status.textContent = checked
+        ? "Selection changed. Test this selection before saving."
+        : "Select Check account before testing the voice.";
     });
   }
 
-  testButton.addEventListener("click", async () => {
-    if (busy) return;
-    await invalidate();
-    busy = true;
+  checkAccountButton.addEventListener("click", () => void runRequest("account"));
+  testButton.addEventListener("click", () => void runRequest("voice"));
+
+  async function runRequest(action: "account" | "voice"): Promise<void> {
+    if (requestId || saving) return;
+    const checkAccount = action === "account";
+    generation++;
+    tested = null;
+    stopSample();
     const activeRequest = requestId = crypto.randomUUID();
-    testButton.disabled = true;
-    cancelButton.hidden = false;
-    status.textContent = "Testing Narration voice…";
+    if (checkAccount) renderAccount(null);
+    updateControls();
+    status.textContent = checkAccount ? "Checking the Azure account…" : "Testing Narration voice…";
     try {
+      if (checkAccount) {
+        const state = await window.demoCreator.checkNarrationAccount(activeRequest);
+        if (requestId !== activeRequest) return;
+        renderAccount(state.checkedIdentity);
+        status.textContent = state.checkedIdentity
+          ? "Review the account, then select Test voice."
+          : "Select Check account again.";
+        return;
+      }
+      if (!checked) throw new Error("Select Check account before testing the voice.");
       const result = await window.demoCreator.testNarration({
         requestId: activeRequest,
+        checkedIdentity: checked,
         resourceId: resourceId.value,
         region: region.value,
         voice: voice.value,
       });
       if (requestId !== activeRequest) return;
-      testedRevision = result.testRevision;
+      if (!selectionMatches(result.tested) || !sameSpeechIdentity(checked, result.tested)) {
+        status.textContent = "Selection changed. Check the account and test the current selection again.";
+        invalidate();
+        return;
+      }
+      if (result.requiresSave) {
+        tested = { requestId: activeRequest, testRevision: result.testRevision, configuration: result.tested };
+      } else {
+        draftDirty = false;
+      }
       sampleUrl = `data:audio/wav;base64,${result.wavBase64}`;
-      renderAccount(result.tested);
       playButton.hidden = false;
-      saveButton.disabled = !result.requiresSave;
       status.textContent = result.requiresSave
         ? "The voice test passed. Play the sample, then Save."
         : "The saved Narration voice is ready.";
     } catch (error) {
       if (requestId !== activeRequest) return;
-      status.textContent = error instanceof Error ? error.message : "The Narration test failed.";
-      account.textContent = "";
+      status.textContent = error instanceof Error ? error.message : "The Narration request failed.";
+      if (!checkAccount) await syncAfterError();
     } finally {
-      if (requestId === activeRequest || requestId === null) {
-        busy = false;
+      if (requestId === activeRequest) {
         requestId = null;
-        testButton.disabled = false;
-        cancelButton.hidden = true;
+        updateControls();
       }
     }
-  });
-  cancelButton.addEventListener("click", async () => {
-    const current = requestId;
-    if (!current) return;
-    try {
-      await window.demoCreator.cancelNarrationTest(current);
-    } catch (error) {
-      status.textContent = error instanceof Error
-        ? error.message
-        : "The Narration test could not be cancelled.";
-      return;
-    }
-    requestId = null;
-    busy = false;
-    testButton.disabled = false;
-    cancelButton.hidden = true;
-    status.textContent = "Narration test cancelled.";
+  }
+  cancelButton.addEventListener("click", () => {
+    invalidate();
+    status.textContent = "Narration request cancelled.";
   });
   playButton.addEventListener("click", async () => {
     if (!sampleUrl) return;
     sampleAudio?.pause();
-    sampleAudio = new Audio(sampleUrl);
+    const audio = sampleAudio = new Audio(sampleUrl);
     try {
-      await sampleAudio.play();
+      await audio.play();
     } catch {
-      status.textContent = "The Narration sample could not play.";
+      if (sampleAudio === audio) status.textContent = "The Narration sample could not play.";
     }
   });
   saveButton.addEventListener("click", async () => {
-    if (!testedRevision) return;
-    saveButton.disabled = true;
-    testButton.disabled = true;
+    if (saving || !tested || !selectionMatches(tested.configuration)) return;
+    generation++;
+    saving = true;
+    updateControls();
     for (const control of [resourceId, region, voice]) control.disabled = true;
     try {
-      const state = await window.demoCreator.saveNarration(testedRevision);
-      testedRevision = null;
-      renderState(state);
-      status.textContent = "Narration voice saved.";
+      const state = await window.demoCreator.saveNarration(tested.testRevision);
+      tested = null;
+      draftDirty = false;
+      renderAccount(state.checkedIdentity);
+      status.textContent = state.ready ? "Narration voice saved." : state.reason;
     } catch (error) {
       status.textContent = error instanceof Error ? error.message : "The Narration settings could not be saved.";
-      saveButton.disabled = false;
+      await syncAfterError();
     } finally {
-      testButton.disabled = false;
+      saving = false;
+      updateControls();
       for (const control of [resourceId, region, voice]) control.disabled = false;
     }
   });
 
-  async function refresh(): Promise<void> {
-    status.textContent = "Checking saved Narration settings…";
+  function syncAuthorization(state: SpeechSettingsState): void {
+    renderAccount(state.checkedIdentity);
+    if (tested && (!state.checkedIdentity || state.tested?.revision !== tested.configuration.revision ||
+        !sameSpeechIdentity(tested.configuration, state.checkedIdentity) || !selectionMatches(tested.configuration))) {
+      invalidate();
+    }
+    updateControls();
+  }
+
+  async function syncAfterError(): Promise<void> {
+    const current = generation;
     try {
       const state = await window.demoCreator.getNarrationSettings();
-      const current = state.tested ?? state.saved;
-      if (current) {
-        resourceId.value = current.resourceId;
-        region.value = current.region;
-        voice.value = current.voice;
-        renderAccount(current);
-      }
-      renderState(state);
+      if (generation === current) syncAuthorization(state);
     } catch {
+      if (generation !== current) return;
+      renderAccount(null);
+      tested = null;
+      stopSample();
+      status.textContent = "Narration settings could not be read. Check the account and test the voice again.";
+    }
+  }
+
+  async function refresh(): Promise<void> {
+    if (requestId || saving) return;
+    const current = ++generation;
+    try {
+      const state = await window.demoCreator.getNarrationSettings();
+      if (generation !== current) return;
+      if (state.saved && !draftDirty && !tested) {
+        resourceId.value = state.saved.resourceId;
+        region.value = state.saved.region;
+        voice.value = state.saved.voice;
+      }
+      syncAuthorization(state);
+      status.textContent = !checked ? "Select Check account before testing the voice."
+        : tested ? "The voice test passed. Select Save to use this voice."
+        : draftDirty ? "Selection changed. Test this selection before saving."
+        : state.ready ? "Narration voice is ready." : state.reason;
+    } catch {
+      if (generation !== current) return;
+      renderAccount(null);
+      invalidate();
       status.textContent = "Narration settings could not be read.";
     }
   }
 
-  function renderState(state: Awaited<ReturnType<typeof window.demoCreator.getNarrationSettings>>): void {
-    if (!testedRevision) saveButton.disabled = true;
-    status.textContent = state.ready
-      ? "Narration voice is ready."
-      : state.reason ?? "Narration voice is not ready.";
+  function selectionMatches(value: SpeechSelection): boolean {
+    return value.resourceId.trim() === resourceId.value.trim() &&
+      value.region.trim() === region.value.trim() &&
+      value.voice.trim() === voice.value.trim();
   }
 
-  function renderAccount(value: {
-    account: string;
-    tenantId: string;
-    subscriptionId: string;
-  }): void {
-    account.textContent = `Account: ${value.account}\nTenant: ${value.tenantId}\nSubscription: ${value.subscriptionId}`;
+  function renderAccount(value: SpeechIdentity | null): void {
+    checked = value;
+    account.textContent = value
+      ? `Account: ${value.account} · Tenant: ${value.tenantId} · Principal: ${value.principalId} · Subscription: ${value.subscriptionId}`
+      : "";
   }
 
   return { element: section, refresh, hide: () => {
-    stopSample();
-    if (requestId) {
-      const current = requestId;
-      requestId = null;
-      busy = false;
-      testButton.disabled = false;
-      cancelButton.hidden = true;
-      void window.demoCreator.cancelNarrationTest(current).catch((error: unknown) => {
-        status.textContent = error instanceof Error
-          ? error.message
-          : "The Narration test could not be cancelled.";
-      });
+    if (requestId) invalidate();
+    else {
+      if (!saving) generation++;
+      stopSample();
     }
   } };
 }

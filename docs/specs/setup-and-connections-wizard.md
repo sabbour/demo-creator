@@ -197,12 +197,15 @@ Requirement IDs use the prefix `SET`.
 **SET-37 — Choose a voice.** For [local MP4 export](./render-and-delivery.md#local-mp4-export),
 add **Narration** to Settings, separate from **Voice input** (local
 dictation). Use the existing Settings rows, search and keyboard navigation.
-Show the Azure command-line interface (CLI) account, tenant and subscription
-in use. Let the author specify an existing Speech or Foundry resource
+Show the Azure command-line interface (CLI) account, tenant, principal ID and subscription
+selected for the next test. **Check account** reads the CLI identity on an
+explicit action and displays it before **Test voice** is enabled. Require
+this check after restart and after an identity mismatch. Let the author
+specify an existing Speech or Foundry resource
 by its full Azure resource ID, its Azure region and a voice short name.
 Explain how to sign in or switch accounts with the Azure CLI.
 Apply SET-36 to setup. Opening Settings
-reads local state; it does not start synthesis.
+reads local state without contacting Azure.
 
 **SET-38 — Test and save.** Show the fixed sample sentence and explain
 that **Test voice** sends it to Azure Speech and can incur charges. Test
@@ -215,6 +218,12 @@ cannot authorize Save. A failed test or write keeps the last saved selection.
 After restart, show the saved values and require a fresh test before use.
 A successful test of unchanged saved values restores readiness immediately.
 For a new selection, readiness starts when Save succeeds.
+An identity mismatch revokes the current test authorization and readiness.
+Switching back to the earlier account still requires a new account check and
+voice test. Refresh preserves unsaved fields and cannot enable Save for a
+different displayed selection. Leaving Narration stops sample playback and
+cancels its test. Keep another synthesis request blocked until the previous
+request finishes closing; report a stalled shutdown and its recovery action.
 Distinguish sign-in, access, resource or region, voice, timing, timeout and
 save failures. Give a specific retry action and keep keyboard focus in context.
 
@@ -695,7 +704,8 @@ using the store's saved manifest, not PATH lookup.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Narration saves the tested voice separately from dictation (SET-37–39). | With fake CLI and Speech providers, test a draft, change the voice during the request, then test and save again. Restart and check the saved identifiers, fresh-test prompt, unchanged dictation and zero background requests. Fail sign-in, access, region, voice and save separately. Verify recovery text, keyboard access and preservation of the prior selection. | Planned |
-| Speech requests stay bound to the chosen account and resource. | Reject untrusted frames, malformed IDs and a stale test. Switch principals in the same tenant and subscription during token acquisition and expect zero Speech calls. Inspect the fake provider request and scan renderer replies, logs, settings and project files for seeded credentials and raw failures. | Planned |
+| Speech requests stay bound to the chosen account and resource. | Reject untrusted frames, malformed IDs and a stale test. Switch principals in the same tenant and subscription after **Check account** or during token acquisition and expect zero synthesis calls. Switch back and verify that Save and synthesis still require a fresh check and test. Inspect the fake provider request and scan renderer replies, logs, settings and project files for seeded credentials and raw failures. | Planned |
+| Narration preserves the draft and stops work when the author leaves. | Refresh while testing another voice. Verify that the fields and Save match the tested voice. Leave during playback and during a request. Delay shutdown, verify that a second request cannot start, then acknowledge shutdown and retry. | Planned |
 | SET-36 requires connected Copilot for setup while preserving local work and checks. | Cover first start, Settings entry, saved setup, failed/checking readiness, disconnect before an effect, and reconnect. Assert the connection-required message, reachable Copilot connection/check actions, no host-authored offline setup fallback, no Foundry substitution for the setup prerequisite, preserved drafts, and deliberate continuation with current approvals. Run existing guarded local editing, saving, recovery, and deterministic tool checks while disconnected; assert no automatic model call or resource effect. | Planned |
 | Each connection's **Test** reports Needs sign-in when signed out, Missing permission when a required action is denied, Missing resource when a required resource is absent, and Connected when all checks pass. | Integration test per connection with test accounts set up for each state. | Planned |
 | A denied sharing link (`logicalPermissionAccessDenied`) with working read and write shows Connected with a warning and manual sharing guidance. | Test with a stubbed Graph response. | Planned |

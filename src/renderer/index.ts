@@ -16217,7 +16217,9 @@ function applySettingsSearch(): void {
   }
   settingsCopilotResults.hidden = activeSettingsSection !== "copilot" || !copilotMatches;
   settingsVoiceResults.hidden = activeSettingsSection !== "voice" || !voiceMatches;
+  const narrationWasVisible = !settingsNarrationResults.hidden;
   settingsNarrationResults.hidden = activeSettingsSection !== "narration" || !narrationMatches;
+  if (narrationWasVisible && settingsNarrationResults.hidden) narrationPane.hide();
   settingsPackPreviewResults.hidden = activeSettingsSection !== "pack-preview" || !packPreviewMatches;
   videoToolsPane.host.hidden = activeSettingsSection !== "video" || !videoMatches;
   permissionPane.host.hidden = activeSettingsSection !== "permissions" || !permissionsMatch;
@@ -16225,7 +16227,6 @@ function applySettingsSearch(): void {
   settingsProjectEmpty.hidden = activeSettingsSection !== "project" || Boolean(settingsProjectFilePath);
   settingsSearchNoResults.hidden = Object.values(matches).some(Boolean);
   if (activeSettingsSection !== previousSection) {
-    if (previousSection === "narration") narrationPane.hide();
     refreshSettingsSection(activeSettingsSection);
   }
   renderSettingsBreadcrumb();
@@ -27585,7 +27586,9 @@ for (const [category, select] of [
 }
 settingsSearchInput.addEventListener("input", () => {
   settingsSearchQuery = settingsSearchInput.value.trim().toLocaleLowerCase().replace(/[-_\s]+/g, " ");
+  const narrationFiltered = activeSettingsSection === "narration" && settingsNarrationResults.hidden;
   applySettingsSearch();
+  if (narrationFiltered && !settingsNarrationResults.hidden) void narrationPane.refresh();
 });
 localVoiceRetryButton.addEventListener("click", () => {
   void refreshLocalVoiceSetupStatus();
