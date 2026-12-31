@@ -2744,6 +2744,200 @@ test("icon candidate selectors use DOM ancestry and same-tag sibling positions",
   await control.stop();
 });
 
+async function settleDiscovery(t: import("node:test").TestContext, delayMs = 250) {
+  for (let i = 0; i < 2; i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(delayMs);
+  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+test("icon discovery renews the idle deadline for new icons but keeps the overall limit", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { page } = makePage();
+  const { control } = makeControl({ pages: [page] });
+  await control.share(browserId, true);
+  const discover = getTool(control, "browser_discover_icon_inventory");
+  let count = 1_466;
+  let duplicate = false;
+  Object.assign(page, {
+    locator: (selector: string) => selector === "img, svg" ? {
+      count: async () => count,
+      evaluateAll: async (_fn: unknown, range: { offset?: number; limit: number }) => {
+        if (range.offset === undefined) return { supported: true, fingerprint: "grid", count };
+        t.mock.timers.tick(45_000);
+        const offset = range.offset;
+        return Array.from({ length: Math.min(range.limit, count - offset) }, (_, index) => {
+          const id = duplicate ? 0 : offset + index;
+          return { stableId: `id-${id}`, name: `Icon ${id}`, selector: `#icon-${id}`, kind: "svg" };
+        });
+      },
+    } : { count: async () => 0 },
+  });
+  const scan = async () => {
+    const pending = discover({ expectedTotal: count });
+    await settleDiscovery(t);
+    return pending;
+  };
+  const result = await scan();
+  assert.equal(typeof result, "string", JSON.stringify(result));
+  const full = JSON.parse(result as string);
+  assert.equal(full.totalCount, 1_466);
+  assert.equal(full.partial, false);
+  assert.equal(control.discoveredInventorySummary()?.inventoryHash, full.inventoryHash);
+
+  duplicate = true;
+  assert.match((await scan() as { textResultForLlm: string }).textResultForLlm, /90 seconds/u);
+  duplicate = false;
+  count = 8_000;
+  assert.match((await scan() as { textResultForLlm: string }).textResultForLlm, /10 minutes/u);
+  assert.equal(control.discoveredInventorySummary()?.inventoryHash, full.inventoryHash);
+  await control.stop();
+});
+
+test("a late icon batch cannot replace a retry after timeout or cancellation", async (t) => {
+  const { path: directory } = await makeTestDirectory(undefined, ".discovery-retry-");
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { page } = makePage();
+  const progress: number[] = [];
+  const control = new BrowserAgentControl({
+    packInventoryDirectory: directory,
+    inventoryDirectory: () => path.join(directory, "history"),
+    getOwnerToken: () => ({ kind: "pack", id: "retry", generation: 1, packScopeKey: "pack:retry" }),
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => undefined,
+    onToolProgress: (_id, completed) => progress.push(completed),
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const tool = control.packTools().find((item) => item.name === "browser_discover_icon_inventory")!;
+  for (const reason of ["timeout", "cancel"]) {
+    const held = deferred<void>();
+    const started = deferred<void>();
+    let first = true;
+    Object.assign(page, {
+      locator: (selector: string) => selector === "img, svg" ? {
+        count: async (): Promise<number> => 1,
+        evaluateAll: async (_fn: unknown, range: { offset?: number }) => {
+          if (range.offset === undefined) return { supported: true, fingerprint: "grid", count: 1 };
+          const id = first ? "old" : "new";
+          if (first) {
+            first = false;
+            started.resolve();
+            await held.promise;
+          }
+          return [{ stableId: id, name: id, selector: `#${id}`, kind: "svg" }];
+        },
+      } : { count: async () => 0 },
+    });
+    const controller = new AbortController();
+    const scan = async (signal: AbortSignal) => {
+      const pending = tool.handler!({ expectedTotal: 2 }, {
+        toolName: tool.name, sessionId: "test", toolCallId: reason, arguments: {}, signal,
+      });
+      await settleDiscovery(t);
+      return pending;
+    };
+    const abandoned = scan(controller.signal);
+    await started.promise;
+    if (reason === "cancel") controller.abort();
+    else t.mock.timers.tick(90_000);
+    const failure = await abandoned as { resultType: string; textResultForLlm: string };
+    assert.equal(failure.resultType, "failure");
+    assert.match(failure.textResultForLlm, reason === "cancel" ? /cancelled/u : /90 seconds/u);
+    const retry = JSON.parse(await scan(new AbortController().signal) as string);
+    assert.equal(retry.partial, true);
+    assert.equal(retry.countGap, 1);
+    assert.deepEqual(retry.sampleNames, ["new"]);
+    held.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(control.discoveredInventorySummary()?.inventoryHash, retry.inventoryHash);
+    const saved = JSON.parse(await fs.readFile(path.join(directory, "pack__retry.json"), "utf8"));
+    assert.equal(saved.inventoryHash, retry.inventoryHash);
+    assert.deepEqual(await fs.readdir(path.join(directory, "history")), [`${retry.inventoryHash}.json`]);
+    assert.deepEqual(progress.splice(0), [1]);
+  }
+  await control.stop();
+});
+
+test("a linked icon retry cannot mistake a folder from an abandoned scan for the whole collection", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const root = "https://files.test/icons/";
+  const folder = `${root}folder/`;
+  const source = makePage(root);
+  const { control } = makeControl({ pages: [source.page] });
+  await control.share(browserId, true);
+  const discover = getTool(control, "browser_discover_icon_inventory");
+  const navigation = deferred<void>();
+  const visits: string[] = [];
+  let reads = 0;
+  Object.assign(source.page, {
+    goto: async (address: string) => {
+      visits.push(address);
+      source.address = address;
+      await navigation.promise;
+    },
+    evaluate: async () => {
+      if (++reads % 4 !== 0) return 1;
+      return { found: true, links: [source.address === root ? folder : `${folder}storage.svg`] };
+    },
+  });
+  const first = discover({ source: "linkedFiles", followFolders: true });
+  await settleDiscovery(t, 150);
+  assert.deepEqual(visits, [folder]);
+  t.mock.timers.tick(90_000);
+  assert.equal((await first as { resultType: string }).resultType, "failure");
+  const retry = discover({ source: "linkedFiles", followFolders: true });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(reads, 4);
+  navigation.resolve();
+  assert.match((await retry as { textResultForLlm: string }).textResultForLlm, /Return to the start/u);
+  assert.equal(control.discoveredInventorySummary(), null);
+  assert.deepEqual(visits, [folder]);
+  source.address = root;
+  const restarted = discover({ source: "linkedFiles", followFolders: true });
+  await settleDiscovery(t, 150);
+  await settleDiscovery(t, 150);
+  const result = JSON.parse(await restarted as string);
+  assert.deepEqual(result.sampleNames, ["Storage"]);
+  assert.deepEqual(visits, [folder, folder, root]);
+  assert.equal(source.address, root);
+  await control.stop();
+});
+
+test("linked icon discovery counts new icons, not alternate variants, as progress", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const root = "https://files.test/icons/";
+  const source = makePage(root);
+  const { control } = makeControl({ pages: [source.page] });
+  await control.share(browserId, true);
+  const discover = getTool(control, "browser_discover_icon_inventory");
+  const variants = ["light", "dark", "plain"];
+  let reads = 0;
+  let duplicate = false;
+  Object.assign(source.page, {
+    evaluate: async () => {
+      if (++reads % 4 !== 0) return 1;
+      if (source.address === root) return { found: true, links: variants.map((v) => `${root}${v}/`) };
+      t.mock.timers.tick(46_000);
+      const name = duplicate ? "storage" : `icon-${reads}`;
+      return { found: true, links: [`${source.address}${name}.svg`] };
+    },
+  });
+  const scan = async () => {
+    const pending = discover({ source: "linkedFiles", followFolders: true, preferVariants: variants });
+    for (let i = 0; i <= variants.length; i++) await settleDiscovery(t, 150);
+    return pending;
+  };
+  const full = JSON.parse(await scan() as string);
+  assert.equal(full.totalCount, 3);
+  duplicate = true;
+  assert.match((await scan() as { textResultForLlm: string }).textResultForLlm, /90 seconds/u);
+  assert.equal(control.discoveredInventorySummary()?.inventoryHash, full.inventoryHash);
+  await control.stop();
+});
+
 test("browser_discover_icon_inventory enumerates icons without downloading and reports empty pages", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
