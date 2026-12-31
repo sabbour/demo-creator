@@ -179,6 +179,35 @@ test("paired component structure requires one root and earlier parent indexes", 
   }) ?? "", /could not read/u);
 });
 
+test("truncated capture suggests uncovered sibling regions before covered descendants", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<main id="catalog">${Array.from({ length: 4 }, (_, section) =>
+      `<section data-section="${section}">${Array.from({ length: 60 }, (_, row) =>
+        `<button>Row ${row}</button>`).join("")}</section>`).join("")}</main>`);
+    const paired = await capturePairedComponentSnapshot({
+      page, target: { selector: "#catalog" },
+      observe: async () => ({
+        snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+        scopeKey: "pack", selector: "#catalog", viewport: { width: 800, height: 600, scale: 1 },
+      }),
+      capture: async () => "image",
+    });
+    assert.equal(paired.structure.status, "gap");
+    const targets = paired.structure.captureTargets ?? [];
+    assert.equal(targets.length, 4);
+    for (const target of targets) {
+      const section = await page.locator(target.selector).evaluate((element) =>
+        element.closest("section")?.getAttribute("data-section"));
+      assert.notEqual(section, null);
+    }
+    const sections = await Promise.all(targets.map((target) => page.locator(target.selector).evaluate((element) =>
+      element.closest("section")?.getAttribute("data-section"))));
+    assert.deepEqual([...new Set(sections)].sort(), ["0", "1", "2", "3"]);
+  } finally { await browser.close(); }
+});
+
 test("paired component capture reports empty evidence as gaps while preserving screenshots", async () => {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -265,6 +294,9 @@ test("paired component capture keeps its image but reports stale, failed, and tr
     assert.equal(truncated.structure.status, "gap");
     assert.equal(truncated.structure.data?.truncated, true);
     assert.match(truncated.structure.gap ?? "", /limit/u);
+    assert.equal(truncated.structure.captureTargets?.length, 4);
+    assert.ok(truncated.structure.captureTargets?.every((target) => !target.selector.includes("#") &&
+      target.selector.length <= 256));
 
     const failed = await capturePairedComponentSnapshot({
       page,
@@ -356,6 +388,7 @@ test("paired component capture stores complete structure above the agent output 
     });
     assert.equal(paired.structure.status, "paired");
     assert.equal((paired.structure.data?.nodes as unknown[]).length, 37);
+    assert.equal(paired.structure.captureTargets?.length, 4);
   } finally {
     await browser.close();
   }

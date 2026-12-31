@@ -88,10 +88,12 @@ test("a newly opened target can be discarded after CDP connection failure", asyn
     open: async () => ({ kind: "ready" as const, browserId: "agent-browser" }),
   };
   const closes: Array<[string, boolean | undefined]> = [];
+  const calls: string[] = [];
   const controller = {
-    ownedControlTarget: () => null,
+    ownedControlTarget: (_window: unknown, browserId?: string) =>
+      browserId ? { browserId, port: 54202 } : null,
     listOwnedTabs: () => [],
-    navigateReference: async () => {},
+    navigateReference: async () => { calls.push("navigate"); },
     waitForAgentHandoff: async () => {},
     returnControlForAgent: async () => {},
     stateV3: async () => ({ kind: "ready" as const, controlState: "manual" as const, controlEpoch: 1 }),
@@ -116,10 +118,13 @@ test("a newly opened target can be discarded after CDP connection failure", asyn
     "https://iconcloud.design/",
     owner.token as never,
     () => true,
+    undefined,
+    async (target) => { calls.push(`observe:${target.browserId}`); },
   );
   await target.discard?.();
 
   assert.deepEqual(closes, [["agent-browser", true]]);
+  assert.deepEqual(calls, ["observe:agent-browser", "navigate"]);
 });
 
 test("a reused target can be discarded after CDP connection failure", async () => {

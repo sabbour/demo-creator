@@ -406,6 +406,7 @@ export interface ComponentCaptureObservation {
 export interface PairedComponentStructure {
   status: "paired" | "gap";
   targetChanged?: boolean;
+  captureTargets?: Array<{ selector: string; frame?: string }>;
   observation?: {
     browserId: string;
     tabId: string;
@@ -535,6 +536,12 @@ export async function capturePairedComponentSnapshot<T>(input: {
     revision: before.snapshot.revision,
     viewport: before.viewport,
   };
+  const captureTargets = complete.truncated === true ||
+    Buffer.byteLength(JSON.stringify(complete)) > componentCaptureLimits.outputBytes
+    ? await boundedCaptureOperation(captureChildTargets(input.page, before.selector ?? input.target.selector ?? "body", {
+        ...input.frameOptions, ...(before.frame ? { frame: before.frame } : {}),
+      }, complete.truncated === true), 1_000, "capture child targets").catch(() => [])
+    : [];
   if (complete.truncated === true) {
     return {
       capture,
@@ -543,7 +550,8 @@ export async function capturePairedComponentSnapshot<T>(input: {
         observation,
         data: complete,
         siteBuildId: beforeBuildId,
-        gap: "The structural read reached its limit. Refine the selected region and capture again.",
+        ...(captureTargets.length ? { captureTargets } : {}),
+        gap: "The structural read reached its limit. Capture the missing required parts in smaller child regions.",
       },
     };
   }
@@ -560,7 +568,74 @@ export async function capturePairedComponentSnapshot<T>(input: {
       },
     };
   }
-  return { capture, structure: { status: "paired", observation, data: complete, siteBuildId: beforeBuildId } };
+  return { capture, structure: { status: "paired", observation, data: complete, siteBuildId: beforeBuildId,
+    ...(captureTargets.length ? { captureTargets } : {}) } };
+}
+
+async function captureChildTargets(
+  page: Page, selector: string, frameOptions: CaptureFrameOptions, truncated: boolean,
+): Promise<Array<{ selector: string; frame?: string }>> {
+  const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
+  const selectors = await scope.locator.evaluate((root, input) => {
+    const visible = (element: Element) => {
+      const style = getComputedStyle(element);
+      const box = element.getBoundingClientRect();
+      return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+    };
+    const path = (element: Element): string => {
+      const parts: string[] = [];
+      let current: Element | null = element;
+      while (current && current !== current.ownerDocument.documentElement) {
+        let position = 1;
+        for (let sibling = current.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+          if (sibling.localName === current.localName) position++;
+        }
+        parts.unshift(`${CSS.escape(current.localName)}:nth-of-type(${position})`);
+        current = current.parentElement;
+      }
+      const selector = parts.join(" > ");
+      return selector.length <= 256 ? selector : "";
+    };
+    const covered = new Set(input.truncated
+      ? [root, ...Array.from(root.querySelectorAll("*")).slice(0, input.limit - 1)] : []);
+    const uncovered = (element: Element) => !covered.has(element) ||
+      Array.from(element.querySelectorAll("*")).some((child) => !covered.has(child) && visible(child));
+    const branches = Array.from(root.children).filter(visible).filter(uncovered);
+    const targets: string[] = [];
+    const add = (element: Element) => {
+      const selector = path(element);
+      if (selector && !targets.includes(selector)) {
+        targets.push(selector);
+        return true;
+      }
+      return false;
+    };
+    const find = (element: Element, depth: number): boolean => {
+      if (depth > 12 || !uncovered(element)) return false;
+      const children = Array.from(element.children).filter(visible);
+      if (children.length && (children.length === 1 || element.querySelectorAll("*").length > 40)) {
+        for (const child of children) if (find(child, depth + 1)) return true;
+        return false;
+      }
+      return !covered.has(element) && add(element);
+    };
+    for (const branch of branches) {
+      if (targets.length >= 4) break;
+      find(branch, 0);
+    }
+    if (targets.length < 4) {
+      for (const branch of branches) {
+        if (targets.length >= 4) break;
+        const children = Array.from(branch.querySelectorAll("*")).filter(visible);
+        for (const child of children) {
+          if (targets.length >= 4) break;
+          if (!covered.has(child) && child.querySelectorAll("*").length <= 40) add(child);
+        }
+      }
+    }
+    return targets;
+  }, { truncated, limit: componentCaptureLimits.elements });
+  return selectors.map((selector) => ({ selector, ...(scope.info ? { frame: scope.info.id } : {}) }));
 }
 
 type ComponentCaptureReadType = "styles" | "fonts" | "snapshot" | "state" | "breakpoints" | "css";

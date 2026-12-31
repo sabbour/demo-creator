@@ -42,11 +42,15 @@ the host's default build contract without asking the author to restate it.
    image with a bounded read of page structure and styles. For a smaller
    region, pass its `selector` or current `elementId` from `browser_snapshot`.
    If the tool returns `captureGap`, report the reason before taking more
-   evidence. For a structure size limit, select a smaller region. Request a
-   separate narrow snapshot only when the paired structure reports a concrete
-   gap. If the page loaded before sharing and build evidence is missing, ask
-   the author to keep sharing on and open the target from another page using
-   the address bar. Do not reload the page or repeat the same capture. Do not
+   evidence. For a structure size limit, use the returned `captureTargets`
+   selectors to capture the missing required parts separately; do not retry
+   the oversized region. When the tool omits structure from its response,
+   use the saved evidence and capture a child only for a missing required
+   part. Request a separate narrow snapshot only when the paired structure
+   reports a concrete gap. Demo Creator recovers an unobserved page load
+   automatically when safe. If it cannot recover, report the saved gap and
+   continue independent work; do not ask the author to navigate or reload.
+   Do not repeat the same capture. Do not
    count image-only evidence as a complete same-state measurement. Do not
    invent a CSS selector from page text.
 4. Batch related files with `pack_workspace_write_many`, the expected revision,

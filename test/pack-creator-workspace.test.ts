@@ -14789,6 +14789,7 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
   const browserId = "44444444-4444-4444-8444-444444444444";
   let currentBuildId: string | null = "workshop-2026.12.15";
   let structureDetail = "";
+  const captureTargets = [{ selector: "body > section:nth-of-type(1)" }];
   const harness = createHarness(
     async () => null,
     true,
@@ -14808,6 +14809,7 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
       assert.deepEqual(target, { selector: "body" });
       return { capture: await capture(), structure: {
         status: "paired", siteBuildId: currentBuildId,
+        ...(structureDetail ? { captureTargets } : {}),
         data: {
           nodes: [{ tag: "body", parentIndex: null, styleIndex: 0, detail: structureDetail }],
           styles: [{ color: "black" }],
@@ -14886,6 +14888,7 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
     nextStep?: string;
     omittedFields: string[];
     omissionReason: string;
+    captureTargets?: unknown[];
   };
   assert.equal(bounded.captureReason, "observation-unavailable");
   assert.ok(bounded.captureGap);
@@ -14893,6 +14896,8 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
   assert.equal(bounded.nextStep, bounded.captureGap);
   assert.ok(bounded.omittedFields.includes("structure"));
   assert.equal(bounded.omissionReason, "capture-result-size-limit");
+  assert.deepEqual(bounded.captureTargets, captureTargets);
+  assert.equal(bounded.nextStep, bounded.captureGap);
 
   currentBuildId = "workshop-2026.12.30";
   const completeRaw = await captureTool.handler!({

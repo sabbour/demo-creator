@@ -494,7 +494,7 @@ interface ActivePackChoiceRequest {
 const sha256: PackSha256V1 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
 const maxPendingBrowserCaptureBytes = 32 * 1024 * 1024;
-const pairedCaptureSizeGap = "The page structure and styles reached their size limit. Select a smaller region and capture again.";
+const pairedCaptureSizeGap = "The page structure and styles reached their size limit. Capture the missing required parts in smaller child regions.";
 
 function captureRead(value: PackCaptureResponseBindingResult | null | undefined): PackCaptureResponseRead {
   if (!value) return { tuple: null, reason: "observation-unavailable" };
@@ -1600,6 +1600,7 @@ export interface PackCreatorWorkspaceOptions {
     window: ReferenceBrowserWindow,
     target: { selector?: string; elementId?: string; frame?: string },
   ): Promise<string>;
+  prepareCaptureNavigation?(window: ReferenceBrowserWindow): Promise<boolean>;
   capturePairedComponentStructure?<T>(
     window: ReferenceBrowserWindow,
     target: { selector?: string; elementId?: string; frame?: string },
@@ -5641,6 +5642,7 @@ export class PackCreatorWorkspaceService {
             ...(input.elementId ? { elementId: input.elementId } : {}),
             ...(input.frame ? { frame: input.frame } : {}),
           };
+          await this.options.prepareCaptureNavigation?.(window);
           const failureKey = JSON.stringify([workspaceId, tabId, referenceId, surfaceId, targetId, profileId,
             input.stateId, target, input.actionSelector, input.interaction]);
           return await this.captureTargetFailures.run(failureKey, async () =>
@@ -5803,10 +5805,10 @@ export class PackCreatorWorkspaceService {
             const identityRead = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityRead;
             const paired = structure as PairedComponentStructure | null;
             const { evidence, hasPairedPayloads } = this.synthesizeDraftEvidence(window, capture, masking, geometry, paired, identityRead);
+            const structureGap = paired?.gap ?? (paired && !hasPairedPayloads
+              ? pairedComponentStructureDataGap(paired.data) ?? pairedCaptureSizeGap : null);
             const captureGap = [
-              paired?.gap ?? (paired && !hasPairedPayloads
-                ? pairedComponentStructureDataGap(paired.data) ?? pairedCaptureSizeGap
-                : null),
+              structureGap,
               capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity &&
                 !sanitizeSiteBuildId(paired?.siteBuildId) ? captureBuildGap(identityRead) : null,
             ].filter(Boolean).join(" ");
@@ -5838,15 +5840,24 @@ export class PackCreatorWorkspaceService {
             const recovery = captureGap
               ? missingReadOnlyOpenSignal
                 ? captureReason ? `${captureGap} ${followUp.nextStep}` : followUp.nextStep
-                : /capture (?:again|the current tab again)|select|wait|keep sharing|resolve/iu.test(captureGap)
+                : captureReason === "page-already-loaded" ||
+                  /capture (?:again|the current tab again)|select|wait|keep sharing|resolve/iu.test(captureGap)
                   ? captureGap
                   : `${captureGap} Capture again after the page is stable.`
               : followUp.nextStep;
+            const captureTargets = paired?.captureTargets;
+            const nextStep = captureTargets?.length
+              ? structureGap
+                ? `${recovery} Use the captureTargets selectors for the missing required parts.`
+                : captureGap ? recovery
+                  : "Use the saved evidence for this region. If a required part is missing, capture one of the captureTargets selectors separately."
+              : recovery;
             const response = {
               evidenceId: evidence.receipt.evidenceId,
               captureId: capture.captureId,
               ...(captureReason ? { captureReason } : {}),
               ...(captureGap ? { captureGap } : {}),
+              ...(captureTargets?.length ? { captureTargets } : {}),
               ...(structure ? {
                 structure: Object.assign({}, structure as PairedComponentStructure, {
                   evidenceId: evidence.receipt.evidenceId,
@@ -5864,7 +5875,7 @@ export class PackCreatorWorkspaceService {
                   "\"$capture.icon.N.path\", and \"$capture.icon.N.viewBox\"; the host fills them from this capture.",
               } : {}),
               ...(!captureGap ? followUp : {}),
-              ...(recovery ? { nextStep: recovery } : {}),
+              ...(nextStep ? { nextStep } : {}),
             };
             const serialized = JSON.stringify(response);
             if (Buffer.byteLength(serialized) <= toolResultByteLimit) return serialized;
@@ -5873,10 +5884,11 @@ export class PackCreatorWorkspaceService {
               captureId: response.captureId,
               ...(captureReason ? { captureReason } : {}),
               ...(captureGap ? { captureGap } : {}),
+              ...(captureTargets?.length ? { captureTargets } : {}),
               review: response.review,
-              ...(recovery ? { nextStep: recovery } : {}),
+              ...(nextStep ? { nextStep } : {}),
               omittedFields: Object.keys(response).filter((key) =>
-                !["evidenceId", "captureId", "captureReason", "captureGap", "review", "nextStep"].includes(key)),
+                !["evidenceId", "captureId", "captureReason", "captureGap", "captureTargets", "review", "nextStep"].includes(key)),
               omissionReason: "capture-result-size-limit",
               limitBytes: toolResultByteLimit,
             };
@@ -11416,6 +11428,23 @@ export class PackCreatorWorkspaceService {
       }
     }
     return workspace.service.selectEvidence(receipts, selection.binding);
+  }
+
+  async isCaptureReferenceUrl(window: ReferenceBrowserWindow, url: string): Promise<boolean> {
+    const snapshot = this.currentSnapshot(window);
+    if (!snapshot) return false;
+    const normalize = (value: string) => {
+      try {
+        const parsed = new URL(value);
+        parsed.hash = "";
+        return parsed.href;
+      } catch { return null; }
+    };
+    const address = normalize(url);
+    if (!address) return false;
+    const references = await Promise.all(snapshot.brief.sourceIds.map((id) =>
+      this.options.store.resolveReference(snapshot.workspaceId, id)));
+    return references.some((reference) => reference && normalize(reference) === address);
   }
 
   async captureBrowserEvidence(

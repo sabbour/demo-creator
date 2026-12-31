@@ -91,6 +91,7 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
       response.end(url.pathname === "/redirected" ? redirectHtml : html);
     }
   });
+
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
@@ -196,4 +197,43 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
     await browser.close();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+});
+
+test("early observation hashes permitted cross-origin scripts without granting page access", async (t) => {
+  const asset = "window.permittedAsset = true;";
+  const assetServer = createServer((_request, response) => {
+    response.setHeader("content-type", "application/javascript");
+    response.end(asset);
+  });
+  await new Promise<void>((resolve) => assetServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => assetServer.close(() => resolve())));
+  const assetAddress = assetServer.address();
+  assert.ok(assetAddress && typeof assetAddress === "object");
+  const assetOrigin = `http://127.0.0.1:${assetAddress.port}`;
+  const server = createServer((_request, response) => {
+    response.setHeader("content-type", "text/html");
+    response.end(`<script src="${assetOrigin}/asset.js"></script><main>Asset</main>`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const observer = new PackCaptureResponses();
+  assert.equal(await observer.observe(page, (url, main) =>
+    new URL(url).origin === (main ? origin : assetOrigin)), true);
+  await page.goto(origin);
+  const result = await observer.bind(page)("group-assets", page.url());
+  assert.equal(result.reason, null);
+  assert.deepEqual(result.tuple?.resources, [{ url: `${assetOrigin}/asset.js`, hash: hash(asset) }]);
+  const deniedPage = await browser.newPage();
+  const denied = new PackCaptureResponses();
+  assert.equal(await denied.observe(deniedPage, (_url, main) => main), true);
+  await deniedPage.goto(origin);
+  const deniedResult = await denied.bind(deniedPage)("group-denied", deniedPage.url());
+  assert.equal(deniedResult.reason, "resource-body-missing");
+  assert.deepEqual(deniedResult.tuple?.resources, []);
 });
