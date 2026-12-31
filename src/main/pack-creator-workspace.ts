@@ -337,6 +337,7 @@ import {
   pairedComponentStructureDataGap,
   type ComponentScreenshotComparison,
   type PairedComponentStructure,
+  type PairedComponentTarget,
 } from "./component-capture-tools.js";
 import {
   redactCandidateDesignFiles,
@@ -1885,7 +1886,7 @@ export interface PackCreatorWorkspaceOptions {
   prepareCaptureNavigation?(window: ReferenceBrowserWindow): Promise<boolean>;
   capturePairedComponentStructure?<T>(
     window: ReferenceBrowserWindow,
-    target: { selector?: string; elementId?: string; frame?: string },
+    target: PairedComponentTarget,
     operation: () => Promise<T>,
     readTimeoutMs?: number,
   ): Promise<{ capture: T; structure: PairedComponentStructure }>;
@@ -5833,8 +5834,8 @@ export class PackCreatorWorkspaceService {
       name: "pack_capture_evidence",
       description: "Capture masked full-viewport browser evidence for one required Component Pack screen and profile. " +
         "Use a real listed surface ID as surfaceId; pass a planned page-pattern or component ID as targetId. " +
-        "The host reads bounded page structure and styles. Pass a selector or current elementId only for a " +
-        "required standalone component or a concrete missing part of the paired page structure. " +
+        "The host captures the visible page layout and styles with the screenshot. Pass a selector or current " +
+        "elementId when a required component needs its own crop and detailed evidence. " +
         "For a captureGap, follow nextStep and the Coverage checklist.",
       parameters: {
         type: "object",
@@ -6011,7 +6012,8 @@ export class PackCreatorWorkspaceService {
                 window,
                 {
                   ...target,
-                  ...(!input.selector && !input.elementId ? { selector: "body" } : {}),
+                  ...(!input.selector && !input.elementId
+                    ? { selector: "body", projection: "viewport-layout" as const } : {}),
                 },
                 captureOperation,
                 2_000,
@@ -7142,14 +7144,18 @@ export class PackCreatorWorkspaceService {
   } | null {
     if (!structure || structure.status !== "paired" || !structure.data) return null;
     if (pairedComponentStructureDataGap(structure.data)) return null;
+    const projection = structure.data.projection === "viewport-layout"
+      ? { projection: structure.data.projection } : {};
     const domPayload = {
       schemaVersion: 1,
+      ...projection,
       selector: structure.data.selector ?? null,
       nodes: structure.data.nodes ?? [],
       ...(structure.data.frame ? { frame: structure.data.frame } : {}),
     };
     const stylesPayload = {
       schemaVersion: 1,
+      ...projection,
       selector: structure.data.selector ?? null,
       styles: structure.data.styles ?? [],
       ...(structure.data.frame ? { frame: structure.data.frame } : {}),
@@ -12117,7 +12123,7 @@ export class PackCreatorWorkspaceService {
     if (!options?.runOwnedWrite && this.options.capturePairedComponentStructure) {
       const paired = await this.options.capturePairedComponentStructure(
         window,
-        { selector: "body" },
+        { selector: "body", projection: "viewport-layout" },
         takeImage,
       );
       image = paired.capture;

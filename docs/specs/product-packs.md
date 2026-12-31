@@ -748,13 +748,20 @@ screenshot receipt ID. The group contains three receipts: `screenshot`, `dom`, a
 All three share the same sanitized source, capture time, document and
 navigation revision, observed state, and render profile.
 
-Use the selector capture reader to collect bounded, redacted DOM and computed
-styles with the screenshot. Full-page and manual capture use the same paired
-reader for bounded page regions. If a read is truncated or the observation
-changes between reads, show the affected region, state, and profile as an
-evidence gap. Do not save a passing group from that attempt.
+For a selected element, capture bounded, redacted DOM and computed styles with
+the screenshot. For a full-viewport screenshot, including a manual screenshot,
+capture a layout summary instead. Record the page root and a bounded set of
+visible landmarks, headings, frame outlines, and large layout boxes with their
+measured styles and viewport coordinates. This summary does not include page
+text, field values, or frame contents. It pairs with the full screenshot and
+does not replace evidence for a selected component.
 
-Count depth from the selected region: the selected region is depth zero, and
+If a scan reaches its limit, yields no usable region, or the observation changes
+between reads, show the affected region, state, and profile as an evidence gap.
+A change in scroll position also invalidates the viewport layout. Do not save a
+passing group from that attempt.
+
+For element captures, count depth from the selected region: it is depth zero, and
 its descendants use the existing depth limit. A node's parent index points
 to its nearest retained ancestor, never to a filtered node, itself, or a
 later node. A paired capture must retain the selected root and provide a
@@ -762,9 +769,10 @@ nonempty computed style for every retained node. Empty or unusable structure
 or styles are a capture gap: keep the screenshot for review and tell the
 author to select a visible region with content and capture it again.
 
-The author reviews the three representations together. Show the captured page
-text and element and style-set counts with the masked screenshot. Raw DOM and
-style data stay local and are not shown. Approving the screenshot alone
+The author reviews the three representations together. With the masked
+screenshot, show captured text and element counts for a selected element, or
+region types and box counts for a viewport layout. Show the style-set count
+for both. Raw DOM and style data stay local and are not shown. Approving the screenshot alone
 does not approve either text payload. Shared validation requires a reviewed
 group for each required case and profile. It does not combine receipts from
 different groups. Keep capture payloads local. See the
@@ -3737,6 +3745,7 @@ late result after Stop, owner replacement, or window close.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | PACK-50 links measured structure and pixels for the same state. | Capture an open menu with repeated rows and styles different from its closed state. Verify that the response links ordered rows and measured styles for the open state to the masked image's evidence ID. Verify that private field values stay out of the response. Change the document between the read and the image, then repeat with a truncated read. Neither attempt supplies complete paired evidence. | Planned |
+| PACK-50 pairs a full-viewport image with the page layout. | Capture a page with hundreds of nested elements without selecting an element. Check that the same review group has a full-viewport image, visible regions, and their measured styles. Check that clipped and offscreen regions do not appear. Scroll between the read and the image and confirm that the capture reports a gap. Select an oversized region explicitly and confirm that the component limit still applies. | Planned |
 | PACK-57 scopes the same checklist to the requested experience. | Plan a broad request and verify that one working screen starts the plan. Confirm that one reviewed page supports several mapped parts, omitted entries stay optional, and unresolved planned entries block completion. | Planned |
 | PACK-58 accepts reusable APIs and rejects positional content and invalid composition. | Pass an interchangeable string list, an array of named row records, and a composite wrapper that renders reusable Pack parts. Render each with two synthetic datasets. Reject fixed-index and destructured positional labels, a one-off whole-page component, a missing required region, and bad region order. Verify each failure names the affected ID. | Planned |
 | PACK-58 checks author-selected dependencies and measured tokens. | Tag an Icon Pack and a Component Pack. Verify that tags alone save no pins. Pin both exact versions and build a template that renders an exported component and a named icon and resolves a matching dependency token and a locally measured token. Build a local component where no pinned part fits. Reject an unpinned import, a changed hash, a missing token, a missing icon name, and an embedded SVG path. | Planned |

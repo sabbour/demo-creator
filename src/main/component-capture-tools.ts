@@ -428,6 +428,13 @@ export interface PairedComponentStructure {
   gap?: string;
 }
 
+export type PairedComponentTarget = {
+  selector?: string;
+  elementId?: string;
+  frame?: string;
+  projection?: "viewport-layout";
+};
+
 export function pairedComponentStructureDataGap(
   data: Record<string, unknown> | undefined,
   rootRetained?: boolean,
@@ -438,6 +445,9 @@ export function pairedComponentStructureDataGap(
   }
   if (!data || !Array.isArray(data.nodes) || data.nodes.length === 0) {
     return recovery;
+  }
+  if (data.projection === "viewport-layout" && data.nodes.length < 2) {
+    return "Demo Creator could not read a visible page region. Capture the current tab again after the page loads.";
   }
   if (!Array.isArray(data.styles) || data.styles.length === 0) {
     return recovery;
@@ -480,7 +490,7 @@ export async function readSiteBuildId(page: Page): Promise<string | null> {
 
 export async function capturePairedComponentSnapshot<T>(input: {
   page: Page;
-  target: { selector?: string; elementId?: string; frame?: string };
+  target: PairedComponentTarget;
   observe: NonNullable<ComponentCaptureToolOptions["captureObservation"]>;
   capture: () => Promise<T>;
   frameOptions?: CaptureFrameOptions;
@@ -489,6 +499,8 @@ export async function capturePairedComponentSnapshot<T>(input: {
   let before: ComponentCaptureObservation | null = null;
   let beforeBuildId: string | null = null;
   let raw: string | null = null;
+  let viewportLayout: Awaited<ReturnType<typeof readViewportLayout>> | undefined;
+  let scrollChanged = false;
   let readGap: string | null = null;
   let deadline = Date.now() + (input.readTimeoutMs ?? captureReadTimeoutMs);
   const read = <R>(operation: () => Promise<R>) =>
@@ -498,9 +510,14 @@ export async function capturePairedComponentSnapshot<T>(input: {
     beforeBuildId = await read(() => readSiteBuildId(input.page));
     const selector = before?.selector ?? input.target.selector;
     if (!selector) throw new Error("The selected browser region is no longer available.");
-    raw = await read(() => captureComponentSnapshot(input.page, selector, "component", {
-      ...input.frameOptions, ...(before?.frame ? { frame: before.frame } : {}),
-    }, true));
+    if (input.target.projection === "viewport-layout") {
+      viewportLayout = await read(() => readViewportLayout(input.page));
+      raw = JSON.stringify(viewportLayout.data);
+    } else {
+      raw = await read(() => captureComponentSnapshot(input.page, selector, "component", {
+        ...input.frameOptions, ...(before?.frame ? { frame: before.frame } : {}),
+      }, true));
+    }
   } catch (error) {
     readGap = error instanceof Error ? error.message : String(error);
   }
@@ -513,17 +530,21 @@ export async function capturePairedComponentSnapshot<T>(input: {
     if (before) {
       after = await read(() => input.observe(input.page, input.target));
       afterBuildId = await read(() => readSiteBuildId(input.page));
+      if (viewportLayout) {
+        const scroll = await read(() => input.page.evaluate(() => [window.scrollX, window.scrollY]));
+        scrollChanged = scroll[0] !== viewportLayout.scrollX || scroll[1] !== viewportLayout.scrollY;
+      }
     }
   } catch (error) {
     readGap ??= error instanceof Error ? error.message : String(error);
   }
 
-  if (!before || !after || !sameObservation(before, after) || beforeBuildId !== afterBuildId) {
+  if (!before || !after || !sameObservation(before, after) || beforeBuildId !== afterBuildId || scrollChanged) {
     return {
       capture,
       structure: {
         status: "gap",
-        ...(before && (!after || !sameObservation(before, after) || beforeBuildId !== afterBuildId)
+        ...(before && (!after || !sameObservation(before, after) || beforeBuildId !== afterBuildId || scrollChanged)
           ? { targetChanged: true } : {}),
         gap: readGap ?? "The selected browser region changed between the structural read and image capture.",
       },
@@ -545,8 +566,8 @@ export async function capturePairedComponentSnapshot<T>(input: {
     revision: before.snapshot.revision,
     viewport: before.viewport,
   };
-  const captureTargets = complete.truncated === true ||
-    Buffer.byteLength(JSON.stringify(complete)) > componentCaptureLimits.outputBytes
+  const captureTargets = !viewportLayout && (complete.truncated === true ||
+    Buffer.byteLength(JSON.stringify(complete)) > componentCaptureLimits.outputBytes)
     ? await boundedCaptureOperation(captureChildTargets(input.page, before.selector ?? input.target.selector ?? "body", {
         ...input.frameOptions, ...(before.frame ? { frame: before.frame } : {}),
       }, complete.truncated === true), 1_000, "capture child targets").catch(() => [])
@@ -560,7 +581,9 @@ export async function capturePairedComponentSnapshot<T>(input: {
         data: complete,
         siteBuildId: beforeBuildId,
         ...(captureTargets.length ? { captureTargets } : {}),
-        gap: "The structural read reached its limit. Capture the missing required parts in smaller child regions.",
+        gap: viewportLayout
+          ? "The viewport layout scan reached its limit. Close unrelated panels and capture the current tab again."
+          : "The structural read reached its limit. Capture the missing required parts in smaller child regions.",
       },
     };
   }
@@ -579,6 +602,106 @@ export async function capturePairedComponentSnapshot<T>(input: {
   }
   return { capture, structure: { status: "paired", observation, data: complete, siteBuildId: beforeBuildId,
     ...(captureTargets.length ? { captureTargets } : {}) } };
+}
+
+async function readViewportLayout(page: Page) {
+  return page.evaluate(async ({ scanLimit, regionLimit, properties }) => {
+    (globalThis as unknown as { __name?: <T>(value: T) => T }).__name ??=
+      <T>(value: T) => value;
+    const root = document.body;
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
+    const viewport = { x: 0, y: 0, width, height };
+    const landmarkTags = /^(header|nav|main|aside|footer|form|dialog|iframe|h[1-6])$/;
+    const landmarkRoles = /^(banner|navigation|main|complementary|contentinfo|form|dialog|alertdialog|heading|region|search|toolbar)$/;
+    const walker = document.createTreeWalker(root ?? document.documentElement, NodeFilter.SHOW_ELEMENT);
+    const candidates = new Map<Element, { tag: string; role: string; order: number; landmark: boolean }>();
+    let scanned = 0;
+    let node = walker.nextNode();
+    for (; node && scanned < scanLimit; node = walker.nextNode()) {
+      const element = node as Element;
+      const order = scanned++;
+      const tag = element.localName;
+      const role = element.getAttribute("role") ?? "";
+      const landmark = landmarkTags.test(tag) || landmarkRoles.test(role);
+      if (!landmark && tag !== "div" && tag !== "section" && tag !== "article") continue;
+      if (!landmark) {
+        let depth = 1;
+        for (let parent = element.parentElement; parent && parent !== root && depth <= 4; parent = parent.parentElement) depth++;
+        if (depth > 4) continue;
+      }
+      if (!element.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= width || rect.top >= height) continue;
+      candidates.set(element, {
+        tag: landmarkTags.test(tag) || !landmark ? tag : "div",
+        role: landmarkRoles.test(role) ? role : "", order, landmark,
+      });
+    }
+
+    // The browser accounts for scroll containers and overflow clipping in these bounds.
+    const intersections = node || !candidates.size ? [] : await new Promise<IntersectionObserverEntry[]>((resolve, reject) => {
+      const observer = new IntersectionObserver((entries) => {
+        observer.disconnect();
+        clearTimeout(timer);
+        if (entries.length === candidates.size) resolve(entries);
+        else reject(new Error("The page changed during the viewport layout read. Capture the current tab again."));
+      });
+      const timer = setTimeout(() => {
+        observer.disconnect();
+        reject(new Error("The viewport layout read timed out."));
+      }, 500);
+      for (const element of candidates.keys()) observer.observe(element);
+    });
+    const retained = intersections.flatMap(({ target: element, intersectionRect }) => {
+      const candidate = candidates.get(element);
+      const { x, y, width: visibleWidth, height: visibleHeight } = intersectionRect;
+      const area = visibleWidth * visibleHeight;
+      return candidate && area > 0 && (candidate.landmark || area >= width * height * 0.04)
+        ? [{ ...candidate, element, bounds: { x, y, width: visibleWidth, height: visibleHeight }, area }]
+        : [];
+    }).sort((a, b) => Number(b.landmark) - Number(a.landmark) || b.area - a.area || a.order - b.order)
+      .slice(0, regionLimit - 1).sort((a, b) => a.order - b.order);
+
+    const indexes = new Map<Element, number>();
+    const measure = (element: Element, tag: string, role: string, bounds: typeof viewport) => {
+      let parentIndex: number | null = null;
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        const index = indexes.get(parent);
+        if (index !== undefined) {
+          parentIndex = index;
+          break;
+        }
+      }
+      indexes.set(element, indexes.size);
+      const computed = getComputedStyle(element);
+      return {
+        tag, text: "", attributes: role ? { role } : {}, bounds, parentIndex,
+        properties: Object.fromEntries(properties.map((property) => [property, computed.getPropertyValue(property)])),
+      };
+    };
+    const nodes = root && width > 0 && height > 0 && root.checkVisibility()
+      ? [measure(root, "body", "", viewport), ...retained.map(({ element, tag, role, bounds }) =>
+          measure(element, tag, role, bounds))]
+      : [];
+    return {
+      scrollX,
+      scrollY,
+      data: {
+        selector: "body", projection: "viewport-layout", nodes, truncated: node !== null, __rootRetained: nodes.length > 0,
+      },
+    };
+  }, {
+    scanLimit: 8192,
+    regionLimit: componentCaptureLimits.regions,
+    properties: [
+      "display", "position", "background-color", "color", "font-size", "font-weight", "line-height",
+      "gap", "padding-top", "padding-right", "padding-bottom", "padding-left", "overflow-x", "overflow-y",
+      "align-items", "justify-content", "flex-direction", "border-radius",
+    ],
+  });
 }
 
 async function captureChildTargets(

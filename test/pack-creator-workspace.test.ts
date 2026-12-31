@@ -15892,7 +15892,7 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
     { selector: "#search-region" },
     { selector: "#no-longer-current" },
     { selector: "#search-region" },
-    { selector: "body" },
+    { selector: "body", projection: "viewport-layout" },
     { selector: "#search-region" },
   ]);
   assert.equal(pairedCaptureOperations, 5);
@@ -16220,12 +16220,18 @@ test("workspace records Main-observed response tuples and keeps them after a cap
   assert.equal(session.frozen, false);
 });
 
-test("real Pack Chat capture handler persists exact second-tab evidence and distinct failures across guarded turns", async (t) => {
+test("real Pack Chat capture persists a large second-tab viewport group and distinct guarded failures", async (t) => {
   const directory = await makeTestDirectory();
   t.after(() => directory.cleanup());
   const script = "window.captureFixture = true;";
   const style = "body{color:rgb(10,20,30)}";
-  const html = "<!doctype html><title>Capture</title><link rel='stylesheet' href='/style.css'><script src='/app.js'></script><main id='target'>Capture fixture</main>";
+  const rows = Array.from({ length: 180 }, (_, index) => `<li><div><span>Item ${index}</span></div></li>`).join("");
+  const html = `<!doctype html><title>Capture</title><link rel='stylesheet' href='/style.css'><script src='/app.js'></script>
+    <header style="background-color:rgb(30,40,50);padding:12px"><nav>Dashboard navigation</nav></header>
+    <main style="display:grid;gap:16px"><h1 id="target">Capture fixture</h1>
+      <div><section><ul>${rows}</ul></section></div>
+      <aside>Offscreen content</aside>
+    </main><footer hidden>Hidden content</footer>`;
   const server = createServer((request, response) => {
     if (request.url === "/app.js") { response.setHeader("content-type", "application/javascript"); response.end(script); }
     else if (request.url === "/style.css") { response.setHeader("content-type", "text/css"); response.end(style); }
@@ -16325,15 +16331,15 @@ test("real Pack Chat capture handler persists exact second-tab evidence and dist
   const invocation = (turn: string) => ({ sessionId: turn, toolCallId: turn, toolName: "pack_capture_evidence", arguments: {} });
   const guarded = (turn: string) => guardAgentToolLoops(service.guardQueuedDownloadTools(
     harness.window, service.componentEvidenceTools(harness.window))).find((item) => item.name === "pack_capture_evidence")!;
-  const call = async (turn: string) => {
+  const call = async (turn: string, selector?: string) => {
     const raw = await guarded(turn).handler!({
       referenceId, surfaceId: "overview", profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
-      selector: "#target", stateId: "default",
+      ...(selector ? { selector } : {}), stateId: "default",
     }, invocation(turn));
     assert.equal(typeof raw, "string", JSON.stringify(raw));
     return JSON.parse(raw as string) as { evidenceId: string; captureReason?: string; captureGap?: string; nextStep?: string };
   };
-  const unobserved = await call("turn-one");
+  const unobserved = await call("turn-one", "#target");
   assert.equal(unobserved.captureReason, "page-already-loaded", JSON.stringify(reads));
   assert.equal(unobserved.nextStep, captureIdentityReasonMessage("page-already-loaded"));
   const unobservedDisk = (await disk.loadWorkspace(created.workspaceId))!.snapshot.captureSession!;
@@ -16353,6 +16359,34 @@ test("real Pack Chat capture handler persists exact second-tab evidence and dist
     { url: `${origin}/style.css`, hash: createHash("sha256").update(style).digest("hex") },
   ]);
   assert.equal(tuple.reason, undefined);
+  const group = service.currentSnapshot(harness.window)!.selectedEvidence.filter((item) => item.groupId === success.evidenceId);
+  assert.deepEqual(group.map((item) => item.representation).sort(), ["dom", "screenshot", "styles"]);
+  const screenshot = group.find((item) => item.representation === "screenshot")!;
+  assert.equal(screenshot.captureGeometry?.crop, null);
+  assert.equal((await service.readEvidence(harness.window, screenshot.evidenceId)).mimeType, "image/png");
+  const readGroupText = async (representation: "dom" | "styles") => new TextDecoder().decode(
+    (await service.readEvidence(harness.window, group.find((item) => item.representation === representation)!.evidenceId)).bytes,
+  );
+  const dom = JSON.parse(await readGroupText("dom"));
+  const styles = JSON.parse(await readGroupText("styles"));
+  assert.equal(dom.projection, "viewport-layout");
+  assert.equal(styles.projection, "viewport-layout");
+  assert.deepEqual(dom.nodes.slice(0, 5).map((node: { tag: string; parentIndex: number | null }) => [node.tag, node.parentIndex]),
+    [["body", null], ["header", 0], ["nav", 1], ["main", 0], ["h1", 3]]);
+  assert.ok(dom.nodes.length < 24);
+  assert.ok(dom.nodes.every((node: { tag: string; text: string }) =>
+    node.text === "" && !["li", "aside", "footer"].includes(node.tag)));
+  assert.equal(styles.styles[dom.nodes[1].styleIndex]["background-color"], "rgb(30, 40, 50)");
+  assert.equal(styles.styles[dom.nodes[3].styleIndex].gap, "16px");
+  assert.equal(screenshot.review, "auto-masked");
+  assert.ok(group.filter((item) => item.representation !== "screenshot").every((item) => item.review === "pending"));
+  assert.ok(group.every((item) => item.supplyPurposes.length === 1 && item.supplyPurposes[0] === "local-review"));
+  const reviewed = await service.decideAgentEvidence(harness.window, {
+    schemaVersion: 1, binding: makeBinding(service.currentSnapshot(harness.window)!),
+    evidenceId: screenshot.evidenceId, sha256: screenshot.sha256, decision: "accept", groupTextReviewed: true,
+  });
+  assert.ok(reviewed.selectedEvidence.filter((item) => item.groupId === success.evidenceId)
+    .every((item) => item.review === "reviewed"));
   afterImage = async () => { await control.selectTab(firstTab); };
   const failed = await guarded("turn-three").handler!({
     referenceId, surfaceId: "overview", profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
@@ -16371,6 +16405,12 @@ test("real Pack Chat capture handler persists exact second-tab evidence and dist
     [unobserved.evidenceId, success.evidenceId]);
   assert.equal(control.state().tabs?.find((tab) => tab.active)?.tabId, firstTab);
   await control.selectTab(secondTab);
+  const manual = await service.captureBrowserEvidence(harness.window,
+    makeCaptureRequest(service.currentSnapshot(harness.window)!, secondId, referenceId));
+  assert.equal(manual.captureGroupGap, undefined);
+  assert.equal(JSON.parse(manual.domPreview!).projection, "viewport-layout");
+  assert.equal(JSON.parse(manual.stylesPreview!).projection, "viewport-layout");
+  service.discardBrowserCapture(harness.window, { binding: manual.binding, captureId: manual.captureId });
   harness.store.saveBrief = async () => { throw new Error("Capture disk write failed."); };
   const failedSave = await guarded("turn-four").handler!({
     referenceId, surfaceId: "overview", profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
@@ -16577,12 +16617,16 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
     ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
     getSharedBrowserId: () => browserId,
     capturePairedComponentStructure: async (_window, target, capture) => {
-      assert.deepEqual(target, { selector: "body" });
+      assert.deepEqual(target, { selector: "body", projection: "viewport-layout" });
       return { capture: await capture(), structure: {
         status: "paired", siteBuildId: currentBuildId,
         ...(structureDetail ? { captureTargets } : {}),
         data: {
-          nodes: [{ tag: "body", parentIndex: null, styleIndex: 0, detail: structureDetail }],
+          projection: "viewport-layout",
+          nodes: [
+            { tag: "body", parentIndex: null, styleIndex: 0, detail: structureDetail },
+            { tag: "main", parentIndex: 0, styleIndex: 0 },
+          ],
           styles: [{ color: "black" }],
         },
       } };

@@ -883,8 +883,8 @@ function renderOverview(
         textSummary.dataset.loaded = "true";
         if (acceptButton) acceptButton.disabled = true;
         textSummary.append(
-          element("h4", "", "Captured page text and styles"),
-          element("p", "", "Loading captured page text…"),
+          element("h4", "", "Capture details"),
+          element("p", "", "Loading capture details…"),
         );
         void Promise.all([
           options.loadEvidence(domReceipt.evidenceId),
@@ -895,13 +895,14 @@ function renderOverview(
             decoder.decode(domLoaded.bytes),
             decoder.decode(stylesLoaded.bytes),
           );
-          textSummary.replaceChildren(element("h4", "", "Captured page text and styles"));
+          const regions = summary.ok ? summary.summary.viewportRegions : undefined;
+          textSummary.replaceChildren(element("h4", "", regions ? "Captured page layout and styles" : "Captured page text and styles"));
           if (!summary.ok) {
-            textSummary.append(element("p", "", "The captured page text cannot be shown."));
+            textSummary.append(element("p", "", "Demo Creator could not read the capture details."));
             return;
           }
           const list = element("ul");
-          for (const text of summary.summary.texts) list.append(element("li", "", text));
+          for (const text of regions ?? summary.summary.texts) list.append(element("li", "", text));
           if (summary.summary.additionalTextCount > 0) {
             list.append(element(
               "li",
@@ -911,7 +912,7 @@ function renderOverview(
           }
           textSummary.append(list);
           const counts = [
-            `${summary.summary.elementCount} elements`,
+            `${summary.summary.elementCount} ${regions ? "layout boxes" : "elements"}`,
             `${summary.summary.styleSetCount} style sets`,
           ];
           if (summary.summary.replacedValueCount > 0) {
@@ -924,8 +925,8 @@ function renderOverview(
           if (acceptButton) acceptButton.disabled = false;
         }).catch(() => {
           textSummary.replaceChildren(
-            element("h4", "", "Captured page text and styles"),
-            element("p", "", "The captured page text cannot be shown."),
+            element("h4", "", "Capture details"),
+            element("p", "", "Demo Creator could not read the capture details."),
           );
         });
       };

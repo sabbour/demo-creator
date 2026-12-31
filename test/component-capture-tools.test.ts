@@ -70,6 +70,49 @@ test("paired component capture links open-state structure to its image operation
   }
 });
 
+test("viewport pairing rejects a scroll change while explicit body capture keeps the element limit", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 480, height: 360 } });
+    await page.setContent(`<header>Dashboard</header><main style="height:1200px">
+      <div style="height:40px;overflow:hidden">
+        <h2 style="margin:20px 0 0;height:40px">Partly visible</h2>
+        <h3>Clipped</h3>
+      </div>${"<div><span>Repeated content</span></div>".repeat(80)}</main>`);
+    const observe = async () => ({
+      snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+      scopeKey: "pack",
+      selector: "body",
+      viewport: { width: 480, height: 360, scale: 1 },
+    });
+    const capture = () => page.screenshot();
+    const target = { selector: "body", projection: "viewport-layout" as const };
+    const still = await capturePairedComponentSnapshot({ page, target, observe, capture });
+    assert.equal(still.structure.status, "paired", still.structure.gap);
+    const regions = still.structure.data?.nodes as Array<{ tag: string; bounds: { height: number } }>;
+    assert.equal(regions.find((node) => node.tag === "h2")?.bounds.height, 20);
+    assert.equal(regions.some((node) => node.tag === "h3"), false);
+    const component = await capturePairedComponentSnapshot({ page, target: { selector: "body" }, observe, capture });
+    assert.equal(component.structure.status, "gap");
+    assert.match(component.structure.gap ?? "", /structural read reached its limit/u);
+    const moved = await capturePairedComponentSnapshot({
+      page,
+      target,
+      observe,
+      capture: async () => {
+        await page.evaluate(() => window.scrollTo(0, 400));
+        return capture();
+      },
+    });
+    assert.equal(moved.structure.status, "gap");
+    assert.equal(moved.structure.targetChanged, true);
+    assert.equal(moved.structure.data, undefined);
+    assert.ok(moved.capture.byteLength > 0);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("paired component capture keeps selected-root depth and retained parent indexes local to the subtree", async () => {
   const browser = await chromium.launch({ headless: true });
   try {
