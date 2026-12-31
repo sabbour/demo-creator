@@ -7,8 +7,10 @@ import {
 } from "./pack-creator.js";
 import {
   packCandidateOutputSchemaV1,
+  packDependencyPinSchemaV1,
   packHashSchema,
   packIdSchema,
+  packLimitsDependencyV1,
   packLimitsIconCollectionV2,
   packTextSchema,
   packVersionSchema,
@@ -260,6 +262,8 @@ export const packChatChangeSetSchemaV1 = z.strictObject({
   candidateHash: packHashSchema,
   contentHash: packHashSchema.optional(),
   packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional(),
+  dependencyBaseline: z.array(packDependencyPinSchemaV1)
+    .max(packLimitsDependencyV1.dependencies).optional(),
   mode: z.enum(["interactive", "plan", "autopilot"]).optional(),
   status: z.enum(["proposed", "accepted", "rejected", "stale", "superseded"]),
 });

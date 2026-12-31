@@ -13198,6 +13198,151 @@ test("the host continues a progressing Component Pack request five times, then a
   assert.equal(lastMessage().choice?.status, "resolved");
 });
 
+test("Interactive dependency approval keeps same-request component writes and rejects conflicting pins across reload", async () => {
+  for (const scenario of ["accept", "reload", "conflict-version", "conflict-hash", "already-applied", "legacy", "stale-binding"] as const) {
+    const target = { packId: "draft-icons", version: "1.0.0", contentHash: "a".repeat(64) };
+    const unrelated = { packId: "keep-icons", version: "1.0.0", contentHash: "b".repeat(64) };
+    const label = "Draft Icons 1.0.0";
+    let seed = true;
+    let workspace!: PackWorkspaceSnapshotV1;
+    let persisted: PackStoredWorkspaceV1 | null = null;
+    const harness = createHarness(
+      async () => null, true, undefined, realpathSync("."), undefined,
+      async () => {
+        if (seed) {
+          const candidate = makeCandidate(workspace);
+          candidate.selectedEvidenceIds = [];
+          candidate.components[0]!.evidenceIds = [];
+          return { message: "Seeded.", changeSet: { summary: "Seed the candidate.", candidate } };
+        }
+        const tools = harness.service.workspaceTools(harness.window);
+        const call = (name: string, args: unknown) =>
+          tools.find((tool) => tool.name === name)!.handler!(args, {} as never);
+        const pin = await call("pack_propose_dependency_pin", { action: "add", packId: target.packId });
+        assert.equal((pin as { resultType?: string }).resultType, undefined, String(pin));
+        assert.equal(JSON.parse(String(pin)).status, "proposed");
+        const component = {
+          ...makeCandidate(harness.service.currentSnapshot(harness.window)!).components[0]!,
+          componentId: "details",
+          name: "Details",
+          sourceEntry: "src/Details.tsx",
+          stylePaths: ["src/details.css"],
+          targets: ["details-root"],
+          evidenceIds: [],
+        };
+        await call("pack_workspace_write", {
+          path: component.sourceEntry, role: "source", content: "export default function Details() { return <main />; }",
+        });
+        await call("pack_workspace_write", {
+          path: component.stylePaths[0], role: "style", content: "main { display: block; }",
+        });
+        const written = await call("pack_component_write", { component });
+        assert.equal(JSON.parse(String(written)).status, "added", String(written));
+        return { message: "Added Details and kept the pin for approval.", changeSet: null };
+      },
+      undefined, undefined, undefined, undefined, fakeComponentWorkspaceAgent(),
+      undefined, undefined, { builder: {} as never },
+    );
+    harness.dependencyChoices.push({
+      ...target, name: "Draft Icons", iconCount: 1,
+    });
+    const save = harness.store.saveDraft.bind(harness.store);
+    harness.store.saveDraft = (async (...args: Parameters<typeof save>) => {
+      persisted = { snapshot: structuredClone(args[0]), draftPackage: structuredClone(args[1]), evidence: [] };
+      return save(...args);
+    }) as typeof save;
+    harness.store.loadWorkspace = async (workspaceId) =>
+      persisted?.snapshot.workspaceId === workspaceId ? structuredClone(persisted) : null;
+    workspace = harness.service.create(harness.window, makeBrief());
+    const initial = await harness.service.preparePackChat(harness.window, {
+      binding: makeBinding(workspace), message: "Seed.", modelId: "model-live",
+    });
+    const seeded = await harness.service.sendPackChat(harness.window, {
+      binding: makeBinding(workspace), reviewId: initial.reviewId,
+    });
+    await harness.service.acceptPackChatChangeSet(harness.window, {
+      binding: makeBinding(workspace),
+      changeSetId: seeded.changeSets[0]!.changeSetId,
+      contentHash: seeded.changeSets[0]!.contentHash,
+    });
+    const open = (harness.service as unknown as {
+      openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+    }).openWorkspaces.get(harness.window)!;
+    const seededSnapshot = open.service.currentSnapshot();
+    open.service.replaceCandidate({
+      ...seededSnapshot.candidate!.output, dependencies: [unrelated],
+    }, makeBinding(seededSnapshot));
+    await open.service.saveDraft(makeBinding(open.service.currentSnapshot()));
+    seed = false;
+    const before = harness.service.currentSnapshot(harness.window)!;
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding: makeBinding(before), message: `Add @${label}`, modelId: "model-live", mode: "interactive",
+      packReferences: [{
+        ...target, name: "Draft Icons", kind: "icon-collection", label, start: 4, end: label.length + 5,
+      }],
+    });
+    const proposed = await harness.service.sendPackChat(harness.window, {
+      binding: makeBinding(before), reviewId: review.reviewId,
+    });
+    const proposal = proposed.changeSets.find((item) => item.requestId === review.reviewId)!;
+    assert.ok(proposal && "candidate" in proposal, `${scenario}: ${JSON.stringify(proposed)}`);
+    assert.equal(proposal.status, "proposed", scenario);
+    assert.deepEqual(proposal.candidate.dependencies, [unrelated, target], scenario);
+    assert.notEqual(proposal.binding.candidateHash, harness.service.currentSnapshot(harness.window)!.candidate!.contentHash, scenario);
+    assert.deepEqual(harness.service.currentSnapshot(harness.window)!.candidate!.output.dependencies, [unrelated], scenario);
+    assert.deepEqual(harness.service.currentSnapshot(harness.window)!.candidate!.output.components.map((item) => item.componentId),
+      ["overview", "details"], scenario);
+    assert.ok(harness.service.currentSnapshot(harness.window)!.candidate!.output.files.some((file) => file.path === "src/Details.tsx"), scenario);
+
+    if (scenario === "legacy") {
+      const state = harness.chatStates.get(workspace.workspaceId)!;
+      const stored = state.changeSets.find((item) => item.changeSetId === proposal.changeSetId)!;
+      if ("candidate" in stored) delete stored.dependencyBaseline;
+    }
+    if (scenario === "conflict-version" || scenario === "conflict-hash" || scenario === "already-applied") {
+      const current = open.service.currentSnapshot();
+      const conflicting = scenario === "conflict-version"
+        ? { ...target, version: "2.0.0" }
+        : scenario === "conflict-hash" ? { ...target, contentHash: "c".repeat(64) } : target;
+      open.service.replaceCandidate({
+        ...current.candidate!.output, dependencies: [unrelated, conflicting],
+      }, makeBinding(current));
+      await open.service.saveDraft(makeBinding(open.service.currentSnapshot()));
+    }
+    if (scenario === "reload" || scenario === "conflict-version") {
+      harness.service.close(harness.window);
+      const reopened = await harness.service.load(harness.window, workspace.workspaceId);
+      assert.ok(reopened?.candidate, scenario);
+    }
+    const current = harness.service.currentSnapshot(harness.window)!;
+    const request = {
+      binding: scenario === "stale-binding" ? proposal.binding : makeBinding(current),
+      changeSetId: proposal.changeSetId,
+      contentHash: proposal.contentHash,
+    };
+    if (scenario === "conflict-version" || scenario === "conflict-hash") {
+      await assert.rejects(harness.service.acceptPackChatChangeSet(harness.window, request),
+        /dependency changed/u, scenario);
+    } else {
+      const accepted = await harness.service.acceptPackChatChangeSet(harness.window, request);
+      assert.equal(accepted.changeSets.find((item) => item.changeSetId === proposal.changeSetId)?.status,
+        scenario === "legacy" || scenario === "stale-binding" ? "stale" : "accepted", scenario);
+    }
+    if (scenario === "already-applied") {
+      assert.equal(harness.service.currentSnapshot(harness.window)!.candidate!.revision, current.candidate!.revision,
+        "accepting an already-applied exact pin preserves the current build and revision");
+    }
+    const after = harness.service.currentSnapshot(harness.window)!.candidate!.output;
+    assert.deepEqual(after.components.map((item) => item.componentId), ["overview", "details"], scenario);
+    assert.ok(after.files.some((file) => file.path === "src/Details.tsx"), scenario);
+    assert.deepEqual(after.dependencies, scenario === "conflict-version"
+      ? [unrelated, { ...target, version: "2.0.0" }]
+      : scenario === "conflict-hash" ? [unrelated, { ...target, contentHash: "c".repeat(64) }]
+        : scenario === "legacy" || scenario === "stale-binding" ? [unrelated] : [unrelated, target], scenario);
+    harness.destroy();
+  }
+});
+
 test("a progressing request pauses before auto-continue while an interactive dependency pin is proposed", async () => {
   const hash = "5".repeat(64);
   let seed = true;
@@ -13329,6 +13474,37 @@ test("component intake handoff retains a chip-only Pack reference", async (t) =>
   const migratedUser = [...harness.chatStates.values()].at(-1)!.messages
     .find((message) => message.role === "user" && message.packReferences?.length);
   assert.deepEqual(migratedUser?.packReferences, [reference]);
+});
+
+test("Interactive intake handoff leaves a dependency pin for manual approval after component writes", async (t) => {
+  const reference: PackChatPackReferenceV1 = {
+    packId: "handoff-pin-icons", version: "1.0.0", contentHash: "e".repeat(64),
+    name: "Handoff Pin Icons", label: "Handoff Pin Icons 1.0.0", kind: "icon-collection", start: 0, end: 0,
+  };
+  const { harness, send } = await scopeHandoffHarness(
+    t, saveComponentScope, "components", async (_prompt, h) => {
+      const tool = h.service.workspaceTools(h.window).find((item) => item.name === "pack_propose_dependency_pin")!;
+      const proposed = await tool.handler!({ action: "add", packId: reference.packId }, {} as never);
+      assert.equal((proposed as { resultType?: string }).resultType, undefined, String(proposed));
+      await writeTurnNote(h, 1);
+      return { message: "The exact pin needs manual approval.", changeSet: null };
+    }, fakeComponentWorkspaceAgent(), undefined, [reference],
+  );
+  await send;
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  const state = [...harness.chatStates.values()].at(-1)!;
+  const proposal = state.changeSets.find((item) => "candidate" in item && item.packReferences?.length)!;
+  assert.ok(proposal && "candidate" in proposal);
+  assert.equal(proposal.status, "proposed");
+  assert.deepEqual(snapshot.candidate!.output.dependencies, []);
+  assert.ok(snapshot.candidate!.output.files.some((file) => file.path === "notes/turn-1.md"));
+  const accepted = await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(snapshot), changeSetId: proposal.changeSetId, contentHash: proposal.contentHash,
+  });
+  assert.equal(accepted.changeSets.find((item) => item.changeSetId === proposal.changeSetId)?.status, "accepted");
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.candidate!.output.dependencies, [{
+    packId: reference.packId, version: reference.version, contentHash: reference.contentHash,
+  }]);
 });
 
 test("an accepted Autopilot dependency pin resumes in Autopilot mode", async () => {
