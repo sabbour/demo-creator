@@ -112,13 +112,15 @@ Use the existing Coverage checklist as the source of truth. Before a final
 including examples, recorded absences with evidence, and required
 comparisons. When coverage is incomplete, return a blocked result before
 compilation or the consumer check. Include the current revision, count of
-remaining gaps, and one `nextGap` in checklist order: item ID, missing
+remaining gaps, and one `nextGap` in coverage order: item ID, missing
 example or check, and a suggested next action. Keep the full list in
 Coverage. After a successful write or capture, return the updated next gap.
 When a current visual comparison needs repair, also return one
 `currentRepair` with the same shape. Select it from a current comparison
 case and format it with safe diagnostics. Do not select by display label.
-Keep `nextGap` as the breadth-first coverage choice. A bounded agent guidance
+Keep `nextGap` for independent coverage work. Follow the screen-first
+priority in [PACK-53](product-packs.md#pack-53--coverage-and-completion).
+A bounded agent guidance
 list reserves one of its eight visible entries for `currentRepair` when that
 repair falls after the first eight gaps. This keeps independent coverage
 work and one concrete repair visible without moving every comparison
@@ -130,7 +132,7 @@ select another eligible case. If no case has attempts left, show the repair
 as deferred and direct the agent to independent Coverage work. The full
 Coverage order, retry limit, and all completion gates remain unchanged.
 
-Budget the delivered prompt text for at least one breadth-first gap and the
+Budget the delivered prompt text for at least one coverage gap and the
 selected repair before trimming other details. A repair placed in the last
 visible slot must survive the 2,048-character continuation-card limit.
 
@@ -399,7 +401,7 @@ pass or any quality or permission check regresses.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | 1. Timeline and usage explain pauses and verify repeat work. | Drive setup review, a slow provider call, retry, continuation, and Stop with a controlled clock. Verify correlated boundaries, distinct reasons, no double count, unavailable usage fields, stable fingerprints for reordered inputs, changed fingerprints for changed safe inputs, and no private data in the log. Replay the two gap patterns and attribute them to separate states. | Planned |
-| 2. Final builds wait for real coverage and keep current repairs visible. | Leave a required example missing and add eight earlier gaps, a fully masked or missing comparison, and a repairable visual mismatch. Verify no compilation or consumer check, the breadth-first `nextGap`, and the separate `currentRepair`. Check the automatic guidance and build reply. Verify the repair and independent breadth-first work stay within the eight-gap and three-action limits, supported edits to blocked building blocks use normal tools, retry attempts stay within the existing cap, and no explicit author decision is bypassed. Then supply the missing coverage and complete the checks. Rebuild unchanged cases, then change source evidence, a dependency, and the policy in separate trials. Verify selective reruns, identical cached and fresh verdicts, and that mismatches still block completion. | Planned |
+| 2. Final builds wait for real coverage and keep current repairs visible. | Leave a required example missing and add eight earlier gaps, a fully masked or missing comparison, and a repairable visual mismatch. Verify no compilation or consumer check, the screen-first `nextGap`, and the separate `currentRepair`. Check the automatic guidance and build reply. Verify the repair and independent coverage work stay within the eight-gap and three-action limits, edits to blocked building blocks use normal tools, retry attempts stay within the existing cap, and author decisions still gate their actions. Then supply the missing coverage and complete the checks. Rebuild unchanged cases, then change source evidence, a dependency, and the policy in separate trials. Verify selective reruns, identical cached and fresh verdicts, and that mismatches still block completion. | Planned |
 | 3. Compact Canvas and batch writes preserve the draft. | Perform a Canvas action and read one record. Verify no unrelated state is returned, a repeated capabilities read returns no schema, and a permission or schema change refreshes it. Submit a multi-file change and count one save. Submit a stale or invalid batch and verify no files or revision change. | Planned |
 | 4. Browser reuse returns current evidence within host limits. | Read a region twice and verify it uses the numbered snapshot's IDs. Navigate or change the document and verify shared invalidation clears snapshot and capture reuse together. Change region, viewport, or sharing and verify no stale result is returned. Compare targeted styles and CSS with a fresh read. Run independent reads together and assert the host cap. Interleave a viewport change or Stop and verify stale results are discarded. | Planned |
 | 4a. Capture recovery in #135 does not repeat a failed target. | With a local browser fixture, change the viewport after observing an element and verify an old ID fails closed while an observed stable selector in its original frame succeeds. Verify that missing, hidden, multiple, cross-frame ambiguous, changed, and unapproved targets do not produce a paired capture, state coverage, or a substitute control. Count expensive work: identical failures run it once, while a changed target can proceed. Verify an unlinked planned ID with multiple surfaces is accepted only with an explicit listed surface and that successful measurements can be reused. | Planned |

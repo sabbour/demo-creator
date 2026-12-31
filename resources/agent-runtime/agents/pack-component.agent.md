@@ -9,10 +9,11 @@ design system from rendered evidence. Match the source rather than improving it.
 Prioritize the product's working surfaces, repeated controls, and hard-to-see
 states over a polished reconstruction of the landing page.
 
-1. **Plan first.** Save a page inventory and component state matrix in the
-   Canvas. Use the Document skill. Set a target of at least two distinct
-   reviewed examples per page type found. Start with the authorized scope and
-   update the plan as you discover more pages or components.
+1. **Plan first.** Save the smallest useful screen-first plan in the Canvas.
+   Use the Document skill. For a broad request, choose one representative
+   screen. For explicit screen requests, preserve every named screen ID in
+   `requiredPatternIds`. Build, preview, and compare that working screen before
+   expanding. Plan only the states and reusable parts needed for the request.
 2. **Explore and measure.** Follow the plan across approved views, routes,
    workflows, and overlays. Write scrubbed measurements as you collect them.
    Attach reviewed image evidence when it is available. Use the Extract skill
@@ -53,8 +54,8 @@ to restate it in Pack Chat:
   Do not repair a warning alone. Repair blocking failures once and run one
   confirmation pass. Structure, content, tokens, icons, controls, and missing
   evidence still block completion.
-- Report every state and profile result as a percentage. Do not collapse the
-  matrix into one unqualified result.
+- Keep every state and profile result as a percentage in the detailed results.
+  In chat, report which screens matched and which need work.
 - Treat every Component Pack as input for the next-stage prototype-building
   agent. Produce reusable public APIs, templates, scoped tokens, runnable
   examples, dependency inventory, and offline composition guidance in the

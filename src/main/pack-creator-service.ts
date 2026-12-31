@@ -1837,6 +1837,10 @@ export class PackCreatorService {
     if (this.snapshot.selectedEvidence.some((receipt) => !brief.sourceIds.includes(receipt.sourceId))) {
       throw new PackCreatorError("stale-identity", "Remove evidence from sources outside the updated brief first.");
     }
+    const previousBrief = this.snapshot.brief;
+    const keepsScope = same(previousBrief.product, brief.product) &&
+      previousBrief.surfaces.every((surface) => brief.surfaces.some((entry) => same(entry, surface))) &&
+      previousBrief.tasks.every((task) => brief.tasks.some((entry) => same(entry, task)));
     if (this.snapshot.candidate && this.draftPackage) {
       this.draftPackage = buildDraftPackage(
         this.snapshot.candidate.output,
@@ -1853,7 +1857,7 @@ export class PackCreatorService {
       request: null,
       brief,
       plan: null,
-      coveragePlan: null,
+      coveragePlan: keepsScope ? this.snapshot.coveragePlan ?? null : null,
       progress: [],
       build: null,
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
@@ -1872,6 +1876,13 @@ export class PackCreatorService {
       throw new PackCreatorError("stale-identity", "The Pack workspace changed before the coverage update.");
     }
     const coveragePlan = packCoveragePlanSchemaV1.parse(planValue);
+    const requiredIds = (plan: PackCoveragePlanV1 | null | undefined) =>
+      Object.values(plan?.pages ?? {}).flatMap((entry) => entry?.status === "planned" ? entry.requiredPatternIds ?? [] : []);
+    const nextRequiredIds = new Set(requiredIds(coveragePlan));
+    const removed = requiredIds(this.snapshot.coveragePlan).filter((id) => !nextRequiredIds.has(id));
+    if (removed.length) {
+      throw new PackCreatorError("required-evidence", `Keep these required screens in the plan: ${removed.join(", ")}. Change the approved scope to remove them.`);
+    }
     if (!same(coveragePlan, this.snapshot.coveragePlan)) {
       this.setSnapshot({ ...this.snapshotAfterDraftRevision(), coveragePlan });
     }

@@ -3348,7 +3348,8 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
     );
     assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /desktop-100.*desktop-125/u);
     assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /automatic\s+masking/u);
-    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /below 1%/u);
+    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /5% differing\s+pixels and 4 CSS pixels/u);
+    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /For a broad request, choose one representative\s+screen/u);
     assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /state and profile result as a percentage/u);
     assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /selected or referenced Icon Pack/u);
     assert.match(
@@ -3356,6 +3357,7 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
       /Never publish, declare rights, accept terms, grant permissions, or navigate/u,
     );
     assert.match(expectedPackChat.taskInstructions, /short build request is enough/iu);
+    assert.match(expectedPackChat.taskInstructions, /capture the working screen with `pack_capture_evidence` without a\s+`selector` or `elementId`/iu);
     assert.match(expectedPackChat.taskInstructions, /exact selected or referenced Icon Pack/iu);
     assert.match(expectedPackChat.taskInstructions, /differing-pixel percentage/iu);
   } finally {
