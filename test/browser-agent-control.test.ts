@@ -1400,12 +1400,13 @@ test("browser component CSS protocol timeout does not invalidate healthy sharing
   });
   await control.share(browserId, true);
 
+  const setupAttempts = protocolAttempts;
   const result = await getPackTool(control, "browser_component_css")({
     selector: "#component",
   }) as string;
 
   assert.match(result, /stylesheetRulesUnavailable/u);
-  assert.equal(protocolAttempts, 2);
+  assert.equal(protocolAttempts - setupAttempts, 1);
   assert.equal(healthProbes, 0);
   assert.equal(shared.closeCount, 0);
   assert.equal(control.state().sharing, true);
