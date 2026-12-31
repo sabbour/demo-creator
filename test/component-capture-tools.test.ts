@@ -921,10 +921,10 @@ test("leaves captured text boxes out of the pixel count without a band and keeps
   assert.equal(checked.differingPixelRatio, null);
   assert.equal(checked.textCoversUnmaskedPixels, true);
   const mismatch = withTextCheck(allText, {
-    differences: [{ text: "Heading", property: "missing", source: "0,0", preview: null }], complete: true,
+    differences: [{ text: "$capture.text.0", property: "missing", source: "0,0", preview: null }], complete: true,
   });
   assert.equal(mismatch.status, "differences-found");
-  assert.match(mismatch.gap ?? "", /text "Heading".*missing/u);
+  assert.match(mismatch.gap ?? "", /\$capture\.text\.0.*missing/u);
   const masked = compareComponentPngs(source, glyphs, {
     masks: [{ x: 0, y: 0, width: 20, height: 20 }],
     textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }],
@@ -962,10 +962,22 @@ test("checks text runs by text, computed style, and a four CSS pixel position to
     ["color", "color", "rgb(0, 0, 0)"], ["line-height", "lineHeight", "22px"],
   ] as const) {
     const changed = preview.map((run) => run.text === "Create" ? { ...run, style: { ...style, [key]: value } } : run);
-    assert.deepEqual(compareTextRuns(source, changed), [{ text: "Create", property, source: style[key], preview: value }]);
+    assert.deepEqual(compareTextRuns(source, changed), [{
+      text: "$capture.text.1", property,
+      source: property === "font-family" || property === "color" ? null : style[key],
+      preview: property === "font-family" || property === "color" ? null : value,
+    }]);
   }
+  const familyChanged = preview.map((run) => run.text === "Create"
+    ? { ...run, style: { ...style, fontFamily: "Private display family" } } : run);
+  const familyCheck = withTextCheck(
+    compareComponentPngs(syntheticPng(4, 4, () => 255), syntheticPng(4, 4, () => 255)),
+    { differences: compareTextRuns(source, familyChanged) },
+  );
+  assert.match(familyCheck.gap ?? "", /\$capture\.text\.1 font-family changed/u);
+  assert.doesNotMatch(familyCheck.gap ?? "", /Private display family|Segoe UI/u);
   const shifted = preview.map((run) => run.text === "Create" ? { ...run, box: { ...run.box, x: 14.5 } } : run);
-  assert.deepEqual(compareTextRuns(source, shifted), [{ text: "Create", property: "position", source: "10,40", preview: "14.5,40" }]);
+  assert.deepEqual(compareTextRuns(source, shifted), [{ text: "$capture.text.1", property: "position", source: "10,40", preview: "14.5,40" }]);
   const renamed = preview.map((run) => run.text === "Create" ? { ...run, text: "New" } : run);
   assert.deepEqual(compareTextRuns(source, renamed).map((item) => item.property), ["missing", "extra"]);
 
@@ -973,7 +985,8 @@ test("checks text runs by text, computed style, and a four CSS pixel position to
   const pixels = compareComponentPngs(syntheticPng(4, 4, () => 255), syntheticPng(4, 4, () => 255));
   const checked = withTextCheck(pixels, { differences: compareTextRuns(source, renamed) });
   assert.equal(checked.status, "differences-found");
-  assert.match(checked.gap ?? "", /text "Create" at 10,40 is missing in the preview/u);
+  assert.match(checked.gap ?? "", /\$capture\.text\.1 at 10,40 is missing in the preview/u);
+  assert.doesNotMatch(checked.gap ?? "", /Resource groups|Create/u);
   assert.equal(withTextCheck(pixels, { differences: [] }).status, "matched");
 });
 
@@ -984,8 +997,28 @@ test("truncated text diagnostics retain a blocking difference after position-onl
   const shifted = runs.map((run) => ({ ...run, box: { ...run.box, x: 5 } }));
   const differences = compareTextRuns(runs, shifted.slice(0, 30));
   assert.equal(differences.length, 30);
-  assert.ok(differences.some((item) => item.text === "Text 30" && item.property === "missing"));
+  assert.ok(differences.some((item) => item.text === "$capture.text.30" && item.property === "missing"));
   assert.ok(differences.some((item) => item.property === "position"));
+});
+
+test("text diagnostics keep repeated source labels distinct and name extra replay runs by position", () => {
+  const box = (x: number, y: number) => ({ x, y, width: 40, height: 20 });
+  const source = [
+    { text: "Repeated label", box: box(10, 10) },
+    { text: "Private value", masked: true, box: box(10, 40) },
+    { text: "Repeated label", box: box(10, 70) },
+  ];
+  const replay = [
+    { text: "Repeated label", box: box(10, 10) },
+    { text: "Another replay value", box: box(10, 100) },
+  ];
+  const differences = compareTextRuns(source, replay);
+  assert.deepEqual(differences, [
+    { text: "$capture.text.2", property: "missing", source: "10,70", preview: null },
+    { text: "10,100", property: "extra", source: null, preview: "10,100" },
+  ]);
+  const text = JSON.stringify(differences);
+  assert.doesNotMatch(text, /Repeated label|Private value|Another replay value/u);
 });
 
 test("captureComponentSnapshot keeps form fields with full styles and neutral synthetic values while scrubbing secrets", async () => {

@@ -146,6 +146,81 @@ export const packComponentFidelityResultSchemaV1 = z.strictObject({
   inputKey: z.string().max(64).optional(),
 });
 export type PackComponentFidelityResultV1 = z.infer<typeof packComponentFidelityResultSchemaV1>;
+
+const captureTextReference = /^\$capture\.text\.\d+$/u;
+const textPosition = /^-?(?:\d+|\d+\.\d+),-?(?:\d+|\d+\.\d+)$/u;
+const numericStyle = /^-?(?:\d+|\d+\.\d+)(?:px)?$/u;
+
+/** Current text diagnostics carry capture tokens or positions, never captured or replayed values. */
+export function packUsesLocalTextDiagnostics(
+  result: {
+    textDifferences?: PackComponentFidelityResultV1["textDifferences"];
+    reason?: string | null;
+  },
+): boolean {
+  const differences = result.textDifferences ?? [];
+  const safeDifferences = differences.every((item) =>
+    item.property === "extra"
+      ? item.source === null && textPosition.test(item.text) && textPosition.test(item.preview ?? "")
+      : captureTextReference.test(item.text) &&
+        (item.property === "missing"
+          ? textPosition.test(item.source ?? "") && item.preview === null
+          : item.property === "position"
+            ? textPosition.test(item.source ?? "") && textPosition.test(item.preview ?? "")
+            : item.property === "font-family"
+              ? item.source === null && item.preview === null
+              : item.property === "color"
+                ? item.source === null && item.preview === null
+                : (item.source === null && item.preview === null) ||
+                  (numericStyle.test(item.source ?? "") && numericStyle.test(item.preview ?? ""))));
+  if (!safeDifferences) return false;
+  if (differences.length) {
+    const expected = `The text check found ${differences.length} difference${differences.length === 1 ? "" : "s"}: ` +
+      differences.slice(0, 3).map(packDescribeTextDifference).join("; ");
+    if (result.reason == null) return true;
+    const withoutDetails = result.reason.replace(
+      / Pixel details: \d+ of \d+ counted pixels differ \([\d.]+%, threshold [\d.]+%\)\.(?: Largest differing image-pixel areas: (?:x=-?\d+, y=-?\d+, width=-?\d+, height=-?\d+, differingPixels=\d+(?:; )?)+\.)?$/u,
+      "",
+    );
+    const withoutPixelPrefix = withoutDetails.replace(
+      /^The source and isolated preview differ beyond the [\d.]+% pixel limit\. /u,
+      "",
+    );
+    return withoutPixelPrefix === `${expected}.`;
+  }
+  return !result.reason?.includes("The text check found");
+}
+
+export function packDescribeTextDifference(
+  item: NonNullable<PackComponentFidelityResultV1["textDifferences"]>[number],
+): string {
+  if (item.property === "missing") return `${item.text} at ${item.source} is missing in the preview`;
+  if (item.property === "extra") return `replay run at ${item.preview} is not in the source`;
+  if (item.property === "font-family") return `${item.text} font-family changed`;
+  return `${item.text} ${item.property}: source ${item.source}; preview ${item.preview}`;
+}
+
+export function packUsesLocalPatternDiagnostics(
+  result: {
+    structureDifferences: PackPatternFidelityResultV1["structureDifferences"];
+    reason?: string | null;
+  },
+): boolean {
+  const safeStructure = result.structureDifferences.every((item) => item.field !== "text" ||
+    (/^\$capture\.text\.\d+: position -?(?:\d+|\d+\.\d+),-?(?:\d+|\d+\.\d+)$/u.test(item.expected) &&
+      /^-?(?:\d+|\d+\.\d+),-?(?:\d+|\d+\.\d+)$/u.test(item.actual)) ||
+    (/^\$capture\.text\.\d+: missing at -?(?:\d+|\d+\.\d+),-?(?:\d+|\d+\.\d+)$/u.test(item.expected) &&
+      item.actual === "(missing)") ||
+    (/^replay run: extra at -?(?:\d+|\d+\.\d+),-?(?:\d+|\d+\.\d+)$/u.test(item.expected) &&
+      /^-?(?:\d+|\d+\.\d+),-?(?:\d+|\d+\.\d+)$/u.test(item.actual)) ||
+    (/^\$capture\.text\.\d+: font-family changed$/u.test(item.expected) && item.actual === "(changed)") ||
+    (/^\$capture\.text\.\d+: (?:font-size|font-weight|color|line-height)(?: (?:-?(?:\d+|\d+\.\d+)(?:px)?|changed))?$/u.test(item.expected) &&
+      /^(?:-?(?:\d+|\d+\.\d+)(?:px)?|\(changed\))$/u.test(item.actual)));
+  if (!safeStructure) return false;
+  return result.reason == null ||
+    /^(?:The page or form (?:pattern differs in pixels or structure|structure differs from the captured pattern)\.|The source and isolated preview differ beyond the [\d.]+% pixel limit\.|Run a current comparison for this page\.)$/u
+      .test(result.reason);
+}
 export const packPatternStructureDifferenceSchemaV1 = z.strictObject({
   field: z.enum(["region-order", "component-placement", "form-group", "form-action", "wizard-step", "text"]),
   expected: z.string().max(4096),

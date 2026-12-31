@@ -2415,12 +2415,33 @@ test("production page-pattern comparison opens and compares a multi-component fu
     { ...componentCase, evidenceId: region.evidenceId });
   assert.equal(componentRenders, 1);
   assert.equal(measured.differingPixelRatio, null, measured.gap ?? undefined);
-  assert.equal(measured.textDifferences?.[0]?.text, "Heading");
+  assert.equal(measured.textDifferences?.[0]?.text, "$capture.text.0");
   assert.equal(measured.textDifferences?.[0]?.property, "missing");
+  assert.doesNotMatch(JSON.stringify(measured), /Heading/u);
   assert.equal(harness.service.currentSnapshot(harness.window)?.fidelity?.[0]?.evidenceId, region.evidenceId);
 
+  const pageStyle = {
+    fontFamily: "Private display family", fontSize: "14px", fontWeight: "400",
+    color: "oklch(50% 0.1 200)", lineHeight: "normal",
+  };
+  outer.capturedContent.set("evidence-page", {
+    texts: [
+      { text: "Private heading", masked: false,
+        box: { x: 0, y: 0, width: 40, height: 10 }, style: pageStyle },
+      { text: "Removed private row", masked: false,
+        box: { x: 0, y: 20, width: 40, height: 10 }, style: pageStyle },
+    ],
+    icons: [],
+    textScanComplete: true,
+  });
   outer.alignedComparisonImages = async () => ({
     source: makePng(), preview: makePng(), structure: { regions: [], placements: [] },
+    textScanComplete: true,
+    textRuns: [
+      { text: "Private heading", box: { x: 0, y: 0, width: 40, height: 10 },
+        style: { ...pageStyle, fontSize: "15px", color: "color(display-p3 1 0 0)", lineHeight: "20px" } },
+      { text: "Replay private value", box: { x: 0, y: 40, width: 40, height: 10 }, style: pageStyle },
+    ],
   });
 
   const result = await harness.service.comparePatternScreenshots(harness.window, {
@@ -2430,7 +2451,19 @@ test("production page-pattern comparison opens and compares a multi-component fu
     stateId: "default",
   });
   assert.equal(result.status, "differences-found");
-  assert.equal(result.differingPixelRatio, 0);
+  assert.equal(result.differingPixelRatio, null);
+  assert.ok(result.structureDifferences.some((item) =>
+    item.expected === "$capture.text.0: font-size 14px" && item.actual === "15px"));
+  assert.ok(result.structureDifferences.some((item) =>
+    item.expected === "$capture.text.0: color changed" && item.actual === "(changed)"));
+  assert.ok(result.structureDifferences.some((item) =>
+    item.expected === "$capture.text.0: line-height changed" && item.actual === "(changed)"));
+  assert.ok(result.structureDifferences.some((item) =>
+    item.expected === "$capture.text.1: missing at 0,20" && item.actual === "(missing)"));
+  assert.ok(result.structureDifferences.some((item) =>
+    item.expected === "replay run: extra at 0,40" && item.actual === "0,40"));
+  assert.doesNotMatch(JSON.stringify(result.structureDifferences),
+    /Private heading|Removed private row|Replay private value|display-p3|oklch/u);
   assert.equal(previewCalls.length, 1);
   assert.equal(previewCalls[0]!.hostComponentId, "overview");
   assert.deepEqual(Object.keys(
@@ -2454,13 +2487,19 @@ test("production page-pattern comparison opens and compares a multi-component fu
       width: 200, height: 50, comparedPixels: 10000, differingPixels: 600,
       differingPixelRatio: 0.06, maskedPixels: 0, maskedPixelRatio: 0,
       dimensionDelta: { width: 0, height: 0 },
-      gap: "Source text detail must stay in the saved result.",
-      textDifferences: [{ text: "Private text", property: "missing", source: "Private text", preview: null }],
+      gap: "Private text must not reach the saved result.",
+      textDifferences: [{ text: "$capture.text.0", property: "missing", source: "1,2", preview: null }],
       hotspots: [{ x: 16, y: 0, width: 48, height: 32, differingPixels: 420 }],
       overlayPng: null,
     },
   });
   assert.equal(failedSnapshot.fidelity?.[0]?.status, "differences-found");
+  const failedDraft = (openPattern.service as unknown as { draftPackage: { files: Array<{ path: string; bytes: Uint8Array }> } }).draftPackage;
+  const failedReport = new TextDecoder().decode(
+    failedDraft.files.find((file) => file.path === "checks/fidelity.json")!.bytes,
+  );
+  assert.match(failedReport, /\$capture\.text\.0/u);
+  assert.doesNotMatch(failedReport, /Private text/u);
   const automatic = await outer.compareOpenFidelityCases(harness.window);
   assert.deepEqual(automatic.missingComponents.map(({ componentId, status }) => [componentId, status]),
     [["details", "evidence-missing"]]);
@@ -2475,7 +2514,9 @@ test("production page-pattern comparison opens and compares a multi-component fu
   assert.deepEqual(automatic.unchangedDifferences[0]?.hotspots, [
     { x: 16, y: 0, width: 48, height: 32, differingPixels: 420 },
   ]);
-  assert.ok(!("reason" in automatic.unchangedDifferences[0]!), "saved text is not forwarded");
+  assert.match(automatic.unchangedDifferences[0]!.reason as string, /\$capture\.text\.0/u);
+  assert.doesNotMatch(JSON.stringify(automatic.unchangedDifferences), /Private text/u,
+    "saved text values are not forwarded");
   const patternCase = {
     evidenceId: "evidence-page",
     patternId: "overview-page",
@@ -2906,11 +2947,26 @@ test("reviewing evidence clears stale component and pattern fidelity", async () 
     previewPng: new Uint8Array([1, 2, 3]),
     comparison,
     status: "differences-found",
-    structureDifferences: [{ field: "text", expected: "Title: position 1,2", actual: "6,2" }],
+    structureDifferences: [{
+      field: "text", expected: "$capture.text.0: position 1,2", actual: "6,2",
+    }],
   });
   assert.equal(position.patternFidelity?.[0]?.status, "differences-found");
   const relaxedPosition = service.setStrictVisual(makeBinding(position), false);
   assert.equal(relaxedPosition.patternFidelity?.[0]?.status, "warning");
+  const relaxedJson = JSON.stringify(relaxedPosition.patternFidelity);
+  assert.match(relaxedJson, /\$capture\.text\.0/u);
+  assert.doesNotMatch(relaxedJson, /Title|Old heading/u);
+  await assert.rejects(service.recordPatternFidelityComparison(makeBinding(relaxedPosition), {
+    patternId: "overview-pattern",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array([1, 2, 3]),
+    comparison,
+    status: "differences-found",
+    structureDifferences: [{ field: "text", expected: "Title: position 1,2", actual: "6,2" }],
+  }), /Run a new comparison/u);
   const blocking = await service.recordPatternFidelityComparison(makeBinding(relaxedPosition), {
     patternId: "overview-pattern",
     evidenceId: receipt.evidenceId,
@@ -2919,7 +2975,9 @@ test("reviewing evidence clears stale component and pattern fidelity", async () 
     previewPng: new Uint8Array([1, 2, 3]),
     comparison,
     status: "differences-found",
-    structureDifferences: [{ field: "text", expected: "Title: missing 1,2", actual: "(missing)" }],
+    structureDifferences: [{
+      field: "text", expected: "$capture.text.0: missing at 1,2", actual: "(missing)",
+    }],
   });
   assert.equal(blocking.patternFidelity?.[0]?.status, "differences-found");
   const reviewed = service.setDraftEvidenceReview(
@@ -9645,7 +9703,7 @@ async function realPackCaptureReviewHarness(t: TestContext, useResponseIdentity 
     previewPng: new Uint8Array(png),
     comparison: {
       ...comparison,
-      textDifferences: [{ text: "Heading", property: "missing", source: "Old heading", preview: null }],
+      textDifferences: [{ text: "$capture.text.0", property: "missing", source: "1,2", preview: null }],
     },
   });
   snapshot = await open.service.recordPatternFidelityComparison(makeBinding(snapshot), {
@@ -9656,7 +9714,9 @@ async function realPackCaptureReviewHarness(t: TestContext, useResponseIdentity 
     status: "differences-found",
     previewPng: new Uint8Array(png),
     comparison,
-    structureDifferences: [{ field: "text", expected: "Old heading", actual: "New heading" }],
+    structureDifferences: [{
+      field: "text", expected: "$capture.text.0: position 1,2", actual: "6,2",
+    }],
   });
   await service.saveCandidate(base.window, makeBinding(snapshot));
   const savedWithComparisons = (await disk.loadWorkspace(snapshot.workspaceId))!;
@@ -13800,7 +13860,7 @@ test("coverage progress excludes incomplete component text-only matches", () => 
     textDifferences: [],
   });
   assert.equal(componentPackCoverage(snapshot).components.matchedCount, 1);
-  result.textDifferences = [{ text: "Label", property: "font-size", source: "14px", preview: "16px" }];
+  result.textDifferences = [{ text: "$capture.text.0", property: "font-size", source: "14px", preview: "16px" }];
   assert.equal(componentPackCoverage(snapshot).components.matchedCount, 0);
   assert.ok(componentPackCoverage(snapshot).residualGaps.some((gap) => gap.includes("text check")));
   result.textDifferences = [];

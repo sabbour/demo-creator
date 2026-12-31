@@ -127,6 +127,11 @@ function consumerCandidate() {
 
 test("generates and validates the exact public consumer artifact graph", () => {
   const { candidate } = consumerCandidate();
+  candidate.components[0]!.testFixtures.unshift({
+    fixtureId: "capture-evidence-primary",
+    purpose: "test-data",
+    values: { title: "$capture.text.0" },
+  });
   const { files, manifest } = buildPackConsumerKit(candidate);
   const parsed = packConsumerManifestSchemaV2.parse(manifest);
   assert.equal(parsed.schemaVersion, 2);
@@ -144,6 +149,12 @@ test("generates and validates the exact public consumer artifact graph", () => {
     identityMap: undefined,
   }).success, true, "legacy consumer manifests do not need the rendered identity map");
   assert.match(parsed.scopeId!, /sample-pack/u);
+  const api = JSON.parse(files.find((file) => file.path === "consumer/api.json")!.content);
+  assert.equal(api.components[0].api.props[0].defaultValue, "New resource list");
+  assert.doesNotMatch(JSON.stringify(api), /\$capture\.text\.0/u);
+  const example = files.find((file) => file.path === "consumer/examples/overview.tsx")!.content;
+  assert.match(example, /Synthetic title 1/u);
+  assert.doesNotMatch(example, /\$capture\.text/u);
   assert.match(files.find((file) => file.path === "consumer/tokens.css")!.content,
     new RegExp(`\\[data-demo-pack="${parsed.scopeId}"\\]`, "u"));
   assert.match(files.find((file) => file.path === "consumer/templates/resource-list-template.css")!.content,
@@ -223,6 +234,17 @@ test("generates component props and unique schema-valid synthetic array values",
       ],
     },
   }];
+  component.testFixtures.unshift({
+    fixtureId: "capture-evidence-primary",
+    purpose: "test-data",
+    values: {
+      label: "Captured private label",
+      tabs: [
+        { id: "private-one", label: "One", panelText: "Captured private panel one" },
+        { id: "private-two", label: "Two", panelText: "Captured private panel two" },
+      ],
+    },
+  });
   candidate.files.find((file) => file.path === component.sourceEntry)!.content =
     "export default function ResourceTabs({ fixture }: { fixture: { label: string; tabs: Array<{ id: string; label: string; panelText: string }> } }) {" +
     " return <main style={{ gap: \"var(--pack-spacing-gap)\" }}>{fixture.label}{fixture.tabs.map(tab => <section key={tab.id}>{tab.id}{tab.label}{tab.panelText}</section>)}</main>; }";
@@ -286,6 +308,7 @@ test("generates component props and unique schema-valid synthetic array values",
     });
     assert.match(rendered, /Synthetic id 1-1/u);
     assert.match(rendered, /Synthetic id 2-2/u);
+    assert.doesNotMatch(rendered, /Captured private/u);
   } finally {
     await browser.close();
   }

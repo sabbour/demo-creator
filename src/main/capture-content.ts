@@ -88,8 +88,8 @@ export function summarizeCapturedContent(content: CapturedContent) {
   const texts: string[] = [];
   let chars = 0;
   for (const [index, item] of content.texts.entries()) {
-    const line = `${index}: ${item.masked ? `(masked, ${item.text.length} characters)` : JSON.stringify(item.text)}` +
-      ` @${Math.round(item.box.x)},${Math.round(item.box.y)}`;
+    const line = `$capture.text.${index} @${Math.round(item.box.x)},${Math.round(item.box.y)}` +
+      (item.masked ? ` (masked, ${item.text.length} characters)` : "");
     if (chars + line.length > capturedContentLimits.summaryChars) {
       texts.push(`… ${content.texts.length - index} more; capture a smaller element to see them.`);
       break;
