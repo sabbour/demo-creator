@@ -12048,9 +12048,13 @@ async function scopeHandoffHarness(
     onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
   });
   const packStagePrompts: string[] = [];
-  const packStage = async (prompt: string) => {
+  const packStageRequests: { modelId: string; context: string | undefined }[] = [];
+  const packStage: NonNullable<PackCreatorModel["generatePackChatResponse"]> = async (
+    prompt, modelId, _attachments, _signal, context,
+  ) => {
     packStagePrompts.push(prompt);
-    if (componentStage) return componentStage(prompt, harness);
+    packStageRequests.push({ modelId, context });
+    if (componentStage) return await componentStage(prompt, harness) as PackChatResponseV1;
     return { message: "Fetched the ZIP files and built the Pack.", changeSet: null, a2uiMessages: [] };
   };
   harness = createHarness(
@@ -12108,7 +12112,7 @@ async function scopeHandoffHarness(
   }) as { reviewId: string };
   const send = invoke(packCreatorIpcChannels.intakeSend, { intakeId, reviewId: review.reviewId }) as
     Promise<PackIntakeStateV1>;
-  return { harness, send, packStagePrompts };
+  return { harness, send, packStagePrompts, packStageRequests };
 }
 
 const completeIconScope = {
@@ -13591,12 +13595,16 @@ test("a component scope opens an empty saved draft, so the agent writes files an
 
 test("the host continues a progressing Component Pack request five times, then asks the author before five more", async (t) => {
   let turns = 0;
-  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, saveComponentScope, "components",
+  const reference = {
+    packId: "fixture-icons", name: "Fixture Icons", version: "1.0.0", contentHash: "a".repeat(64),
+    kind: "icon-collection" as const,
+  };
+  const { harness, send, packStagePrompts, packStageRequests } = await scopeHandoffHarness(t, saveComponentScope, "components",
     async (_prompt, h) => {
       turns++;
       await writeTurnNote(h, turns);
       return { message: `Turn ${turns} wrote a note.`, changeSet: null, a2uiMessages: [] };
-    }, fakeComponentWorkspaceAgent());
+    }, fakeComponentWorkspaceAgent(), undefined, [{ ...reference, label: "Fixture Icons 1.0.0", start: 0, end: 0 }]);
 
   await send;
   assert.equal(packStagePrompts.length, 6, "the author's request and five continues");
@@ -13608,6 +13616,8 @@ test("the host continues a progressing Component Pack request five times, then a
   assert.equal(card.question, "The Pack is not complete yet. Continue for 5 more turns?");
   assert.deepEqual(card.options.map((option) => option.label), ["Continue", "Stop here"]);
   assert.match(card.details[0]!, /^Remaining gaps: Save a Component Pack coverage plan first\./u);
+  await harness.service.savePackChatDraft(harness.window,
+    makeBinding(harness.service.currentSnapshot(harness.window)!), "Unsent follow-up.", []);
 
   const resolved = await harness.service.resolvePackChoice(harness.window, {
     choiceId: card.choiceId, optionId: "continue-pack", contentHash: card.contentHash, owner: card.owner,
@@ -13620,6 +13630,13 @@ test("the host continues a progressing Component Pack request five times, then a
   const second = lastMessage().choice!;
   assert.equal(second.status, "pending", "the card returns after the approved batch");
   assert.notEqual(second.choiceId, card.choiceId);
+  assert.equal([...harness.chatStates.values()].at(-1)!.draft, "Unsent follow-up.");
+  for (const { modelId, context } of packStageRequests.slice(6)) {
+    const prompt = JSON.parse(context!);
+    assert.equal(prompt.executionMode, undefined, "Interactive does not add an execution mode directive");
+    assert.equal(modelId, "model-live");
+    assert.deepEqual(prompt.packReferences, [reference]);
+  }
 
   await harness.service.resolvePackChoice(harness.window, {
     choiceId: second.choiceId, optionId: "stop-pack", contentHash: second.contentHash, owner: second.owner,
@@ -13627,6 +13644,205 @@ test("the host continues a progressing Component Pack request five times, then a
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(packStagePrompts.length, 11, "Stop here starts no further continue");
   assert.equal(lastMessage().choice?.status, "resolved");
+});
+
+test("Autopilot Continue keeps its mode and grants five turns per approval", async (t) => {
+  for (const scenario of ["two renewals", "coverage stop"] as const) {
+    await t.test(scenario, async (t) => {
+      let turns = 0;
+      const { harness, send, packStagePrompts, packStageRequests } = await scopeHandoffHarness(
+        t, saveComponentScope, "components", async (_prompt, h) => {
+          turns++;
+          await writeTurnNote(h, turns);
+          const snapshot = h.service.currentSnapshot(h.window)!;
+          const evidenceId = "evidence-coverage";
+          if (turns === 1) {
+            h.evidenceStore.register({ ...makeReceipt(evidenceId), sourceId: snapshot.brief.sourceIds[0]! },
+              { bytes: evidenceBytes(), mimeType: "text/plain" });
+            await h.service["withActivePackToolWrite"](h.window, async () =>
+              h.service.selectEvidence(h.window, makeBinding(snapshot), [evidenceId]));
+          }
+          const current = h.service.currentSnapshot(h.window)!;
+          // Record a reviewed absence every two turns, while leaving other coverage gaps open.
+          const count = scenario === "coverage stop"
+            ? Math.max(1, Math.floor(Math.min(turns, 24) / 2))
+            : Math.ceil(turns / 2);
+          const blocks = packComponentBuildingBlockTaxonomy.slice(0, count);
+          if (scenario === "coverage stop" && turns === 26) blocks.shift();
+          const canvas = h.service.canvasTools(h.window).find((tool) => tool.name === "canvas_invoke_action")!;
+          const result = await canvas.handler!({
+            action: "set-coverage-plan", expectedRevision: current.revision, input: { plan: {
+              schemaVersion: 1, pages: {}, components: [],
+              buildingBlocks: blocks.map((blockId) => ({
+                blockId, status: "absent", componentIds: [], patternIds: [],
+                evidenceIds: [evidenceId], reason: "Not present on the fixture site.",
+              })),
+            } },
+          }, {} as never);
+          assert.equal(typeof result, "string", JSON.stringify(result));
+          return { message: `Turn ${turns}.`, changeSet: null, a2uiMessages: [] };
+        }, fakeComponentWorkspaceAgent(), "autopilot",
+      );
+      await send;
+      const last = () => [...harness.chatStates.values()].at(-1)!.messages.at(-1)!;
+      assert.equal(packStagePrompts.length, 26, last().text);
+      for (const end of scenario === "two renewals" ? [30, 35] : [30]) {
+        const card = last().choice!;
+        assert.equal(card.status, "pending");
+        const { activeRequestId } = await harness.service.resolvePackChoice(harness.window, {
+          choiceId: card.choiceId, optionId: "continue-pack", contentHash: card.contentHash, owner: card.owner,
+        });
+        assert.ok(activeRequestId);
+        for (let wait = 0; wait < 200 &&
+          last().choice?.status !== "pending" && !last().text.startsWith("Automatic continuation stopped"); wait++) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        if (scenario === "coverage stop") {
+          assert.equal(packStagePrompts.length, 27, "restoring prior coverage is not new progress");
+          assert.match(last().text, /^Automatic continuation stopped after three turns without improving coverage\./u);
+        } else {
+          assert.equal(last().choice?.status, "pending");
+          assert.notEqual(last().choice?.choiceId, card.choiceId);
+          assert.equal(packStagePrompts.length, end + 1);
+          assert.deepEqual(packStagePrompts.slice(-5).map((prompt) => prompt.split(")…")[0]),
+            Array.from({ length: 5 }, (_, index) => `Continuing (${end - 4 + index} of ${end}`));
+        }
+      }
+      for (const { context } of packStageRequests.slice(26)) {
+        assert.equal(JSON.parse(context!).executionMode, "autopilot");
+      }
+    });
+  }
+});
+
+test("Continue expires after a Pack or owner change and Stop during preparation prevents Send", async (t) => {
+  for (const scenario of ["reopen", "reopen and stop here", "binding", "owner", "stop", "switch Pack"] as const) {
+    await t.test(scenario, async (t) => {
+      let turns = 0;
+      let saved: PackStoredWorkspaceV1 | null = null;
+      const { harness: h, send, packStagePrompts } = await scopeHandoffHarness(
+        t, saveComponentScope, "components", async (_prompt, h) => {
+          await writeTurnNote(h, ++turns);
+          return { message: `Turn ${turns}.`, changeSet: null, a2uiMessages: [] };
+        }, fakeComponentWorkspaceAgent(),
+      );
+      h.store.saveDraft = async (snapshot, draftPackage) => {
+        saved = { snapshot: structuredClone(snapshot), draftPackage: structuredClone(draftPackage), evidence: [] };
+      };
+      await send;
+      const snapshot = h.service.currentSnapshot(h.window)!;
+      const card = h.chatStates.get(snapshot.workspaceId)!.messages.at(-1)!.choice!;
+      const resolve = (optionId = "continue-pack") => h.service.resolvePackChoice(h.window, {
+        choiceId: card.choiceId, optionId, contentHash: card.contentHash, owner: card.owner,
+      });
+      if (scenario.startsWith("reopen")) {
+        h.store.loadWorkspace = async () => saved;
+        h.service.close(h.window);
+        assert.ok(await h.service.load(h.window, snapshot.workspaceId));
+      } else if (scenario === "binding") {
+        h.service["openWorkspaces"].get(h.window)!.service.updateCoveragePlan({
+          schemaVersion: 1, pages: {}, components: [],
+        }, makeBinding(snapshot));
+        assert.notDeepEqual(makeBinding(h.service.currentSnapshot(h.window)!), makeBinding(snapshot));
+      } else {
+        const begun = deferred<void>();
+        const release = deferred<void>();
+        const prepare = h.service.preparePackChat.bind(h.service);
+        h.service.preparePackChat = async (window, request) => {
+          const next = await prepare(window, request);
+          begun.resolve();
+          await release.promise;
+          return next;
+        };
+        const resolving = resolve();
+        let otherPackId: string | undefined;
+        await begun.promise;
+        try {
+          if (scenario === "stop") {
+            await h.service.stopPackChat(h.window, { binding: makeBinding(snapshot), requestId: card.requestId });
+          } else if (scenario === "switch Pack") {
+            h.service.close(h.window);
+            const other = h.service.create(h.window, makeBrief());
+            otherPackId = other.workspaceId;
+            await h.service.savePackChatDraft(h.window, makeBinding(other), "Draft for the other Pack.");
+          } else {
+            const workspace = h.service["openWorkspaces"].get(h.window)!;
+            const generation = workspace.owner!.ownerGeneration;
+            workspace.bindingOwner = true;
+            workspace.owner = h.browserOwners.bind(h.window, snapshot.workspaceId, snapshot.revision);
+            workspace.bindingOwner = false;
+            assert.notEqual(workspace.owner.ownerGeneration, generation);
+            assert.deepEqual(makeBinding(h.service.currentSnapshot(h.window)!), makeBinding(snapshot));
+          }
+        } finally {
+          release.resolve();
+        }
+        if (scenario === "stop") {
+          await assert.rejects(resolving, /abort/u);
+        } else if (scenario === "switch Pack") {
+          await assert.rejects(resolving, /The Pack workspace changed/u);
+          assert.equal(h.service.currentSnapshot(h.window)?.workspaceId, otherPackId);
+          assert.equal(h.chatStates.get(otherPackId!)?.draft, "Draft for the other Pack.");
+        } else {
+          assert.equal((await resolving).activeRequestId, null);
+        }
+      }
+      if (scenario === "reopen and stop here" || scenario === "reopen" || scenario === "binding") {
+        assert.equal((await resolve(scenario === "reopen and stop here" ? "stop-pack" : "continue-pack")).activeRequestId,
+          null);
+      }
+      const stored = h.chatStates.get(snapshot.workspaceId)!.messages.at(-1)!.choice!;
+      if (scenario === "reopen and stop here") {
+        assert.equal(stored.status, "resolved");
+      } else {
+        assert.equal(stored.status, "stale");
+        if (scenario !== "switch Pack") {
+          assert.equal(stored.staleReason, scenario === "stop" ? "The Pack choice stopped."
+            : "This continuation approval expired. Select Interactive or Autopilot in Pack Chat, then send a new message to continue.");
+        }
+      }
+      assert.equal(packStagePrompts.length, 6, "the choice starts no model request");
+    });
+  }
+});
+
+test("ordinary model choices can use continue-pack and stop-pack option IDs", async (t) => {
+  for (const optionId of ["continue-pack", "stop-pack"] as const) {
+    await t.test(optionId, async () => {
+      const prompts: string[] = [];
+      const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+        async (prompt) => {
+          prompts.push(prompt);
+          return prompts.length === 1 ? {
+            message: "Choose what to do with this example.",
+            changeSet: null,
+            choice: {
+              question: "The Pack is not complete yet. Continue for 5 more turns?",
+              options: [
+                { optionId: "continue-pack", label: "Continue", effect: "answer" },
+                { optionId: "stop-pack", label: "Stop here", effect: optionId === "stop-pack" ? "answer" : "skip" },
+              ],
+            },
+          } : { message: "I received your answer.", changeSet: null };
+        });
+      const binding = makeBinding(harness.service.create(harness.window, makeBrief()));
+      const review = await harness.service.preparePackChat(harness.window, {
+        binding, message: "Help me with this example.", modelId: "model-live",
+      });
+      const chat = await harness.service.sendPackChat(harness.window, { binding, reviewId: review.reviewId });
+      const card = chat.messages.at(-1)!.choice!;
+      const result = await harness.service.resolvePackChoice(harness.window, {
+        choiceId: card.choiceId, optionId, contentHash: card.contentHash, owner: card.owner,
+      });
+      assert.deepEqual(prompts, ["Help me with this example.",
+        optionId === "continue-pack" ? "Selected option: Continue" : "Selected option: Stop here"]);
+      assert.equal(result.kind, "pack-workspace");
+      assert.equal(result.chat.messages.find((message) => message.choice?.choiceId === card.choiceId)?.choice?.status,
+        "resolved");
+      assert.equal(result.chat.messages.at(-1)?.text, "I received your answer.");
+      harness.destroy();
+    });
+  }
 });
 
 test("Interactive dependency approval keeps same-request component writes and rejects conflicting pins across reload", async () => {

@@ -11178,6 +11178,8 @@ async function resolvePackChoice(
     });
   packChatNotice = "";
   renderChatPanel();
+  const workspaceChanged = () => owner.kind === "pack-workspace" &&
+    packChatWorkspaceSnapshot?.workspaceId !== owner.binding.workspaceId;
   try {
     const result = await window.demoCreator.resolvePackChoice({
       choiceId: choice.choiceId,
@@ -11185,9 +11187,11 @@ async function resolvePackChoice(
       contentHash,
       owner,
     });
+    if (workspaceChanged()) return;
     applyPackChoiceResult(result, choice.choiceId);
     focusResolvedPackChoice(choice.choiceId);
   } catch (error) {
+    if (workspaceChanged()) return;
     packChatNotice = rendererErrorText(error, "The Pack choice could not be resolved.");
     failedPackChoiceIds.add(choice.choiceId);
     choice.status = "stale";

@@ -248,6 +248,83 @@ test("choice clicks send the selected intake or workspace owner to resolvePackCh
   assert.equal(buttons.length, 0);
 });
 
+test("a late Pack choice result or rejection leaves the newly opened Pack unchanged", async () => {
+  const { code } = await rendererFunctions(["packChoiceOwner", "resolvePackChoice"]);
+  const script = `${ts.transpileModule(code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText}; globalThis.resolveChoice = resolvePackChoice;`;
+
+  for (const outcome of ["result", "rejection"] as const) {
+    let respond!: (result: unknown) => void;
+    let reject!: (error: Error) => void;
+    const response = new Promise((resolve, rejectResponse) => {
+      respond = resolve;
+      reject = rejectResponse;
+    });
+    const packA = { workspaceId: "workspace-a", revision: 4 };
+    const packB = { workspaceId: "workspace-b", revision: 5 };
+    const binding = { workspaceId: packB.workspaceId, expectedWorkspaceRevision: packB.revision };
+    const chat = { workspaceId: packB.workspaceId, draft: "Draft for Pack B.", changeSets: [] };
+    let applied = 0;
+    let refreshed = 0;
+    const context = {
+      ...choiceContext().context,
+      packChatWorkspaceSnapshot: packA,
+      packChatWorkspaceBinding: (snapshot: typeof packA) => ({
+        workspaceId: snapshot.workspaceId, expectedWorkspaceRevision: snapshot.revision,
+      }),
+      packChatRequestId: null,
+      packChatRequestBinding: null,
+      packChatState: null,
+      packChatNotice: "",
+      startPackChatActivityTracking: () => {},
+      renderChatPanel: () => {},
+      applyPackChoiceResult: () => { applied++; },
+      focusResolvedPackChoice: () => {},
+      refreshPackChoiceStateAfterError: async () => { refreshed++; },
+      rendererErrorText,
+      chatMessageInput: { value: "Draft for Pack A." },
+      window: { demoCreator: { resolvePackChoice: () => response } },
+    };
+    runInNewContext(script, context);
+    const resolve = (context as typeof context & {
+      resolveChoice(choice: ChoiceCard, optionId: string): Promise<void>;
+    }).resolveChoice;
+
+    const choice = pendingChoice();
+    const resolving = resolve(choice, "download");
+    assert.equal(context.packChatRequestId, choice.requestId);
+    Object.assign(context, {
+      packChatWorkspaceSnapshot: packB,
+      packChatState: chat,
+      packChatNotice: "Notice for Pack B.",
+      packChatRequestActive: true,
+      packChatRequestId: "request-b",
+      packChatRequestBinding: binding,
+    });
+    context.chatMessageInput.value = chat.draft;
+
+    if (outcome === "result") {
+      respond({ kind: "pack-workspace", snapshot: packA, chat: {
+        workspaceId: packA.workspaceId, draft: "Late draft for Pack A.",
+      }, activeRequestId: choice.requestId });
+    } else {
+      reject(new Error("Pack A request stopped."));
+    }
+    await resolving;
+
+    assert.equal(applied, 0, outcome);
+    assert.equal(refreshed, 0, outcome);
+    assert.equal(context.packChatWorkspaceSnapshot, packB, outcome);
+    assert.equal(context.packChatState, chat, outcome);
+    assert.equal(context.chatMessageInput.value, chat.draft, outcome);
+    assert.equal(context.packChatNotice, "Notice for Pack B.", outcome);
+    assert.equal(context.packChatRequestActive, true, outcome);
+    assert.equal(context.packChatRequestId, "request-b", outcome);
+    assert.equal(context.packChatRequestBinding, binding, outcome);
+  }
+});
+
 test("workspace handoff consumes snapshot and migrated Chat together", async () => {
   const { code } = await rendererFunctions([
     "applyPackChoiceResult",
