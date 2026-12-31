@@ -4,8 +4,8 @@
 
 This specification is for contributors who build Demo Creator's render,
 publish, and delivery steps. It covers the hosted site, the safe deploy
-sequence, draft and final films, delivery to OneDrive or SharePoint, edition
-separation, and presenter assets. Nothing in this document is implemented.
+sequence, local MP4 export, draft and final films, delivery to OneDrive or
+SharePoint, edition separation, and presenter assets.
 
 ## Problem and goals
 
@@ -96,8 +96,9 @@ region and a link to [Settings > Narration](./setup-and-connections-wizard.md#na
 Keep silent export available without Speech. Use a native save dialog for
 a new `.mp4` outside the project. Cancelling it starts no service request.
 
-Main accepts the Edition ID, expected project version and mode from the
-trusted author window. It checks the active project and version, reloads
+The Electron main process (Main) accepts the Edition ID, expected project
+version, mode and optional caption choice from the trusted author window.
+It checks the active project and version, reloads
 the reviewed Story and verifies `prototypeVersionRef`, the applied preview
 and manifest hashes. Block export during edits, review saves or another
 capture. Reject stale inputs. Run local tool checks and disposable Stage
@@ -137,6 +138,37 @@ the tools and remove temporary files. Report the failed step, cue and
 action when known, with a recovery action. Publish the checked file
 locally without overwriting an existing file, even if one appeared during
 export. Show the saved path after success. Leave project files untouched.
+
+**DEL-30 — Include reviewed captions.** Offer **Include captions** for both
+**Silent** and **Story narration**. Start each export with the box
+unchecked. The choice belongs to that job. When the author leaves it
+unchecked or an older request omits it, keep the existing export behavior
+and write no caption track.
+
+When the author selects **Include captions**, Main reads each cue's
+narration from the saved, reviewed Story. Before capture or any Speech
+request, check that FFmpeg supports MP4 timed text (`mov_text`) and
+frame timing (`setts`). Reject blank text, null characters, invalid Unicode or text over
+65,520 UTF-8 bytes per cue. Show the cue number, starting at 1, and
+explain how to correct the text. **Silent** works offline without Azure Speech
+and produces no audio track.
+
+Embed one selectable plain-text track in the MP4. Give each cue one
+caption in Story order. Preserve the narration exactly, including line
+breaks and literal markup characters. Viewers can turn captions on or off.
+Keep the Stage images and saved Story unchanged.
+
+In both modes, leave the opening 30 frames uncaptioned. Start each
+caption on the frame recorded for that cue in this export. The exclusive
+end is the next cue's recorded start frame, or one frame past the last
+captured frame for the final cue. Preserve the audio alignment in DEL-29.
+
+Before saving, decode the caption track from the temporary MP4. Compare
+the track count, cue count, order, exact text and both frame boundaries
+with the reviewed Story and capture record. If caption encoding or
+decoding fails, timing data is missing or invalid, or any comparison
+fails, stop the export without saving. Apply DEL-29's cancellation,
+cleanup and no-overwrite rules to every caption step and temporary file.
 
 ### Films
 
@@ -336,6 +368,11 @@ final acceptance evidence.
 | Silent export shows the reviewed Stage and works offline (DEL-27). | Apply a newer version after pinning. Export the older reviewed Story with Speech absent. Decode the MP4 and compare initial, intermediate pointer, partial typing and destination frames to the pinned Stage. Check for no controls, no audio track, no network requests and no project changes. | Planned |
 | Narrated export follows each measured clip (DEL-28–29). | Use synthetic speech with known pulses at selected words in two cues of fractional duration. Compare decoded audio and motion onset to the selected times within one frame. Check the last word, track lengths and frame count. Cancel the picker and decline generation separately; expect zero Speech calls. | Planned |
 | A failed job preserves existing files (DEL-27–29). | Inject a stale pin, changed tools, an unsupported encoder, a failed action, cancellation, a corrupt MP4 and a destination race. Verify safe errors, no further dispatch, closed handles, no partial output, unchanged project and destination, and a successful fresh retry. | Planned |
+| Captions are optional for each export (DEL-30). | Open **Export video** after a captioned job. Expect an unchecked box. Export both modes with the box unchecked and with the choice omitted from the request. Expect no caption track and the same video and audio as before. | Planned |
+| Silent captions match the reviewed Story offline (DEL-30). | Without Speech, export cues with Unicode, line breaks and literal `<b>` text. Toggle the single track in a player. Compare decoded text with each cue, video frames with the uncaptioned export and saved Story with the original. Expect no audio or network requests. | Planned |
+| Caption timing follows capture in both modes (DEL-29–30). | Vary action lengths and use synthetic narration with known audio pulses. For a capture with cue starts at frames 30 and 77 and 123 frames total, expect no caption on frames 0–29 and decoded caption intervals `[30, 77)` and `[77, 123)`. Compare decoded audio onset with each narrated cue start to within one frame. | Planned |
+| Caption preflight prevents wasted synthesis (DEL-30). | In the export service fixture, supply blank, invalid or oversized text in cue 2. Expect an error naming cue 2 before capture or Speech, and no output file. Repeat with valid text and missing caption tools. Expect a link to **Settings > Video tools**. | Planned |
+| Caption failures leave no partial export (DEL-29–30). | Remove or duplicate the track, corrupt its text, or shift a start or end by one frame in the temporary MP4. Cancel during caption encoding and decoding in separate runs. Create a competing destination before save. Expect no new export, no change to existing files, no temporary files or active tools, and a successful fresh retry. | Planned |
 | A deploy of one edition leaves every other edition's files byte-identical. | Integration test that compares hashes of other editions before and after deploy. | Planned |
 | A live-site drift report identifies a mismatch with the expected manifest for the currently published Git commit and does not block the deploy. | Integration test with a mismatched live manifest. | Planned |
 | The app never deploys to a preview environment. | Unit test of the deploy command arguments. | Planned |
@@ -375,7 +412,7 @@ is relabelled final to satisfy the earlier Preview milestone.
 1. Which Static Web Apps plan does a typical project need, given the size of
    audio and asset files?
 2. How many characters of the source hash appear in film names?
-3. Should captions be a soft track only, or also available burned in?
+3. Should production films also offer captions burned into the image?
 4. Which video encoding settings do final films use?
 5. Is a final render frame-identical across machines, or only on the same
    machine and build?

@@ -9,6 +9,7 @@ export const demoVideoChannels = {
 const id = z.string().min(1).max(128);
 export const demoVideoStartSchema = z.strictObject({
   reservationId: id, editionId: id, version: z.string().min(1).max(128), mode: z.enum(["silent", "narration"]),
+  captions: z.boolean().optional(),
 });
 export type DemoVideoStart = z.infer<typeof demoVideoStartSchema>;
 export const demoVideoSelectionSchema = z.strictObject({
@@ -28,7 +29,7 @@ export type DemoVideoCue = { cueId: string; narration: string; actions: { id: st
 export type DemoVideoJob = {
   jobId: string; mode: "silent" | "narration"; editionId: string; version: string; stageId: string;
   cues: DemoVideoCue[]; speech?: { revision: string; resourceId: string; voice: string; region: string };
-  clips?: DemoVideoClip[]; destination?: string;
+  clips?: DemoVideoClip[]; destination?: string; captions?: boolean;
 };
 export type DemoVideoProgress = { phase: string; cue?: number; action?: number; frame?: number; message?: string };
 
