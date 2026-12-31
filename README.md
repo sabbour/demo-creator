@@ -1,22 +1,37 @@
 # Demo Creator
 
-The wider Demo Creator pipeline is proposed as a desktop and web app that
-turns a short brief into a narrated product demo. One source per edition would
-compile to a hosted site, a narrated film, and presenter assets. The current
-M1 app is a Windows desktop workspace for projects, references, editions, and
-planned stories. The bounded M1b implementation in this worktree adds
-consented chat editing and persistent canvases that host the M1 editors. The
-wider demo experience is designed to recreate real Microsoft product screens. M1 and
-M1b do not include playback or later pipeline stages.
+Demo Creator is a Windows desktop workspace for screen-first Product Pack and
+demo authoring. The intended Pack workflow starts with one representative
+working screen, then uses Pack Chat to capture, inspect, refine, and validate
+the Pack before exact-version acceptance.
+
+## Start
+
+- Download the latest Windows x64 ZIP from
+  [GitHub Releases](https://github.com/sabbour/demo-creator/releases/latest).
+- Follow [Set up the Windows release](docs/how-to/setup-windows-release.md)
+  to extract the ZIP, install the pinned vendor dependencies, and start the app.
+- Use [Create and edit an M1 project with chat and canvases](docs/how-to/author-m1-projects.md)
+  to build and run the source or author a local project.
 
 ## Status
 
-The wider pipeline and broader chat design remain proposals. The bounded M1b
-contract is approved. The 0.1.0 GitHub source release is available for local
-builds. Download the [published Windows x64 app](https://github.com/sabbour/demo-creator/releases/latest)
-as a ZIP. Hosted deployment is unreleased. See the
-[M1 and M1b authoring guide](docs/how-to/author-m1-projects.md) for source
-setup and use. For the public Windows ZIP, see [Set up the Windows release](docs/how-to/setup-windows-release.md).
+The current M1 and bounded M1b implementation provides local projects,
+references, editions, planned stories, consented chat editing, and persistent
+canvases. The wider screen-first Pack workflow, narrated playback, hosted
+deployment, films, and presenter assets remain proposals. M1 and M1b do not
+include playback or later pipeline stages.
+
+## Pack examples
+
+The accepted Azure Icons Pack keeps the icon filter and grid in view.
+
+![Azure Icons Pack](docs/images/icon-pack.png)
+
+The Equipment Inventory Component Pack shows reviewed captures and the next
+acceptance step.
+
+![Equipment Inventory Component Pack](docs/images/component-pack.png)
 
 ## Documentation map
 
