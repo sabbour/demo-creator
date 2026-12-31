@@ -1,10 +1,35 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { mock, test } from "node:test";
 import type { Edition } from "../src/shared/model.js";
 import type { DemoManifest } from "../src/shared/demo-actions.js";
 import type { DemoVideoJob } from "../src/shared/demo-video-export.js";
 import { demoVideoAutoChoice } from "../src/shared/demo-video-export.js";
-import { captureVideoFrames, validateVideoChoices, videoChoices } from "../src/renderer/demo-video-export.js";
+import { beginDemoVideo, captureVideoFrames, validateVideoChoices, videoChoices } from "../src/renderer/demo-video-export.js";
+import type { DemoVideoApi } from "../src/shared/demo-video-export.js";
+
+const moduleMock = mock as unknown as {
+  module(specifier: string, options: { exports: Record<string, unknown> }): unknown;
+};
+const saveDialog = { showSaveDialog: async (_options?: unknown): Promise<{ canceled: boolean; filePath?: string }> =>
+  ({ canceled: true }) };
+moduleMock.module("electron", {
+  exports: {
+    dialog: saveDialog,
+    BrowserWindow: class {
+      webContents = {
+        setFrameRate() {},
+        on() {},
+        executeJavaScript: async () => ({}),
+        capturePage: async () => ({ toPNG: () => Buffer.alloc(0) }),
+      };
+      private destroyed = false;
+      async loadURL() {}
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; }
+    },
+  },
+});
+const mainModule = import("../src/main/demo-video-export.js");
 
 const manifest: DemoManifest = { schemaVersion: 1, initialScreenId: "home",
   screens: [{ screenId: "home", controls: [{ target: "name", kind: "type" }, { target: "open", kind: "click" }] }],
@@ -69,3 +94,163 @@ test("repeated or partial phrases require a choice and overlap identifies both a
     /Action 2 in cue 1 overlaps name/u);
   assert.throws(() => validateVideoChoices(narrated, narrated.clips!, []), /Choose an increasing word/u);
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((settle, fail) => { resolve = settle; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+async function serviceHarness() {
+  const closes: string[] = [];
+  const calls = { speechStatus: 0, synthesize: 0 };
+  const context = {
+    filePath: "C:\\project\\demo.yaml",
+    version: "version",
+    project: {
+      id: "project", editions: [{ ...structuredClone(edition), prototypeVersionRef: {
+        projectId: "project", prototypeId: "prototype", revision: 1, contentHash: "hash",
+      } }],
+    },
+  };
+  const tools = {
+    directory: "C:\\tools",
+    guard: { check: async () => {}, close: async () => { closes.push("close"); } },
+  };
+  const { DemoVideoExport } = await mainModule;
+  const service = new DemoVideoExport(
+    { getOpenProjectContext: () => context } as never,
+    { loadAppliedPrototype: async () => ({ stageId: "stage", manifest }) } as never,
+    { requireReady: async () => tools } as never,
+    {
+      getStatus: async () => { calls.speechStatus++; return {
+        ready: true, revision: "speech", resourceId: "resource", voice: "voice", region: "region",
+      }; },
+      synthesize: async () => { calls.synthesize++; throw new Error("Speech must not run."); },
+    } as never,
+  );
+  const internal = service as unknown as {
+    checkTools(): Promise<void>;
+    preflight(): Promise<void>;
+  };
+  internal.checkTools = async () => {};
+  internal.preflight = async () => {};
+  return { service, context, calls, closes };
+}
+
+test("renderer cancels a reservation that arrives after panel disposal", async () => {
+  const reserved = deferred<string>();
+  const cancelled: string[] = [];
+  const api = {
+    reserveDemoVideo: () => reserved.promise,
+    cancelDemoVideo: async (id: string) => { cancelled.push(id); },
+    startDemoVideo: async () => { throw new Error("Start must not run."); },
+  } as unknown as DemoVideoApi;
+  const controller = new AbortController();
+  const operation = beginDemoVideo(api, { editionId: "demo", version: "version", mode: "silent" }, controller.signal);
+  controller.abort();
+  reserved.resolve("late-reservation");
+  assert.equal(await operation, null);
+  assert.deepEqual(cancelled, ["late-reservation"]);
+});
+
+test("renderer cancels a late start result after disposal", async () => {
+  const started = deferred<DemoVideoJob>();
+  const cancelled: string[] = [];
+  let startRequest: import("../src/shared/demo-video-export.js").DemoVideoStart | undefined;
+  const api = {
+    reserveDemoVideo: async () => "pending",
+    startDemoVideo: (request: import("../src/shared/demo-video-export.js").DemoVideoStart) => {
+      startRequest = request; return started.promise;
+    },
+    cancelDemoVideo: async (id: string) => { cancelled.push(id); },
+  } as unknown as DemoVideoApi;
+  const controller = new AbortController();
+  const operation = beginDemoVideo(api, { editionId: "demo", version: "version", mode: "silent" }, controller.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  const lateJob = job();
+  started.resolve(lateJob);
+  assert.equal(await operation, null);
+  assert.equal(startRequest?.reservationId, "pending");
+  assert.deepEqual(cancelled, ["pending", lateJob.jobId]);
+});
+
+test("cancel returns while preflight is pending and a late preflight cannot commit", async () => {
+  const { service } = await serviceHarness();
+  const internal = service as unknown as { preflight(): Promise<void> };
+  const pending = deferred<void>();
+  internal.preflight = () => pending.promise;
+  const id = service.reserve(7);
+  const start = service.start({ reservationId: id, editionId: "demo", version: "version", mode: "silent" }, 7);
+  await new Promise((resolve) => setImmediate(resolve));
+  await service.cancel(id, 7);
+  pending.resolve();
+  await assert.rejects(start, /cancelled/u);
+  assert.match(service.reserve(8), /[0-9a-f-]{36}/u);
+  await service.cancel((service as never as { pending: { id: string } }).pending.id, 8);
+});
+
+test("cancel releases immediately and a late picker cannot clear a newer reservation", async () => {
+  const { service, closes } = await serviceHarness();
+  const picker = deferred<{ canceled: boolean; filePath?: string }>();
+  saveDialog.showSaveDialog = () => picker.promise;
+  const id = service.reserve(7);
+  const start = service.start({ reservationId: id, editionId: "demo", version: "version", mode: "silent" }, 7);
+  await new Promise((resolve) => setImmediate(resolve));
+  await service.cancel(id, 7);
+  const retry = service.reserve(8);
+  picker.resolve({ canceled: false, filePath: "C:\\export\\late.mp4" });
+  await assert.rejects(start, /cancelled/u);
+  assert.throws(() => service.reserve(9), /Another video export/u);
+  await service.cancel(retry, 8);
+  assert.deepEqual(closes, ["close"]);
+});
+
+test("failed picker and preflight release the reservation", async () => {
+  const { service } = await serviceHarness();
+  saveDialog.showSaveDialog = async () => ({ canceled: true });
+  const first = service.reserve(1);
+  assert.equal(await service.start({ reservationId: first, editionId: "demo", version: "version", mode: "silent" }, 1), null);
+  const second = service.reserve(1);
+  (service as unknown as { preflight(): Promise<void> }).preflight = async () => { throw new Error("preflight failed"); };
+  await assert.rejects(
+    service.start({ reservationId: second, editionId: "demo", version: "version", mode: "silent" }, 1),
+    /preflight failed/u,
+  );
+  const third = service.reserve(1);
+  await service.cancel(third, 1);
+});
+
+test("main process permits one pending or active export globally", async () => {
+  const { service } = await serviceHarness();
+  saveDialog.showSaveDialog = async () => ({ canceled: false, filePath: "C:\\export\\active.mp4" });
+  const pending = service.reserve(4);
+  assert.throws(() => service.reserve(5), /Another video export/u);
+  const result = await service.start({ reservationId: pending, editionId: "demo", version: "version", mode: "silent" }, 4);
+  assert.ok(result);
+  assert.throws(() => service.reserve(5), /Another video export/u);
+  await service.cancel(result.jobId, 5);
+  assert.throws(() => service.reserve(5), /Another video export/u);
+  await service.cancel(result.jobId, 4);
+  service.reserve(5);
+});
+
+test("cancelled narration start never calls Speech", async () => {
+  const { service, calls } = await serviceHarness();
+  const internal = service as unknown as { prototypes?: never };
+  const loaded = deferred<never>();
+  (internal as unknown as { prototypes: { loadAppliedPrototype(): Promise<never> } }).prototypes =
+    { loadAppliedPrototype: () => loaded.promise };
+  const id = service.reserve(9);
+  const start = service.start({ reservationId: id, editionId: "demo", version: "version", mode: "narration" }, 9);
+  await new Promise((resolve) => setImmediate(resolve));
+  await service.cancel(id, 9);
+  loaded.reject(new Error("load stopped"));
+  await assert.rejects(start, /load stopped/u);
+  assert.equal(calls.speechStatus, 0);
+  assert.equal(calls.synthesize, 0);
+});
+
+test.after(() => mock.restoreAll());

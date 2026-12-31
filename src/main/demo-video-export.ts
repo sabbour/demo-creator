@@ -22,6 +22,8 @@ type Job = { data: DemoVideoJob; edition: import("../shared/model.js").Edition; 
   controller: AbortController; tools?: Awaited<ReturnType<VideoToolsStore["requireReady"]>>; stage?: CaptureStage | undefined;
   encoder?: ChildProcessByStdio<Writable, null, Readable> | undefined; temp?: string | undefined; clips: Map<string, SpeechClip>; frame: number; encoding?: Promise<void>;
   diagnostics: string; owner: number; projectPath: string; cues: Map<string, number>; };
+type Pending = { id: string; owner: number; controller: AbortController; started: boolean; stage?: CaptureStage | undefined;
+  tools?: Job["tools"] };
 const frameMs = 1000 / 30;
 
 export function pcmWav(wav: Buffer): { data: Buffer; offset: number } {
@@ -119,11 +121,13 @@ class CaptureStage {
 
 export class DemoVideoExport {
   private readonly jobs = new Map<string, Job>();
+  private pending: Pending | undefined;
   constructor(private readonly project: ProjectStore, private readonly prototypes: PrototypeWorkspace,
     private readonly tools: VideoToolsStore, private readonly speech: SpeechService) {}
 
   private context(job?: Job) {
     const context = this.project.getOpenProjectContext();
+    if (job && (job.controller.signal.aborted || this.jobs.get(job.data.jobId) !== job)) throw new Error("Video export was cancelled.");
     if (job && (context.filePath !== job.projectPath || context.version !== job.data.version ||
       context.project.id !== job.edition.prototypeVersionRef?.projectId)) throw new Error("The project changed. Start a new export.");
     return context;
@@ -135,32 +139,50 @@ export class DemoVideoExport {
     this.context(job);
     return job;
   }
+  reserve(owner: number): string {
+    if (this.pending || this.jobs.size) throw new Error("Another video export is active. Finish or cancel it first.");
+    const id = randomUUID();
+    this.pending = { id, owner, controller: new AbortController(), started: false };
+    return id;
+  }
   async start(request: DemoVideoStart, owner: number): Promise<DemoVideoJob | null> {
-    if (this.jobs.size) throw new Error("Another video export is active. Finish or cancel it first.");
-    const context = this.context();
-    if (context.version !== request.version) throw new Error("The project changed. Save or reload it before export.");
-    const edition = context.project.editions.find((item) => item.id === request.editionId);
-    if (!edition || edition.reviewState !== "reviewed" || !edition.prototypeVersionRef) throw new Error("Save and review the Story and apply a Prototype before export.");
-    const pin = edition.prototypeVersionRef;
-    if (pin.projectId !== context.project.id) throw new Error("The applied Prototype belongs to another project.");
-    const applied = await this.prototypes.loadAppliedPrototype(pin.prototypeId, pin.revision, pin.contentHash);
-    let speech: DemoVideoJob["speech"];
-    if (request.mode === "narration") {
-      const status = await this.speech.getStatus();
-      if (!status.ready) throw new Error(status.reason);
-      speech = { revision: status.revision, resourceId: status.resourceId, voice: status.voice, region: status.region };
-      for (const [index, cue] of edition.story.cues.entries()) if (!cue.narration.trim()) throw new Error(`Cue ${index + 1} has no narration.`);
+    const pending = this.pending;
+    if (!pending || pending.id !== request.reservationId || pending.owner !== owner || pending.started) {
+      throw new Error("This video export reservation is not active in this window.");
     }
-    const tools = await this.tools.requireReady();
-    let preflight: CaptureStage | undefined;
+    pending.started = true;
+    const check = () => { if (pending.controller.signal.aborted) throw new Error("Video export was cancelled."); };
+    let committed = false;
     try {
+      const context = this.context();
+      check();
+      if (context.version !== request.version) throw new Error("The project changed. Save or reload it before export.");
+      const edition = context.project.editions.find((item) => item.id === request.editionId);
+      if (!edition || edition.reviewState !== "reviewed" || !edition.prototypeVersionRef) throw new Error("Save and review the Story and apply a Prototype before export.");
+      const pin = edition.prototypeVersionRef;
+      if (pin.projectId !== context.project.id) throw new Error("The applied Prototype belongs to another project.");
+      const applied = await this.prototypes.loadAppliedPrototype(pin.prototypeId, pin.revision, pin.contentHash);
+      check();
+      let speech: DemoVideoJob["speech"];
+      if (request.mode === "narration") {
+        const status = await this.speech.getStatus();
+        check();
+        if (!status.ready) throw new Error(status.reason);
+        speech = { revision: status.revision, resourceId: status.resourceId, voice: status.voice, region: status.region };
+        for (const [index, cue] of edition.story.cues.entries()) if (!cue.narration.trim()) throw new Error(`Cue ${index + 1} has no narration.`);
+      }
+      const tools = pending.tools = await this.tools.requireReady();
+      check();
       await this.checkTools(tools, request.mode === "narration");
-      preflight = new CaptureStage(applied.stageId);
-      await this.preflight(preflight, edition, applied);
-      preflight.close(); preflight = undefined;
+      check();
+      pending.stage = new CaptureStage(applied.stageId);
+      await this.preflight(pending.stage, edition, applied);
+      pending.stage.close(); pending.stage = undefined;
+      check();
       const result = await dialog.showSaveDialog({ title: "Export video", defaultPath: `${edition.name.replace(/[<>:"/\\|?*]/gu, "-")}.mp4`,
         filters: [{ name: "MP4 video", extensions: ["mp4"] }] });
-      if (result.canceled || !result.filePath) { await tools.guard.close(); return null; }
+      check();
+      if (result.canceled || !result.filePath) return null;
       const destination = path.resolve(result.filePath);
       if (path.extname(destination).toLowerCase() !== ".mp4") throw new Error("Choose a new .mp4 destination.");
       const relative = path.relative(path.dirname(context.filePath), destination);
@@ -168,15 +190,23 @@ export class DemoVideoExport {
       try { await lstat(destination); throw new Error("That file exists. Choose a new MP4 path."); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
-      const jobId = randomUUID();
+      const jobId = pending.id;
       const data: DemoVideoJob = { jobId, editionId: edition.id, version: context.version, mode: request.mode,
         stageId: applied.stageId, cues: edition.story.cues.map((cue) => ({ cueId: cue.id, narration: cue.narration,
           actions: cue.actions.filter((action) => action.kind !== "hold").map((action) => ({ id: action.id, summary: action.summary })) })),
         ...(speech ? { speech } : {}) };
       this.jobs.set(jobId, { data, edition: structuredClone(edition), applied, destination, controller: new AbortController(),
         tools, clips: new Map(), frame: 0, diagnostics: "", owner, projectPath: context.filePath, cues: new Map() });
+      committed = true;
       return data;
-    } catch (error) { preflight?.close(); await tools.guard.close(); throw error; }
+    } finally {
+      pending.stage?.close();
+      try {
+        if (!committed) await pending.tools?.guard.close();
+      } finally {
+        if (this.pending === pending) this.pending = undefined;
+      }
+    }
   }
   private async preflight(stage: CaptureStage, edition: Job["edition"], applied: DemoApplied): Promise<void> {
     await videoPreflight(edition, applied.manifest, () => ({ ready: stage.ready(), dispatch: (action) => stage.dispatch(action),
@@ -208,6 +238,7 @@ export class DemoVideoExport {
       this.context(job);
       const current = await this.speech.getStatus();
       if (!current.ready || current.revision !== job.data.speech.revision) throw new Error("Speech settings changed. Start a new export.");
+      this.context(job);
       let clip: SpeechClip;
       try { clip = await this.speech.synthesize(cue.narration, current.revision, job.controller.signal); }
       catch (error) { throw new Error(`Cue ${index + 1}: ${error instanceof Error ? error.message : String(error)}`); }
@@ -342,18 +373,30 @@ export class DemoVideoExport {
     } finally { try { await job.tools?.guard.close(); } finally { this.jobs.delete(job.data.jobId); } }
   }
   async cancel(id: string, owner: number): Promise<void> {
+    const pending = this.pending;
+    if (pending?.id === id && pending.owner === owner) {
+      pending.controller.abort();
+      pending.stage?.close();
+      if (this.pending === pending) this.pending = undefined;
+      return;
+    }
     const job = this.jobs.get(id);
     if (!job || job.owner !== owner) return;
     job.controller.abort();
     await this.cleanup(job);
   }
   async failure(id: string, owner: number): Promise<void> { await this.cancel(id, owner); }
-  async closeOwner(owner: number): Promise<void> { for (const job of this.jobs.values()) if (job.owner === owner) await this.cancel(job.data.jobId, owner); }
+  async closeOwner(owner: number): Promise<void> {
+    const ids = [...this.jobs.values()].filter((job) => job.owner === owner).map((job) => job.data.jobId);
+    if (this.pending?.owner === owner) ids.push(this.pending.id);
+    await Promise.all(ids.map((id) => this.cancel(id, owner)));
+  }
 }
 
 export function registerDemoVideoIpc(ipc: Pick<IpcMain, "handle">, trusted: (event: Electron.IpcMainInvokeEvent) => void,
   service: DemoVideoExport): void {
   const owner = (event: Electron.IpcMainInvokeEvent) => { trusted(event); return event.sender.id; };
+  ipc.handle(demoVideoChannels.reserve, (event) => service.reserve(owner(event)));
   ipc.handle(demoVideoChannels.start, (event, request) => service.start(demoVideoStartSchema.parse(request), owner(event)));
   ipc.handle(demoVideoChannels.speech, (event, id) => service.generate(id, owner(event)));
   ipc.handle(demoVideoChannels.select, (event, request) => service.select(demoVideoSelectionSchema.parse(request), owner(event)));

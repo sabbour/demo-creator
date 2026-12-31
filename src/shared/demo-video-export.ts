@@ -2,13 +2,13 @@ import { z } from "zod";
 import { prototypeStageDispatchSchemaV1 } from "./prototype-stage.js";
 
 export const demoVideoChannels = {
-  start: "demo-video:start", speech: "demo-video:speech", select: "demo-video:select",
+  reserve: "demo-video:reserve", start: "demo-video:start", speech: "demo-video:speech", select: "demo-video:select",
   frame: "demo-video:frame", cancel: "demo-video:cancel", stage: "demo-video:stage", finish: "demo-video:finish", cue: "demo-video:cue",
 } as const;
 
 const id = z.string().min(1).max(128);
 export const demoVideoStartSchema = z.strictObject({
-  editionId: id, version: z.string().min(1).max(128), mode: z.enum(["silent", "narration"]),
+  reservationId: id, editionId: id, version: z.string().min(1).max(128), mode: z.enum(["silent", "narration"]),
 });
 export type DemoVideoStart = z.infer<typeof demoVideoStartSchema>;
 export const demoVideoSelectionSchema = z.strictObject({
@@ -33,6 +33,7 @@ export type DemoVideoJob = {
 export type DemoVideoProgress = { phase: string; cue?: number; action?: number; frame?: number; message?: string };
 
 export interface DemoVideoApi {
+  reserveDemoVideo(): Promise<string>;
   startDemoVideo(request: DemoVideoStart): Promise<DemoVideoJob | null>;
   generateDemoVideoSpeech(jobId: string): Promise<DemoVideoClip[]>;
   selectDemoVideo(selection: DemoVideoSelection): Promise<void>;
