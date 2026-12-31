@@ -418,6 +418,47 @@ export interface PairedComponentStructure {
   gap?: string;
 }
 
+export function pairedComponentStructureDataGap(
+  data: Record<string, unknown> | undefined,
+  rootRetained?: boolean,
+): string | null {
+  const recovery = "Demo Creator could not read the selected element. Select a visible region and capture it again.";
+  if (rootRetained === false) {
+    return recovery;
+  }
+  if (!data || !Array.isArray(data.nodes) || data.nodes.length === 0) {
+    return recovery;
+  }
+  if (!Array.isArray(data.styles) || data.styles.length === 0) {
+    return recovery;
+  }
+
+  const styles = data.styles;
+  for (const style of styles) {
+    if (!style || typeof style !== "object" || Array.isArray(style) ||
+        !Object.values(style).some((value) => typeof value === "string" && value.trim())) {
+      return recovery;
+    }
+  }
+  const nodes = data.nodes as Array<Record<string, unknown>>;
+  for (const [index, node] of nodes.entries()) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) {
+      return recovery;
+    }
+    const styleIndex = node.styleIndex;
+    if (!Number.isInteger(styleIndex) || (styleIndex as number) < 0 || (styleIndex as number) >= styles.length) {
+      return recovery;
+    }
+    const parentIndex = node.parentIndex;
+    if (index === 0) {
+      if (parentIndex !== null) return recovery;
+    } else if (!Number.isInteger(parentIndex) || (parentIndex as number) < 0 || (parentIndex as number) >= index) {
+      return recovery;
+    }
+  }
+  return null;
+}
+
 export async function readSiteBuildId(page: Page): Promise<string | null> {
   const raw = await boundedCaptureOperation(
     page.evaluate(() => document.querySelector('meta[name="build-id"]')?.getAttribute("content") ?? null),
@@ -485,6 +526,8 @@ export async function capturePairedComponentSnapshot<T>(input: {
   }
 
   const complete = JSON.parse(compactComponentCaptureStructure(raw)) as Record<string, unknown>;
+  const rootRetained = complete.__rootRetained === true;
+  delete complete.__rootRetained;
   const observation = {
     browserId: before.snapshot.browserId,
     tabId: before.snapshot.tabId,
@@ -501,6 +544,19 @@ export async function capturePairedComponentSnapshot<T>(input: {
         data: complete,
         siteBuildId: beforeBuildId,
         gap: "The structural read reached its limit. Refine the selected region and capture again.",
+      },
+    };
+  }
+  const dataGap = pairedComponentStructureDataGap(complete, rootRetained);
+  if (dataGap) {
+    return {
+      capture,
+      structure: {
+        status: "gap",
+        observation,
+        data: complete,
+        siteBuildId: beforeBuildId,
+        gap: dataGap,
       },
     };
   }
@@ -1367,10 +1423,14 @@ async function snapshotInScope(
       properties: Record<string, string>;
       pseudo?: Record<string, Record<string, string>>;
     }> = [];
+    const retainedIndexes = new Map<Element, number>();
+    let rootRetained = false;
     for (const element of elements) {
       let depth = 0;
-      for (let parent = element.parentElement; parent && parent !== root; parent = parent.parentElement) depth++;
-      if (element !== root) depth++;
+      if (element !== root) {
+        for (let parent = element.parentElement; parent && parent !== root; parent = parent.parentElement) depth++;
+        depth++;
+      }
       const style = getComputedStyle(element);
       const bounds = element.getBoundingClientRect();
 
@@ -1446,6 +1506,7 @@ async function snapshotInScope(
 
       if (depth > input.maxDepth || style.display === "none" || style.visibility === "hidden" ||
           bounds.width <= 0 || bounds.height <= 0) continue;
+      if (element === root) rootRetained = true;
 
       const isEditable = (element as HTMLElement).isContentEditable ||
         Boolean(element.closest("[contenteditable]"));
@@ -1662,8 +1723,17 @@ async function snapshotInScope(
           }
         }
       }
+      let parentIndex: number | null = null;
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        const retainedIndex = retainedIndexes.get(parent);
+        if (retainedIndex !== undefined) {
+          parentIndex = retainedIndex;
+          break;
+        }
+      }
+      retainedIndexes.set(element, nodes.length);
       nodes.push({
-        parentIndex: element === root ? null : elements.indexOf(element.parentElement!),
+        parentIndex,
         tag: element.localName,
         attributes: safeAttributes,
         text,
@@ -1682,6 +1752,7 @@ async function snapshotInScope(
       selector: input.selector,
       nodes,
       truncated: [root, ...Array.from(root.querySelectorAll("*"))].length > input.limit,
+      __rootRetained: rootRetained,
     };
   }, {
     selector,
@@ -1696,6 +1767,7 @@ async function snapshotInScope(
     selector: result.selector,
     nodes: scrubbedNodes,
     truncated: result.truncated,
+    ...(preserveStructure ? { __rootRetained: result.__rootRetained } : {}),
   }, scope);
   return preserveStructure
     ? JSON.stringify(complete)

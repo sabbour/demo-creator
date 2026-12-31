@@ -9,6 +9,7 @@ import {
   captureComponentState,
   componentCaptureToolDefinitions,
   observeComponentOpenState,
+  pairedComponentStructureDataGap,
   captureComponentStyles,
   compareComponentPngs,
   comparePatternStructure,
@@ -60,6 +61,168 @@ test("paired component capture links open-state structure to its image operation
     const styles = result.structure.data?.styles as Array<Record<string, string>>;
     assert.ok(styles.some((style) =>
       style.color === "rgb(10, 20, 30)" && style["padding-top"] === "8px"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("paired component capture keeps selected-root depth and retained parent indexes local to the subtree", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
+    await page.setContent(`<div><div><div><div><div><div><div><div>
+      <section id="deep-root" data-demo-target="deep" style="color:rgb(12, 34, 56);padding:3px">
+        <button data-demo-target="deep-child">Deep</button>
+      </section>
+    </div></div></div></div></div></div></div></div>`);
+    const observation = {
+      snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+      scopeKey: "pack",
+      selector: "#deep-root",
+      viewport: { width: 320, height: 240, scale: 1 },
+    };
+    const deep = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#deep-root" },
+      observe: async () => observation,
+      capture: async () => ({ bytes: "deep-image" }),
+    });
+    assert.equal(deep.structure.status, "paired");
+    const deepNodes = deep.structure.data?.nodes as Array<Record<string, unknown>>;
+    assert.equal(deepNodes.length, 2);
+    assert.equal(deepNodes[0]?.parentIndex, null);
+    assert.equal(deepNodes[1]?.parentIndex, 0);
+    assert.equal(
+      (deep.structure.data?.styles as Array<Record<string, string>>)[deepNodes[0]?.styleIndex as number]?.color,
+      "rgb(12, 34, 56)",
+    );
+    const leaf = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: '[data-demo-target="deep-child"]' },
+      observe: async () => ({
+        ...observation,
+        selector: '[data-demo-target="deep-child"]',
+        snapshot: { ...observation.snapshot, revision: 2 },
+      }),
+      capture: async () => ({ bytes: "leaf-image" }),
+    });
+    assert.equal(leaf.structure.status, "paired");
+    assert.equal((leaf.structure.data?.nodes as unknown[]).length, 1);
+
+    await page.setContent(`<section id="root" data-demo-target="root" style="width:280px;height:180px">
+      <div data-demo-target="hidden" style="display:none"><span data-demo-target="hidden-child">Hidden</span></div>
+      <div data-demo-target="zero" style="width:0;height:0">
+        <span data-demo-target="after-zero" style="display:block;width:20px;height:20px">Visible overflow</span>
+      </div>
+      <div data-demo-target="depth-1"><div data-demo-target="depth-2"><div data-demo-target="depth-3">
+        <div data-demo-target="depth-4"><div data-demo-target="depth-5">
+          <span data-demo-target="depth-6">Too deep</span>
+        </div></div>
+      </div></div></div>
+      <button data-demo-target="sibling">Sibling</button>
+    </section>`);
+    const tree = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#root" },
+      observe: async () => ({ ...observation, selector: "#root", snapshot: { ...observation.snapshot, revision: 3 } }),
+      capture: async () => ({ bytes: "tree-image" }),
+    });
+    assert.equal(tree.structure.status, "paired");
+    const nodes = tree.structure.data?.nodes as Array<{ parentIndex: number | null; attributes: Record<string, string> }>;
+    const indexOf = (target: string) => nodes.findIndex((node) => node.attributes["data-demo-target"] === target);
+    assert.equal(indexOf("depth-5") >= 0, true);
+    assert.equal(indexOf("depth-6"), -1);
+    assert.equal(indexOf("hidden"), -1);
+    assert.equal(indexOf("hidden-child"), -1);
+    assert.equal(indexOf("zero"), -1);
+    assert.equal(nodes[indexOf("after-zero")]?.parentIndex, indexOf("root"));
+    assert.equal(nodes[indexOf("sibling")]?.parentIndex, indexOf("root"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("paired component structure requires one root and earlier parent indexes", () => {
+  const style = { color: "red" };
+  const valid = {
+    nodes: [
+      { parentIndex: null, styleIndex: 0 },
+      { parentIndex: 0, styleIndex: 0 },
+    ],
+    styles: [style],
+  };
+  assert.equal(pairedComponentStructureDataGap(valid), null);
+  assert.match(pairedComponentStructureDataGap({
+    nodes: [
+      { parentIndex: null, styleIndex: 0 },
+      { parentIndex: null, styleIndex: 0 },
+    ],
+    styles: [style],
+  }) ?? "", /could not read/u);
+  assert.match(pairedComponentStructureDataGap({
+    nodes: [
+      { parentIndex: null, styleIndex: 0 },
+      { parentIndex: 1, styleIndex: 0 },
+    ],
+    styles: [style],
+  }) ?? "", /could not read/u);
+  assert.match(pairedComponentStructureDataGap({
+    nodes: [
+      { parentIndex: null, styleIndex: 0 },
+      { parentIndex: 2, styleIndex: 0 },
+    ],
+    styles: [style],
+  }) ?? "", /could not read/u);
+  assert.match(pairedComponentStructureDataGap({
+    nodes: [{ parentIndex: null, styleIndex: 0 }],
+    styles: [{ color: "" }],
+  }) ?? "", /could not read/u);
+});
+
+test("paired component capture reports empty evidence as gaps while preserving screenshots", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
+    await page.setContent(`<section id="root" style="width:100px;height:40px;color:red">Root</section>`);
+    const observation = {
+      snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+      scopeKey: "pack",
+      selector: "#root",
+      viewport: { width: 320, height: 240, scale: 1 },
+    };
+    await page.evaluate(() => {
+      const root = document.querySelector("#root") as HTMLElement;
+      root.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+    });
+    const empty = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#root" },
+      observe: async () => observation,
+      capture: async () => ({ bytes: "empty-image" }),
+    });
+    assert.equal(empty.capture.bytes, "empty-image");
+    assert.equal(empty.structure.status, "gap");
+    assert.match(empty.structure.gap ?? "", /Demo Creator could not read the selected element/u);
+
+    await page.evaluate(() => {
+      const root = document.querySelector("#root") as HTMLElement;
+      delete (root as unknown as { getBoundingClientRect?: () => DOMRect }).getBoundingClientRect;
+      const getStyle = window.getComputedStyle;
+      window.getComputedStyle = (element: Element, pseudoElement?: string | null) => {
+        const style = getStyle(element, pseudoElement);
+        Object.defineProperty(style, "getPropertyValue", { value: () => "" });
+        return style;
+      };
+    });
+    const emptyStyle = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#root" },
+      observe: async () => observation,
+      capture: async () => ({ bytes: "empty-style-image" }),
+    });
+    assert.equal(emptyStyle.capture.bytes, "empty-style-image");
+    assert.equal(emptyStyle.structure.status, "gap");
+    assert.match(emptyStyle.structure.gap ?? "", /Demo Creator could not read the selected element/u);
   } finally {
     await browser.close();
   }
