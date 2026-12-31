@@ -3,9 +3,11 @@
 Use this guide to create a project, add references, plan an edition, and edit a
 story with chat and canvases in the Demo Creator desktop app.
 
-The M1 and bounded M1b implementations are in the current worktree. They are
-not released or deployed. These steps cover local authoring. They do not
-describe playback, Pack Builder, live capture, or publishing.
+Demo Creator 0.1.0 is a GitHub source release that contains the M1 and bounded
+M1b implementations. Public Windows binaries remain gated, and hosted
+deployment is unreleased. These steps cover building and running the source
+locally for authoring. They do not describe playback, Pack Builder, live
+capture, or publishing.
 
 ## Before you begin
 
@@ -13,9 +15,16 @@ describe playback, Pack Builder, live capture, or publishing.
 - The app supports a minimum window width of 640 CSS pixels, or the available
   display width if it is smaller. At 720 CSS pixels or less, Chat moves below
   the active editor. At wider widths, Chat sits beside it.
-- For a source run, install Node.js `>=24`.
-- To build the Windows browser host, make the NuGet CLI available on `PATH`.
-  The build downloads WebView2 SDK `1.0.4314.35` from NuGet when it is missing.
+- Install Node.js `>=24` and npm.
+- Install Python 3 and Visual Studio Build Tools with the Desktop development
+  with C++ workload. The Windows source build uses `node-gyp` to compile the
+  native app helpers and WebView2 host.
+- Make the NuGet CLI available on `PATH`. The build uses it to download
+  Microsoft Edge WebView2 SDK `1.0.4314.35` when the SDK is missing.
+- Put the exact Copilot runtime build `1.0.124-3` at
+  `%LOCALAPPDATA%\copilot-sdk\cli\1.0.124-3`. The build requires its pinned
+  files and SHA-256 values; see the [Copilot SDK provenance
+  record](../../third-party/copilot-sdk/PROVENANCE.md). This build input is already required on the machine; scripts/prepare-vendored-copilot-sdk.mjs verifies it but does not download it.
 - To generate a draft or send a chat request, sign in with the stored Copilot
   user account. The app does not accept a token or use `gh` sign-in as a
   fallback.
@@ -32,6 +41,7 @@ describe playback, Pack Builder, live capture, or publishing.
 
    ```powershell
    npm install
+   npm run build
    npm start
    ```
 
