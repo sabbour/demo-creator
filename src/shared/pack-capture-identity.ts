@@ -14,6 +14,18 @@ const captureTupleSchema = z.strictObject({
   obsolete: z.boolean().optional(),
 });
 export type PackCaptureTuple = z.infer<typeof captureTupleSchema>;
+export type PackCaptureResponseReason =
+  | "observation-unavailable"
+  | "page-already-loaded"
+  | "route-changed"
+  | "owner-or-tab-changed"
+  | "document-body-missing"
+  | "resource-body-missing";
+export type PackCaptureResponseRead = {
+  tuple: PackCaptureTuple | null;
+  reason: PackCaptureResponseReason | null;
+};
+export type PackCaptureResponseBindingResult = PackCaptureTuple | PackCaptureResponseRead;
 export const packCaptureSessionSchema = z.strictObject({
   sessionId: packIdSchema, origin: packTextSchema, tuples: z.array(captureTupleSchema).max(128),
   frozen: z.boolean(), digest: packHashSchema.nullable(),

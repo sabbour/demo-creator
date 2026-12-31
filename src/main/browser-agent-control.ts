@@ -9646,18 +9646,25 @@ export class BrowserAgentControl {
     const browser = this.browser;
     const generation = this.generation;
     const tabId = this.activeTabId;
-    if (!owner || owner.kind !== "pack" || !browser || this.browserId !== browserId) return null;
+    if (!owner || owner.kind !== "pack" || !browser || !this.browserId) {
+      return async () => ({ tuple: null, reason: "observation-unavailable" as const });
+    }
+    if (this.browserId !== browserId || !tabId) {
+      return async () => ({ tuple: null, reason: "owner-or-tab-changed" as const });
+    }
     const { page, address } = this.currentPage(generation, browserId, tabId ?? undefined);
-    if (this.unapprovedOriginFor(address, owner)) return null;
+    if (this.unapprovedOriginFor(address, owner)) {
+      return async () => ({ tuple: null, reason: "owner-or-tab-changed" as const });
+    }
     const read = this.captureResponses.bind(page);
     const isCurrent = () => this.generation === generation && this.browser === browser &&
       this.browserId === browserId && this.activeTabId === tabId && !page.isClosed() &&
       sameBrowserOwner(owner, this.options.getOwnerToken?.() ?? null) &&
       !this.unapprovedOriginFor(page.url(), owner);
     return async (groupId: string, url: string) => {
-      if (!isCurrent()) return null;
-      const tuple = await read(groupId, url);
-      return isCurrent() ? tuple : null;
+      if (!isCurrent()) return { tuple: null, reason: "owner-or-tab-changed" as const };
+      const result = await read(groupId, url);
+      return isCurrent() ? result : { tuple: null, reason: "owner-or-tab-changed" as const };
     };
   }
 

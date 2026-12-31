@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Page, Request } from "playwright-core";
-import { captureIdentityTuple, sanitizedCaptureUrl } from "../shared/pack-capture-identity.js";
+import {
+  captureIdentityTuple,
+  sanitizedCaptureUrl,
+  type PackCaptureResponseRead,
+} from "../shared/pack-capture-identity.js";
 
 type Resource = { url: string; hash: string };
 type Navigation = {
@@ -10,6 +14,7 @@ type Navigation = {
 };
 type PageObservation = { navigation: Navigation | null; revision: number; monitoring: boolean; ready: Promise<boolean> };
 const captureResponseTimeoutMs = 5_000;
+const withoutFragment = (value: string) => value.split("#", 1)[0]!;
 
 export class PackCaptureResponses {
   private readonly pages = new WeakMap<Page, PageObservation>();
@@ -31,15 +36,31 @@ export class PackCaptureResponses {
       if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
         const url = sanitizedCaptureUrl(request.url());
         if (url) {
-          state.navigation = { url, requestUrl: request.url(), committed: false, hash: null,
-            resources: new Map(), gaps: new Set(), pendingResources: new Set(), pending: new Set() };
-          requests.set(request, state.navigation);
+          const redirectedFrom = request.redirectedFrom();
+          const navigation = (redirectedFrom && requests.get(redirectedFrom)) ?? {
+            url: withoutFragment(request.url()), requestUrl: request.url(), committed: false,
+            hash: null,
+            resources: new Map(), gaps: new Set(), pendingResources: new Set(), pending: new Set(),
+          };
+          navigation.url = withoutFragment(request.url());
+          navigation.requestUrl = request.url();
+          navigation.committed = false;
+          navigation.hash = null;
+          state.navigation = navigation;
+          requests.set(request, navigation);
         }
       } else if (request.resourceType() === "script" || request.resourceType() === "stylesheet") {
         const url = sanitizedCaptureUrl(request.url());
-        if (url && state.navigation) {
-          requests.set(request, state.navigation);
-          state.navigation.pendingResources.add(request);
+        const redirectedFrom = request.redirectedFrom();
+        const navigation = redirectedFrom ? requests.get(redirectedFrom) : state.navigation;
+        if (url && navigation) {
+          requests.set(request, navigation);
+          if (redirectedFrom) {
+            navigation.pendingResources.delete(redirectedFrom);
+            const redirectedUrl = sanitizedCaptureUrl(redirectedFrom.url());
+            if (redirectedUrl) navigation.gaps.delete(redirectedUrl);
+          }
+          navigation.pendingResources.add(request);
         }
       }
     });
@@ -49,6 +70,7 @@ export class PackCaptureResponses {
       const navigation = requests.get(request);
       if (url && navigation) {
         navigation.pendingResources.delete(request);
+        if (request.redirectedTo()) return;
         navigation.gaps.add(url);
       }
     });
@@ -60,8 +82,13 @@ export class PackCaptureResponses {
       const url = sanitizedCaptureUrl(request.url());
       const navigation = requests.get(request);
       if (!url || !navigation) return;
-      if (main && navigation.url !== url) return;
+      if (main && (navigation.url !== withoutFragment(request.url()) ||
+          navigation.requestUrl !== request.url())) return;
       const read = async () => {
+        if (request.redirectedTo()) {
+          navigation.pendingResources.delete(request);
+          return;
+        }
         if (response.status() < 200 || response.status() >= 300) {
           if (main) navigation.hash = null;
           else navigation.gaps.add(url);
@@ -101,7 +128,7 @@ export class PackCaptureResponses {
         const state = observation();
         state.revision++;
         if (type === "Navigation" && state.navigation && !state.navigation.committed &&
-            frame.url.split("#", 1)[0] === state.navigation.requestUrl) {
+            withoutFragment(frame.url) === state.navigation.url) {
           state.navigation.committed = true;
         } else {
           state.navigation = null;
@@ -128,19 +155,26 @@ export class PackCaptureResponses {
     const revision = state?.revision;
     const address = page.url();
     return (groupId: string, expectedUrl: string) =>
-      this.snapshot(page, navigation, revision, address, groupId, expectedUrl);
+      this.snapshot(page, state, navigation, revision, address, groupId, expectedUrl);
   }
 
   private async snapshot(
-    page: Page, navigation: Navigation | null | undefined, revision: number | undefined,
+    page: Page, state: PageObservation | undefined,
+    navigation: Navigation | null | undefined, revision: number | undefined,
     address: string, groupId: string, expectedUrl: string,
-  ) {
-    const state = this.pages.get(page);
-    const url = sanitizedCaptureUrl(expectedUrl);
-    if (!state?.monitoring || !navigation?.committed || state.navigation !== navigation ||
-        state.revision !== revision || !url ||
-        new URL(navigation.url).origin !== new URL(url).origin ||
-        address !== page.url() || sanitizedCaptureUrl(address) !== url) return null;
+  ): Promise<PackCaptureResponseRead> {
+    const current = this.pages.get(page);
+    const expected = withoutFragment(expectedUrl);
+    const sanitizedExpected = sanitizedCaptureUrl(expected);
+    if (!state || !state.monitoring || current !== state) {
+      return { tuple: null, reason: "observation-unavailable" };
+    }
+    if (!navigation) return { tuple: null, reason: "page-already-loaded" };
+    if (!navigation.committed || state.navigation !== navigation || state.revision !== revision ||
+        !sanitizedExpected || new URL(navigation.url).origin !== new URL(expected).origin ||
+        address !== page.url() || withoutFragment(address) !== expected) {
+      return { tuple: null, reason: "route-changed" };
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([Promise.all(navigation.pending), new Promise<void>((resolve) => {
@@ -149,13 +183,21 @@ export class PackCaptureResponses {
     } finally {
       if (timer) clearTimeout(timer);
     }
-    if (state.navigation !== navigation || state.revision !== revision || address !== page.url()) return null;
+    if (state.navigation !== navigation || state.revision !== revision || address !== page.url()) {
+      return { tuple: null, reason: "route-changed" };
+    }
     const tuple = captureIdentityTuple(groupId, {
       documentUrl: navigation.url, documentHash: navigation.hash,
       resources: [...navigation.resources].flatMap(([url, hashes]) =>
         [...hashes].map((hash): Resource => ({ url, hash }))),
     });
-    if (!tuple) return null;
-    return navigation.gaps.size || navigation.pendingResources.size ? { ...tuple, missingResources: true } : tuple;
+    if (!tuple) return { tuple: null, reason: "route-changed" };
+    if (!tuple.documentHash) {
+      return { tuple, reason: "document-body-missing" };
+    }
+    if (navigation.gaps.size || navigation.pendingResources.size) {
+      return { tuple: { ...tuple, missingResources: true }, reason: "resource-body-missing" };
+    }
+    return { tuple, reason: null };
   }
 }

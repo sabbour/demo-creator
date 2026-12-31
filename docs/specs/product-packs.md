@@ -903,6 +903,23 @@ build evidence at capture time. Ask the author to keep sharing on and open
 the target from another page using the address bar. Do not reload the page
 automatically.
 
+Keep the reason for missing capture identity distinct from a missing document
+or resource body. Main reports safe, stable reasons for unavailable observation,
+an already-loaded page, a document or route that changes during capture, and
+an owner or tab that changes during capture. It reports a missing document
+body only when it observed a committed navigation but could not read its body.
+It reports a missing resource body separately and retains the document and
+other readable resource hashes. An HTTP redirect belongs to the same
+navigation: use the final committed document and its response body, and retain
+responses for scripts and styles from that navigation. Do not include URLs,
+query strings, bodies, browser details, or raw errors in the gap.
+
+Put capture gaps before structure in the `pack_capture_evidence` tool result.
+Keep the result valid JSON under the agent's readable size limit. If it must
+omit structure, keep the evidence ID, review state, gap, and next action and
+mark the omitted data. The agent must report the concrete gap and its next
+action rather than repeat a capture that has not changed the condition.
+
 Before validation, Main explicitly freezes the inventory and closes it to
 further captures. Sort the tuples by their JSON text in ordinal order.
 Compute SHA-256 over the UTF-8 compact JSON array `[origin, tuples]`.
@@ -3488,6 +3505,7 @@ late result after Stop, owner replacement, or window close.
 | Validation preserves current fidelity and is safe to retry. | Validate with passing component and pattern comparisons. Check that matching reports, artifacts, and cases survive. Retry with unchanged inputs and check the package bytes, hash, and revision. Change a case input and verify that the affected comparison must run again. | Planned |
 | Capture groups require one complete, reviewed observation. | Capture an element and use full-page and manual capture for bounded regions. Check the three receipt IDs, hashes, and shared observation fields. Change the page during the read, truncate a read, and leave one text payload unreviewed. Verify that none of those attempts yields a passing group. | Planned |
 | Selected groups share one build identity. | Use a stable site build ID across two pages. Change the ID between captures and verify a gap. Remove the ID and verify the **Fingerprint** label. Keep the HTML and URLs unchanged but change the script bytes between captures in one session, then repeat with stylesheet bytes. Verify a gap in both cases. Mix sessions and verify a gap. With neither identity, verify **Build not recorded**. | Planned |
+| Pack capture preserves redirect evidence and precise gaps. | In the packaged Windows app and its embedded WebView2 browser, share a local page, navigate from another page through a 302 redirect to a 200 document with a script and stylesheet, and capture through the app. Verify the saved group contains the final 200 document hash and each applicable resource hash, matching distinct fixture response bodies, without a site build ID. Repeat with an already-loaded page, a changed route, a different owner or tab, and missing response bodies. Verify each returns a concrete safe reason and that a large capture result keeps valid JSON with the gap and next action before structure. | Planned |
 | A capture session persists and a new capture invalidates its frozen results. | Capture in a draft with no site build ID. Restart the app and verify the session and inventory persist. Freeze through validation and save a passing smoke result. Restart and verify the freeze persists. Add a capture with the same response bytes. Verify the app asks for validation again, the old fingerprint and its validation and smoke results cannot be reused, and a new validation and smoke run are required before acceptance. | Planned |
 | Isolation needs a native result for the tested build. | Run with MXC support and verify the build hash, actual worker result, preview ready event, and cleanup record. Repeat with unsupported MXC, non-isolated mode, failed start, and missing cleanup confirmation. Check the specific blocker and no library write in each case. | Planned |
 | An interrupted attempt cannot write to the library. | Cancel an attempt, edit the draft during smoke, and fail a draft save in separate runs. Verify no library write and no promotion of late results. | Planned |

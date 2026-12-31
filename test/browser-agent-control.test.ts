@@ -160,6 +160,28 @@ function makeControl(options: {
   };
 }
 
+test("Pack response binding reports unavailable observation and stale owner or tab without evidence", async () => {
+  const page = makePage();
+  let owner = { kind: "pack" as const, id: "capture-identity", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  const unshared = control.bindCaptureResponseIdentity(browserId);
+  assert.deepEqual(await unshared?.("group-unshared", page.address),
+    { tuple: null, reason: "observation-unavailable" });
+  await control.share(browserId, true);
+  const bound = control.bindCaptureResponseIdentity(browserId);
+  assert.deepEqual(await control.bindCaptureResponseIdentity(secondBrowserId)?.("group-tab", page.address),
+    { tuple: null, reason: "owner-or-tab-changed" });
+  owner = { ...owner, generation: 2 };
+  assert.deepEqual(await bound?.("group-owner", page.address),
+    { tuple: null, reason: "owner-or-tab-changed" });
+  await control.stop();
+});
+
 test("browser takeover records the takeover reason before disconnect and revokes new actions", async () => {
   const page = makePage();
   let ownerCalls = 0;
