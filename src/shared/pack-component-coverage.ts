@@ -265,6 +265,7 @@ export function componentFidelityInputKey(
     { componentId: string; patternId?: never } |
     { patternId: string; componentId?: never }
   ),
+  legacyComponentEvidenceIds = false,
 ): string {
   const output = snapshot.candidate?.output;
   const receipt = snapshot.selectedEvidence.find((candidate) =>
@@ -302,7 +303,7 @@ export function componentFidelityInputKey(
       autoMask: receipt.autoMask ?? null,
       provenance: receipt.provenance,
     } : null,
-    component: component ? componentInputs : null,
+    component: component ? (legacyComponentEvidenceIds ? component : componentInputs) : null,
     pattern: "patternId" in item ? (() => {
       const parsed = readJson(patternRecord?.content) as {
         patterns?: Array<{ patternId: string }>;

@@ -829,6 +829,15 @@ function currentFidelityEvidencePaths(
     .concat(paths.has("checks/fidelity.json") ? ["checks/fidelity.json"] : []);
 }
 
+function normalizeFidelityResult<T extends PackComponentFidelityResultV1 | PackPatternFidelityResultV1>(
+  snapshot: PackWorkspaceSnapshotV1, result: T,
+): T | null {
+  const key = componentFidelityInputKey(snapshot, result);
+  if (result.inputKey === key) return result;
+  if (result.inputKey === componentFidelityInputKey(snapshot, result, true)) return { ...result, inputKey: key };
+  return null;
+}
+
 function fidelityEvidenceForComparison(
   current: PackDraftPackageV1,
   snapshot: PackWorkspaceSnapshotV1,
@@ -1205,6 +1214,17 @@ export class PackCreatorService {
       if (JSON.stringify(productBuild) !== JSON.stringify(manifest.productBuild)) {
         this.draftPackage = finishDraftPackage({ ...manifest, productBuild }, initialDraftPackage.files, this.sha256);
       }
+    }
+    if (this.snapshot.fidelity || this.snapshot.patternFidelity) {
+      this.snapshot = {
+        ...this.snapshot,
+        ...(this.snapshot.fidelity ? {
+          fidelity: this.snapshot.fidelity.map((item) => normalizeFidelityResult(this.snapshot, item) ?? item),
+        } : {}),
+        ...(this.snapshot.patternFidelity ? {
+          patternFidelity: this.snapshot.patternFidelity.map((item) => normalizeFidelityResult(this.snapshot, item) ?? item),
+        } : {}),
+      };
     }
   }
 
@@ -2147,10 +2167,16 @@ export class PackCreatorService {
     }
     const candidate = this.snapshot.candidate;
     const nextInputs = { ...this.snapshot, selectedEvidence: receipts };
-    const fidelity = (this.snapshot.fidelity ?? []).filter((item) =>
-      ids.includes(item.evidenceId) && item.inputKey === componentFidelityInputKey(nextInputs, item));
-    const patternFidelity = (this.snapshot.patternFidelity ?? []).filter((item) =>
-      ids.includes(item.evidenceId) && item.inputKey === componentFidelityInputKey(nextInputs, item));
+    const fidelity = (this.snapshot.fidelity ?? []).flatMap((item) => {
+      const normalized = normalizeFidelityResult(this.snapshot, item);
+      return ids.includes(item.evidenceId) && normalized &&
+        normalized.inputKey === componentFidelityInputKey(nextInputs, item) ? [normalized] : [];
+    });
+    const patternFidelity = (this.snapshot.patternFidelity ?? []).flatMap((item) => {
+      const normalized = normalizeFidelityResult(this.snapshot, item);
+      return ids.includes(item.evidenceId) && normalized &&
+        normalized.inputKey === componentFidelityInputKey(nextInputs, item) ? [normalized] : [];
+    });
     // A new selection clears the build, so the materialized package must drop its build too.
     if (candidate && this.draftPackage && this.draftPackage.manifest.build.status !== "not-run") {
       const next = buildDraftPackage(
@@ -2341,14 +2367,15 @@ export class PackCreatorService {
       candidate: { candidateId, revision: candidateRevision, contentHash, output },
     };
     const fidelity = (priorSnapshot.fidelity ?? []).filter((result) =>
-      result.inputKey === componentFidelityInputKey(nextBase, result));
+      (normalizeFidelityResult(priorSnapshot, result)?.inputKey ?? null) === componentFidelityInputKey(nextBase, result))
+      .map((result) => ({ ...result, inputKey: componentFidelityInputKey(nextBase, result) }));
     const patternFidelity = (priorSnapshot.patternFidelity ?? []).filter((result) =>
-      result.inputKey === componentFidelityInputKey(nextBase, result));
+      (normalizeFidelityResult(priorSnapshot, result)?.inputKey ?? null) === componentFidelityInputKey(nextBase, result))
+      .map((result) => ({ ...result, inputKey: componentFidelityInputKey(nextBase, result) }));
     const priorDraft = this.draftPackage;
     this.draftPackage = retainFidelityEvidence(
       this.draftPackage, draftPackage, [...fidelity, ...patternFidelity], this.sha256,
     );
-    const retained = retainedFidelityResults(priorDraft, this.draftPackage, [...fidelity, ...patternFidelity]);
     this.setSnapshot({
       ...this.snapshot,
       revision: nextBase.revision,
@@ -2356,8 +2383,8 @@ export class PackCreatorService {
       build: null,
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: output.findings,
-      fidelity: retained.filter((result): result is PackComponentFidelityResultV1 => "componentId" in result),
-      patternFidelity: retained.filter((result): result is PackPatternFidelityResultV1 => "patternId" in result),
+      fidelity: retainedFidelityResults(priorDraft, this.draftPackage, fidelity),
+      patternFidelity: retainedFidelityResults(priorDraft, this.draftPackage, patternFidelity),
       consumerCheck: this.snapshot.consumerCheck ?? null,
     });
     return this.currentSnapshot();

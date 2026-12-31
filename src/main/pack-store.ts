@@ -760,8 +760,8 @@ export class PackStore {
       ...(evidence.length ? { evidence } : {}),
       ...(persistedDirectorCreation ? { directorCreation: persistedDirectorCreation } : {}),
     }), "utf8");
-    assertOwnerCurrent?.();
     try {
+      assertOwnerCurrent?.();
       await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true, assertOwnerCurrent);
     } catch (error) {
       if (!existingDraft) {
@@ -838,7 +838,9 @@ export class PackStore {
       true,
       assertOwnerCurrent,
     );
-    await this.pruneCandidateSnapshots(snapshot.workspaceId);
+    await this.pruneCandidateSnapshots(snapshot.workspaceId).catch((error) => {
+      console.error("Pack candidate snapshot pruning failed:", error);
+    });
   }
 
   private serializeEvidence(

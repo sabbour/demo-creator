@@ -61,6 +61,7 @@ class MemoryFileSystem implements PackStoreFileSystem {
   workspaceReads = 0;
   failNextWorkspaceRename = false;
   failNextWorkspaceReaddir = false;
+  onCandidateRename?: (() => void) | undefined;
   renameFailures = new Map<string, string[]>();
   readonly renameAttempts = new Map<string, number>();
   blockCandidateRead: (() => Promise<void>) | null = null;
@@ -165,6 +166,7 @@ class MemoryFileSystem implements PackStoreFileSystem {
     if (!this.directories.has(path.dirname(to))) throw new Error("Target directory is missing.");
     this.files.delete(from);
     this.files.set(to, contents);
+    if (targetName.startsWith("candidate-")) this.onCandidateRename?.();
   }
 
   async unlink(file: string): Promise<void> {
@@ -2028,6 +2030,45 @@ test("candidate pruning failure does not fail a committed workspace save", async
   const loaded = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(loaded?.snapshot.candidate?.contentHash, next.candidate?.contentHash);
   assert.equal(loaded?.snapshot.revision, next.revision);
+});
+
+test("brief pruning failure does not fail a committed workspace save", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-store-brief-pruning-failure-root", fileSystem);
+  const workspace = makeWorkspace([]);
+  fileSystem.failNextWorkspaceReaddir = true;
+  await store.saveBrief(workspace, {
+    workspaceRevision: 0, candidateId: null, candidateRevision: null, candidateHash: null,
+  });
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(loaded?.snapshot.revision, workspace.revision);
+});
+
+test("owner loss after candidate staging cleans up and allows a retry", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-store-owner-loss-root", fileSystem);
+  const workspace = makeWorkspace();
+  const candidate = makeCandidate(workspace);
+  const service = new PackCreatorService(workspace, {
+    model: { isModelAvailable: () => true, async generatePackCandidate() { return candidate; } },
+    evidenceReader: {
+      async read(receipt) { return makeEvidenceMap(workspace.selectedEvidence).get(receipt.evidenceId)!; },
+    },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service);
+  let ownerCurrent = true;
+  const assertOwner = () => { if (!ownerCurrent) throw new Error("Workspace owner changed."); };
+  fileSystem.onCandidateRename = () => { ownerCurrent = false; };
+  await assert.rejects(service.saveDraft(makeBinding(generated), assertOwner), /workspace owner changed/i);
+  const directory = store.workspaceDirectory(workspace.workspaceId);
+  assert.equal((await fileSystem.readdir(directory)).some((entry) => entry.name.startsWith("candidate-")), false);
+  ownerCurrent = true;
+  fileSystem.onCandidateRename = undefined;
+  await service.saveDraft(makeBinding(generated), assertOwner);
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.candidate?.contentHash,
+    generated.candidate?.contentHash);
 });
 
 test("active readers protect the candidate they are loading until the read finishes", async () => {
