@@ -16372,6 +16372,28 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
   assert.ok(complete.review);
   assert.ok(complete.omittedFields.includes("structure"));
   assert.equal(complete.omissionReason, "capture-result-size-limit");
+
+  const existing = Array.from({ length: 510 }, (_, index) => ({
+    ...makeReceipt(`capacity-${index}`), supplyPurposes: ["local-review" as const],
+  }));
+  for (const receipt of existing) {
+    harness.evidenceStore.register(receipt, { bytes: evidenceBytes(), mimeType: "text/plain" });
+  }
+  const before = serviceWithBuildId.selectEvidence(harness.window,
+    makeBinding(serviceWithBuildId.currentSnapshot(harness.window)!), existing.map((receipt) => receipt.evidenceId));
+  const evidenceBefore = serviceWithBuildId.listEvidence(harness.window);
+  const persistedBefore = (await harness.store.loadWorkspace(created.workspaceId))?.snapshot;
+  currentBuildId = "workshop-overflow";
+  structureDetail = "";
+  const overflow = await captureTool.handler!({
+    referenceId, surfaceId: "overview", stateId: "default",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+  }, { sessionId: "session", toolCallId: "cap-overflow", toolName: "pack_capture_evidence", arguments: {} });
+  assert.equal(typeof overflow, "object");
+  assert.match(JSON.stringify(overflow), /selectedEvidence: Too big/u);
+  assert.deepEqual(serviceWithBuildId.listEvidence(harness.window), evidenceBefore);
+  assert.deepEqual(serviceWithBuildId.currentSnapshot(harness.window), before);
+  assert.deepEqual((await harness.store.loadWorkspace(created.workspaceId))?.snapshot, persistedBefore);
 });
 
 test("Stop settles Pack steering while the immediate send RPC is still pending", async () => {
