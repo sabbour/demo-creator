@@ -259,12 +259,47 @@ test("video tools settings shows one status, two setup actions, and a help link 
   assert.equal(status?.getAttribute("aria-live"), "polite");
   const input = findElement(settings.host, (element) => element.id === "video-tools-path");
   assert.equal(input?.getAttribute("aria-describedby"), "video-tools-path-help");
-  assert.equal(input?.readOnly, true);
+  assert.equal(input?.readOnly, false);
   assert.deepEqual(settings.host.descendants().filter((element) => element.tagName === "button")
-    .map((element) => element.textContent), ["Browse…", "Find automatically"]);
+    .map((element) => element.textContent), ["Browse…", "Find automatically", "Check again", "Save"]);
   assert.equal(findElement(settings.host, (element) => element.id === "video-tools-browse")
     ?.getAttribute("data-appearance"), "primary");
   assert.ok(findElement(settings.host, (element) => element.tagName === "a" && element.textContent === "How to get FFmpeg"));
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-install-command")?.textContent,
+    "winget install --id Gyan.FFmpeg -e --source winget");
+});
+
+test("video setup lets the author enter a path and explicitly checks saved tools", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "video-tools-settings.ts"), "utf8");
+  const { document } = createDocument();
+  const createSettings = loadComponent(source, document);
+  const manualPath = "C:\\Tools\\ffmpeg.exe";
+  const status = (state: string, configuredPath: string | null = null) => ({
+    state, mode: configuredPath ? "manual" : null, configuredPath, discoveredPath: configuredPath,
+    generation: 1, reason: "Choose a saved pair.", files: [], candidates: [], issues: [], attemptPath: null
+  });
+  const selected: string[] = [];
+  let checks = 0;
+  const settings = createSettings({
+    getVideoToolsStatus: async () => status("not-set-up"),
+    selectVideoTools: async (value: string) => { selected.push(value); return status("ready", value); },
+    recheckVideoTools: async () => { checks++; return status("ready", manualPath); },
+  }) as { host: MockElement };
+  const save = findElement(settings.host, (element) => element.id === "video-tools-save");
+  const input = findElement(settings.host, (element) => element.id === "video-tools-path");
+  assert.ok(save && input);
+  assert.equal(save.disabled, true);
+  input.value = manualPath;
+  input.listeners.get("input")?.();
+  assert.equal(save.disabled, false);
+  save.onClick?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(selected, [manualPath]);
+  const check = findElement(settings.host, (element) => element.id === "video-tools-recheck");
+  assert.ok(check?.onClick);
+  check.onClick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(checks, 1);
 });
 
 test("the help link opens the download guide and the video settings row uses Fluent VideoRegular", async () => {
@@ -532,7 +567,7 @@ test("video setup keeps verification busy, reports failure simply, and does not 
   assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent,
     "Could not verify video tools.");
   assert.equal(findElement(settings.host, (element) => element.id === "video-tools-reason")?.textContent,
-    "Video tools could not be checked. Try again or browse for a file.");
+    "Video tools failed. Try again or browse for a file.");
   assert.deepEqual(selectedPaths, ["C:\\Other\\ffmpeg.exe"]);
   const retry = findElement(settings.host, (element) => element.id === "video-tools-retry");
   const recoveredBrowse = findElement(settings.host, (element) => element.id === "video-tools-browse");
