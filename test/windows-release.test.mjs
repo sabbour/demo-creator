@@ -170,12 +170,23 @@ test("pinned manifest matches existing SDK hashes and rejects untrusted URLs", a
   assert.equal(packageFile.scripts["package:win"], "npm run build && electron-builder --win dir");
 });
 
+test("current release metadata and setup guide agree with the package version", async () => {
+  const packageFile = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+  const lock = JSON.parse(await readFile(path.join(root, "package-lock.json"), "utf8"));
+  const guide = await readFile(path.join(root, "docs/how-to/setup-windows-release.md"), "utf8");
+  assert.equal(lock.version, packageFile.version);
+  assert.equal(lock.packages[""].version, packageFile.version);
+  assert.ok(guide.includes(`release-public\\Demo-Creator-${packageFile.version}-win-x64.zip`));
+});
+
 test("vendor redirects stay on the official host and downloads use only successful responses", async (t) => {
   const directory = await temp(t);
   const destination = path.join(directory, "download");
+  const packageFile = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
   let calls = 0;
-  await downloadReleaseArchive(manifest.copilot.url, destination, 5, async () => {
+  await downloadReleaseArchive(manifest.copilot.url, destination, 5, async (_url, options) => {
     calls++;
+    assert.equal(new Headers(options.headers).get("User-Agent"), `Demo-Creator-Windows-Setup/${packageFile.version}`);
     return calls === 1 ? new Response(null, { status: 302, headers: { location: "https://release-assets.githubusercontent.com/file" } }) : new Response("downloaded");
   });
   assert.equal(await readFile(destination, "utf8"), "downloaded");
