@@ -3386,7 +3386,8 @@ export class BrowserAgentControl {
     // viewport override on top of that ZoomFactor would lay the page out too wide.
     this.viewports.set(browserId, preset);
     await this.options.onViewportChanged?.(browserId);
-    if (this.browser && this.options.isTargetVisible?.(browserId) === true) {
+    if (this.browser && (this.options.onViewportChanged ||
+        this.options.isTargetVisible?.(browserId) === true)) {
       const { page } = this.currentPage(this.generation, browserId, tabId);
       this.invalidateBrowserElementSnapshot(page);
       await this.clearCdpViewportOverride(page);
@@ -3404,12 +3405,18 @@ export class BrowserAgentControl {
   private async clearCdpViewportOverride(page: Page): Promise<void> {
     const targetIsVisible = this.browserId !== null &&
       this.options.isTargetVisible?.(this.browserId) === true;
-    if (!targetIsVisible && !this.cdpViewportOverridePages.has(page)) return;
+    if (!targetIsVisible && !this.options.onViewportChanged && !this.cdpViewportOverridePages.has(page)) return;
     let session: CDPSession | null = null;
     try {
       const context = page.context?.();
       if (typeof context?.newCDPSession !== "function") return;
       session = await context.newCDPSession(page);
+      if (this.options.onViewportChanged) {
+        // A separate CDP session's clear alone leaves Playwright's own viewport override active.
+        await session.send("Emulation.setDeviceMetricsOverride", {
+          width: 0, height: 0, deviceScaleFactor: 0, mobile: false,
+        });
+      }
       await session.send("Emulation.clearDeviceMetricsOverride");
       this.cdpViewportOverridePages.delete(page);
     } catch {
@@ -9577,7 +9584,6 @@ export class BrowserAgentControl {
       if (signal?.aborted) throw new Error("The Pack capture stopped.");
       const actionId = this.setAgentAction("browser_set_viewport");
       try {
-        this.viewports.set(browserId, viewport);
         await this.options.onViewportChanged?.(browserId, {
           width: viewport.width,
           height: viewport.height,
@@ -9595,18 +9601,29 @@ export class BrowserAgentControl {
         }
         this.refreshAction();
         const deadline = Date.now() + 5_000;
+        let size: { width: number; height: number } | null = null;
+        let reapplied = false;
         for (;;) {
           if (signal?.aborted) throw new Error("The Pack capture stopped.");
           const { page } = this.currentPage(generation, browserId, tabId);
-          const size = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+          const measured = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
             .catch(() => null);
+          if (measured && Number.isFinite(measured.width) && Number.isFinite(measured.height)) size = measured;
           if (size && Math.abs(size.width - viewport.width) <= 2 && Math.abs(size.height - viewport.height) <= 2) {
             await page.waitForTimeout(150);
             return;
           }
+          if (!reapplied && this.options.onViewportChanged) {
+            reapplied = true;
+            await this.options.onViewportChanged(browserId, {
+              width: viewport.width,
+              height: viewport.height,
+            });
+          }
           if (Date.now() > deadline) {
             throw new Error(`The browser could not show the ${viewport.label} view ` +
-              `(${viewport.width} × ${viewport.height} CSS pixels).`);
+              `(${viewport.width} × ${viewport.height} CSS pixels).` +
+              (size ? ` The page measured ${size.width} × ${size.height} CSS pixels.` : ""));
           }
           await page.waitForTimeout(100);
         }

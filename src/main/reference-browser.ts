@@ -355,6 +355,7 @@ interface BrowserSessionRecord {
   scaleFactor: number | null;
   viewportOverride: { width: number; height: number } | null;
   viewportRestoreLayout: ReferenceBrowserLayout | null;
+  viewportRestoreBackgroundLayout: { bounds: PhysicalBounds; zoom: number } | null;
   visible: boolean;
   controlState: "agent" | "taking-over" | "manual" | "returning" | "stopped";
   controlEpoch: number;
@@ -937,6 +938,7 @@ export class ReferenceBrowserController {
       scaleFactor: null,
       viewportOverride: null,
       viewportRestoreLayout: null,
+      viewportRestoreBackgroundLayout: null,
       visible: false,
       controlState: "manual",
       controlEpoch: 0,
@@ -1459,6 +1461,11 @@ export class ReferenceBrowserController {
         session.host && viewport.width > 0 && viewport.height > 0) {
       if (!session.viewportOverride) {
         session.viewportRestoreLayout = session.lastLayout ? { ...session.lastLayout } : null;
+        session.viewportRestoreBackgroundLayout = session.backgroundLayout
+          ? { bounds: { ...session.backgroundLayout.bounds }, zoom: session.backgroundLayout.zoom }
+          : session.bounds.width > 0 && session.bounds.height > 0
+            ? { bounds: { ...session.bounds }, zoom: session.lastVisibleZoom ?? 1 }
+            : null;
       }
       session.viewportOverride = { width: viewport.width, height: viewport.height };
       const fallbackLayout = physicalBoundsToLayout(
@@ -1477,6 +1484,7 @@ export class ReferenceBrowserController {
         contentHeight,
         scaleFactor,
         session.visible,
+        session.backgroundLayout?.bounds,
       );
       if (!session.host.setBounds(
         viewportLayout.bounds.x,
@@ -1496,20 +1504,30 @@ export class ReferenceBrowserController {
         width: viewportLayout.bounds.width,
         height: viewportLayout.bounds.height,
       };
-      session.backgroundLayout = {
-        bounds: { ...viewportLayout.bounds },
-        zoom: viewportLayout.zoom,
-      };
       session.scaleFactor = scaleFactor;
     } else if (!viewport && session.viewportOverride) {
       const restoreLayout = session.viewportRestoreLayout;
+      const restoreBackgroundLayout = session.viewportRestoreBackgroundLayout;
       session.viewportOverride = null;
       session.viewportRestoreLayout = null;
+      session.viewportRestoreBackgroundLayout = null;
+      session.backgroundLayout = restoreBackgroundLayout;
       if (restoreLayout) {
         await this.applyLayout(
           session,
           !session.visible && session.lastLayout ? session.lastLayout : restoreLayout,
         );
+      } else if (session.host) {
+        const bounds = restoreBackgroundLayout?.bounds ?? { x: 0, y: 0, width: 0, height: 0 };
+        const zoom = restoreBackgroundLayout?.zoom ?? 1;
+        if (!session.host.setBounds(bounds.x, bounds.y, bounds.width, bounds.height)) {
+          throw new Error("The native browser layout failed.");
+        }
+        if (session.host.setZoomFactor && !session.host.setZoomFactor(zoom)) {
+          throw new Error("The native browser scale failed.");
+        }
+        session.bounds = bounds;
+        session.captureBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
       }
     }
     page.pageRevision++;
@@ -2622,6 +2640,9 @@ export class ReferenceBrowserController {
     const scaleFactor = this.browserScaleFactor(session, layoutForScale);
     const fittedBounds = toPhysicalBounds(layout, contentWidth, contentHeight,
       scaleFactor);
+    const paneVisible = this.windows.get(session.window.id) === session.browserId &&
+      fittedBounds.width > 0 && fittedBounds.height > 0 &&
+      !session.overlayLatchHeld && !session.overlayHidden;
     const viewportLayout = session.viewportOverride
       ? toViewportLayoutBounds(
           layoutForScale,
@@ -2629,12 +2650,17 @@ export class ReferenceBrowserController {
           contentWidth,
           contentHeight,
           scaleFactor,
-          session.visible,
+          paneVisible,
+          session.backgroundLayout?.bounds,
         )
       : null;
     const bounds = viewportLayout?.bounds ?? fittedBounds;
     const host = requireHost(session);
     const zoom = viewportLayout?.zoom ?? (layout.zoom ?? 1);
+    const paneLayout = { bounds: { ...fittedBounds }, zoom: layout.zoom ?? 1 };
+    if (session.viewportOverride && paneVisible) {
+      session.viewportRestoreBackgroundLayout = paneLayout;
+    }
     if (host.state().popupStatus === "initializing") {
       if (bounds.width < 1 || bounds.height < 1 || session.overlayLatchHeld || session.overlayHidden) {
         try {
@@ -2657,16 +2683,15 @@ export class ReferenceBrowserController {
         }
         session.lastLayoutSequence = layout.sequence;
         session.lastLayout = { ...layout };
-        session.lastVisibleZoom = zoom;
+        if (!session.viewportOverride) session.lastVisibleZoom = zoom;
+        else if (paneVisible) session.lastVisibleZoom = paneLayout.zoom;
         session.bounds = bounds;
         session.captureBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
         session.scaleFactor = scaleFactor;
         return;
       }
     }
-    let shouldShow = this.windows.get(session.window.id) === session.browserId &&
-      fittedBounds.width > 0 && fittedBounds.height > 0 && host.state().loaded &&
-      !session.overlayLatchHeld && !session.overlayHidden;
+    let shouldShow = paneVisible && host.state().loaded;
     const keepBackgroundViewport = !shouldShow &&
       (bounds.width < 1 || bounds.height < 1) &&
       this.isPackBackgroundEligible(session);
@@ -2739,11 +2764,16 @@ export class ReferenceBrowserController {
     }
     session.lastLayoutSequence = layout.sequence;
     if (!keepBackgroundViewport && effectiveBounds.width > 0 && effectiveBounds.height > 0) {
-      session.backgroundLayout = {
-        bounds: { ...effectiveBounds },
-        zoom: effectiveZoom,
-      };
-      session.lastVisibleZoom = effectiveZoom;
+      if (!session.viewportOverride) {
+        session.backgroundLayout = {
+          bounds: { ...effectiveBounds },
+          zoom: effectiveZoom,
+        };
+        session.lastVisibleZoom = effectiveZoom;
+      } else if (paneVisible) {
+        session.backgroundLayout = paneLayout;
+        session.lastVisibleZoom = paneLayout.zoom;
+      }
     }
     session.lastLayout = { ...layout };
     session.bounds = effectiveBounds;
@@ -5026,28 +5056,30 @@ function toViewportLayoutBounds(
   contentHeight: number,
   scaleFactor: number,
   visible: boolean,
+  background?: PhysicalBounds,
 ): { bounds: PhysicalBounds; zoom: number } {
-  const width = Math.round(viewport.width * scaleFactor);
-  const height = Math.round(viewport.height * scaleFactor);
   const pane = visible ? toPhysicalBounds(layout, contentWidth, contentHeight, scaleFactor) : null;
-  // An empty pane means that the workspace is not on screen. Keep the background viewport.
-  if (!pane || pane.width < 1 || pane.height < 1) return {
-    bounds: { x: 0, y: 0, width, height },
-    zoom: 1,
-  };
+  const available = pane && pane.width > 0 && pane.height > 0 ? pane :
+    background && background.width > 0 && background.height > 0 ? background :
+      { x: 0, y: 0, width: Math.round(contentWidth * scaleFactor), height: Math.round(contentHeight * scaleFactor) };
   const paneDips = {
-    x: pane.x / scaleFactor,
-    y: pane.y / scaleFactor,
-    width: pane.width / scaleFactor,
-    height: pane.height / scaleFactor,
+    x: available.x / scaleFactor,
+    y: available.y / scaleFactor,
+    width: available.width / scaleFactor,
+    height: available.height / scaleFactor,
   };
   const fitted = fitBrowserViewport(paneDips, viewport, scaleFactor);
+  // Keep a usable native zoom when the pane has not provided meaningful bounds yet.
+  if (fitted.scale < 0.25) return {
+    bounds: { x: 0, y: 0, width: Math.round(viewport.width * scaleFactor), height: Math.round(viewport.height * scaleFactor) },
+    zoom: 1,
+  };
   const fittedWidth = Math.round(viewport.width * fitted.scale * scaleFactor);
   const fittedHeight = Math.round(viewport.height * fitted.scale * scaleFactor);
   return {
     bounds: {
-      x: pane.x + Math.round((pane.width - fittedWidth) / 2),
-      y: pane.y + Math.round((pane.height - fittedHeight) / 2),
+      x: visible || background ? available.x + Math.round((available.width - fittedWidth) / 2) : 0,
+      y: visible || background ? available.y + Math.round((available.height - fittedHeight) / 2) : 0,
       width: fittedWidth,
       height: fittedHeight,
     },
