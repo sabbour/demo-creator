@@ -198,7 +198,7 @@ export const packBrowserAcknowledgementSchemaV1 = z.strictObject({
 export const packSendReviewSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), binding: packWorkspaceBindingSchemaV1,
   briefHash: packHashSchema,
-  evidence: z.array(z.strictObject({ evidenceId: packIdSchema, sha256: packHashSchema, purpose: z.literal("model-context") })).max(128),
+  evidence: z.array(z.strictObject({ evidenceId: packIdSchema, sha256: packHashSchema, purpose: z.literal("model-context") })).max(packLimitsV1.modelEvidence),
   modelId: packIdSchema,
 });
 export type PackSendReviewV1 = z.infer<typeof packSendReviewSchemaV1>;
@@ -242,7 +242,7 @@ export const packWorkspaceSnapshotSchemaV1 = z.strictObject({
     requestId: packIdSchema, sessionId: packIdSchema.nullable(), modelId: packIdSchema,
     status: z.enum(["idle", "planning", "generating", "completed", "blocked", "failed", "cancelled"]),
   }).nullable(),
-  brief: packBriefSchemaV1, selectedEvidence: z.array(packEvidenceReceiptSchemaV1).max(128),
+  brief: packBriefSchemaV1, selectedEvidence: z.array(packEvidenceReceiptSchemaV1).max(packLimitsV1.evidence),
   captureSession: packCaptureSessionSchema.optional(),
   plan: packPlanSchemaV1.nullable(),
   coveragePlan: packCoveragePlanSchemaV1.nullable().optional(),

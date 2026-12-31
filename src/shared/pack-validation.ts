@@ -1611,7 +1611,7 @@ export function validatePackLibraryRecord(
 }
 
 export function validatePackWorkspaceSnapshot(value: unknown, sha256: PackSha256V1): PackWorkspaceSnapshotV1 {
-  const workspace = parse(packWorkspaceSnapshotSchemaV1, value);
+  const workspace = parse(packWorkspaceSnapshotSchemaV1, value, 131_072);
   const surfaces = unique(workspace.brief.surfaces.map((s) => s.surfaceId), "brief.surfaces");
   unique(workspace.brief.tasks.map((t) => t.taskId), "brief.tasks");
   workspace.brief.tasks.forEach((task) => requireThat(surfaces.has(task.surfaceId), "brief.tasks.surfaceId", "Unknown surface."));

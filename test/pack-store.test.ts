@@ -570,6 +570,31 @@ test("saves and restores selected evidence with a brief workspace", async () => 
   assert.deepEqual(restoredEvidence[0]?.licenseBytes, evidence[0]?.licenseBytes);
 });
 
+test("saves and reopens 512 local evidence records", async () => {
+  const receipts = Array.from({ length: 512 }, (_, index) => ({
+    ...makeReceipt(`evidence-large-${index}`),
+    filePath: `references/evidence-large-${index}.txt`,
+  }));
+  const workspace = makeWorkspace(receipts);
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-evidence-large-test-root", fileSystem);
+  const evidence = receipts.map((receipt) => ({
+    receipt,
+    bytes: new TextEncoder().encode("Selected evidence only."),
+    mimeType: "text/plain",
+  }));
+  await store.saveBrief(workspace, {
+    workspaceRevision: workspace.revision,
+    candidateId: null,
+    candidateRevision: null,
+    candidateHash: null,
+  }, undefined, evidence);
+
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(loaded?.snapshot.selectedEvidence.length, 512);
+  assert.equal(loaded?.evidence?.length, 512);
+});
+
 test("brief saves retain missing capture receipts and persist standalone rejection", async () => {
   const receipt = { ...makeReceipt("brief-missing"), representation: "screenshot" as const };
   const workspace = makeWorkspace([receipt]);

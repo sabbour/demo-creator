@@ -24,8 +24,10 @@ export type PackCaptureResponseRead = {
   reason: PackCaptureResponseReason | null;
 };
 export type PackCaptureResponseBindingResult = PackCaptureTuple | PackCaptureResponseRead;
+
+export const packCaptureGroupLimit = 128;
 export const packCaptureSessionSchema = z.strictObject({
-  sessionId: packIdSchema, origin: packTextSchema, tuples: z.array(captureTupleSchema).max(128),
+  sessionId: packIdSchema, origin: packTextSchema, tuples: z.array(captureTupleSchema).max(packCaptureGroupLimit),
   frozen: z.boolean(), digest: packHashSchema.nullable(),
   changed: z.boolean().optional(),
 });

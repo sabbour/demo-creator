@@ -12,6 +12,7 @@ import {
   packIdSchema,
   packLimitsDependencyV1,
   packLimitsIconCollectionV2,
+  packLimitsV1,
   packTextSchema,
   packVersionSchema,
 } from "./packs.js";
@@ -50,7 +51,7 @@ export const packChatReviewSchemaV1 = z.strictObject({
   message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0),
   modelId: packIdSchema,
   contextSummary: packTextSchema,
-  evidence: z.array(z.strictObject({ evidenceId: packIdSchema, sha256: packHashSchema })).max(128),
+  evidence: z.array(z.strictObject({ evidenceId: packIdSchema, sha256: packHashSchema })).max(packLimitsV1.modelEvidence),
   prompt: z.string().min(1).max(8 * 1024 * 1024),
   packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional().default([]),
 });

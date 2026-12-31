@@ -39,6 +39,53 @@ function computePackCandidateHash(candidate: PackCandidateOutputV1) {
 function computePackContentHash(bytes: Uint8Array, files: readonly PackFileV1[]) {
   return contentHash(bytes, files, packSha256);
 }
+
+function largeWorkspaceEvidence(count: number, groupOffset = 0): PackEvidenceReceiptV1[] {
+  return Array.from({ length: count }, (_, index) => ({
+    schemaVersion: 1,
+    evidenceId: `evidence-large-${index + groupOffset}`,
+    sourceId: "source-main",
+    assetId: null,
+    representation: "document",
+    filePath: `references/evidence-large-${index + groupOffset}.txt`,
+    byteCount: 1,
+    sha256: hash,
+    sourceRevision: 0,
+    captureRevision: 0,
+    locator: { kind: "public-url", value: "https://example.test/reference" },
+    capturedAt: "2026-01-01T00:00:00.000Z",
+    productBuild: "Fixture build",
+    renderProfile: null,
+    redaction: "reviewed",
+    review: "reviewed",
+    supplyPurposes: ["local-review", "model-context"],
+  }));
+}
+
+function largeWorkspace(count: number): PackWorkspaceSnapshotV1 {
+  const workspace = createPackWorkspaceFixtureV1();
+  const selectedEvidence = largeWorkspaceEvidence(count);
+  const candidate = workspace.candidate!.output;
+  candidate.selectedEvidenceIds = selectedEvidence.map((item) => item.evidenceId);
+  candidate.components[0]!.evidenceIds = [];
+  return {
+    ...workspace,
+    brief: { ...workspace.brief, sourceIds: ["source-main"] },
+    selectedEvidence,
+    candidate: {
+      ...workspace.candidate!,
+      contentHash: computePackCandidateHash(candidate),
+      output: candidate,
+    },
+    build: {
+      ...workspace.build!,
+      binding: {
+        ...workspace.build!.binding,
+        candidateHash: computePackCandidateHash(candidate),
+      },
+    },
+  } as PackWorkspaceSnapshotV1;
+}
 function validatePackPackageBytes(bytes: Uint8Array, files: readonly PackSuppliedFileV1[]) {
   return validateBytes(bytes, files, packSha256);
 }
@@ -794,6 +841,97 @@ test("workspace, plan, browser acknowledgements, and builds cannot preserve stal
     code: "isolation-unavailable", severity: "error", message: "No preview host is enabled.", componentId: null, path: null,
   }] } };
   assert.equal(validatePackWorkspaceSnapshot(blocked).preview.status, "blocked");
+});
+
+test("workspace evidence and candidate selection accept 512 records and reject 513", () => {
+  assert.equal(validatePackWorkspaceSnapshot(largeWorkspace(512)).selectedEvidence.length, 512);
+  assert.throws(() => validatePackWorkspaceSnapshot(largeWorkspace(513)), /Too big/u);
+
+  const candidate = createPackCandidateFixtureV1();
+  candidate.selectedEvidenceIds = largeWorkspaceEvidence(512).map((item) => item.evidenceId);
+  assert.equal(packCandidateOutputSchemaV1.safeParse(candidate).success, true);
+  candidate.selectedEvidenceIds.push("evidence-large-overflow");
+  assert.equal(packCandidateOutputSchemaV1.safeParse(candidate).success, false);
+  candidate.selectedEvidenceIds.pop();
+  candidate.components[0]!.evidenceIds = candidate.selectedEvidenceIds.slice(0, 129);
+  assert.equal(packCandidateOutputSchemaV1.safeParse(candidate).success, false);
+
+  const receipts = largeWorkspaceEvidence(128);
+  const review = {
+    schemaVersion: 1,
+    binding: {
+      workspaceId: "workspace-test",
+      expectedWorkspaceRevision: 1,
+      requestId: "request-test",
+      candidateId: "candidate-test",
+      expectedCandidateRevision: 1,
+      candidateHash: hash,
+      browserEpoch: null,
+    },
+    briefHash: hash,
+    evidence: receipts.map((item) => ({
+      evidenceId: item.evidenceId, sha256: item.sha256, purpose: "model-context",
+    })),
+    modelId: "model-test",
+  };
+  assert.equal(validatePackSendReview(review, receipts).evidence.length, 128);
+  assert.throws(() => validatePackSendReview({
+    ...review,
+    evidence: [...review.evidence, {
+      evidenceId: "evidence-send-overflow", sha256: hash, purpose: "model-context",
+    }],
+  }, [...receipts, ...largeWorkspaceEvidence(1, 10_000)]), /Too big/u);
+});
+
+test("workspace validation accepts large capture identity graphs past the old JSON node limit", () => {
+  const groupReceipts = Array.from({ length: 36 }, (_, group) =>
+    ["screenshot", "dom", "styles"].map((representation, part) => ({
+      ...largeWorkspaceEvidence(1, group * 3 + part)[0]!,
+      groupId: `capture-group-${group}`,
+      representation: representation as PackEvidenceReceiptV1["representation"],
+      evidenceId: `evidence-capture-${group}-${representation}`,
+    }))).flat();
+  const other = largeWorkspaceEvidence(20, 1000);
+  const workspace = largeWorkspace(0);
+  workspace.selectedEvidence = [...groupReceipts, ...other];
+  workspace.build = {
+    schemaVersion: 1,
+    status: "succeeded",
+    binding: workspace.build!.binding,
+    runtime: workspace.build!.runtime,
+    options: workspace.build!.options,
+    outputs: [{
+      path: "dist/preview.js",
+      role: "built-js",
+      mime: "text/javascript",
+      byteCount: 1,
+      sha256: hash,
+    }],
+    buildHash: hash,
+    diagnostics: Array.from({ length: 60 }, (_, index) => ({
+      severity: "info" as const,
+      message: `Diagnostic ${index}.`,
+      path: "src/fixture.tsx",
+      line: index + 1,
+      column: 0,
+    })),
+  };
+  workspace.captureSession = {
+    sessionId: "capture-session-large",
+    origin: "https://example.test",
+    frozen: false,
+    digest: null,
+    tuples: Array.from({ length: 36 }, (_, group) => ({
+      groupId: `capture-group-${group}`,
+      documentUrl: `https://example.test/page-${group}`,
+      documentHash: hash,
+      resources: Array.from({ length: 260 }, (_, resource) => ({
+        url: `https://example.test/resource-${group}-${resource}.js`,
+        hash,
+      })),
+    })),
+  };
+  assert.equal(validatePackWorkspaceSnapshot(workspace).selectedEvidence.length, 128);
 });
 
 test("needs-evidence output and bounded tool requests are not Packs or authorization", () => {

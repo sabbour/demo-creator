@@ -55,11 +55,11 @@ export const packSendDisclosureSchemaV1 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
   briefHash: packHashSchema,
   modelId: packIdSchema,
-  selectedEvidenceIds: z.array(packIdSchema).max(128),
+  selectedEvidenceIds: z.array(packIdSchema).max(packLimitsV1.modelEvidence),
   instructions: z.string().min(1).max(8192),
   responseSchema: z.record(z.string(), z.unknown()),
   prompt: z.string().max(8 * 1024 * 1024),
-  evidence: z.array(packEvidenceDisclosureSchemaV1).max(128),
+  evidence: z.array(packEvidenceDisclosureSchemaV1).max(packLimitsV1.modelEvidence),
   approval: packSendReviewSchemaV1,
   canSend: z.boolean(),
   blockers: z.array(packTextSchema).max(128),
@@ -149,7 +149,7 @@ export type AcceptedPackBrowserItemV1 = z.infer<typeof acceptedPackBrowserItemSc
 
 export const packEvidenceSelectionSchemaV1 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
-  evidenceIds: z.array(packIdSchema).max(128),
+  evidenceIds: z.array(packIdSchema).max(packLimitsV1.evidence),
 }).refine((value) => new Set(value.evidenceIds).size === value.evidenceIds.length, {
   message: "Evidence IDs must be unique.",
   path: ["evidenceIds"],

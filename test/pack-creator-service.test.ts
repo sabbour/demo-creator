@@ -141,6 +141,66 @@ function createService(options: {
   };
 }
 
+test("capture preflight is atomic at evidence and identity limits", () => {
+  const base = makeReceipt();
+  for (const existingCount of [510, 511]) {
+    const existing = Array.from({ length: existingCount }, (_, index) => ({
+      ...base,
+      evidenceId: `evidence-existing-${index}`,
+      filePath: `references/evidence-existing-${index}.txt`,
+      sha256: sha256(evidenceBytes(`existing-${index}`)),
+    }));
+    const service = createService({ receipts: existing }).service;
+    const before = service.currentSnapshot();
+    const group = Array.from({ length: 513 - existingCount }, (_, index) => ({
+      ...base,
+      evidenceId: `evidence-overflow-${existingCount}-${index}`,
+      groupId: "capture-overflow",
+      representation: ["screenshot", "dom", "styles"][index] as PackEvidenceReceiptV1["representation"],
+      filePath: `references/evidence-overflow-${existingCount}-${index}.${index === 0 ? "png" : "txt"}`,
+    }));
+    assert.throws(() => service.attachDraftEvidenceGroup(group.map((receipt) => ({
+      receipt, bytes: evidenceBytes(), mimeType: "text/plain",
+    })), makeBinding(before)), /Too big/u);
+    assert.deepEqual(service.currentSnapshot(), before);
+  }
+
+  const session = {
+    sessionId: "capture-session-full",
+    origin: "https://example.test",
+    tuples: Array.from({ length: 128 }, (_, index) => ({
+      groupId: `capture-${index}`,
+      documentUrl: `https://example.test/page-${index}`,
+      documentHash: sha256(evidenceBytes(`document-${index}`)),
+      resources: [],
+    })),
+    frozen: false,
+    digest: null,
+  };
+  const identityService = createService({ snapshot: { ...makeWorkspace([]), captureSession: session } }).service;
+  const identityBefore = identityService.currentSnapshot();
+  assert.throws(() => identityService.recordCaptureIdentity(
+    "capture-overflow",
+    captureIdentityTuple("capture-overflow", {
+      documentUrl: "https://example.test/overflow",
+      documentHash: sha256(evidenceBytes("overflow")),
+      resources: [],
+    }),
+    "https://example.test/overflow",
+  ), /Too big/u);
+  assert.deepEqual(identityService.currentSnapshot(), identityBefore);
+
+  const fullBytes = new Uint8Array(32 * 1024 * 1024);
+  const byteLimitReceipt = { ...base, byteCount: fullBytes.byteLength, sha256: sha256(fullBytes) };
+  const byteLimitService = createService({ receipts: [] }).service;
+  const byteLimitBefore = byteLimitService.attachDraftEvidence(byteLimitReceipt,
+    { bytes: fullBytes, mimeType: "text/plain" }, makeBinding(byteLimitService.currentSnapshot()));
+  assert.throws(() => byteLimitService.attachDraftEvidence(makeReceipt("overflow-bytes"),
+    { bytes: evidenceBytes(), mimeType: "text/plain" }, makeBinding(byteLimitBefore)),
+    /exceeds the workspace storage limit/u);
+  assert.deepEqual(byteLimitService.currentSnapshot(), byteLimitBefore);
+});
+
 const componentComparisonPng = encodeRgbaPng(1, 1, new Uint8Array([0, 0, 0, 255]));
 
 function makeComponentComparisonWorkspace() {
@@ -1916,9 +1976,9 @@ test("local capture groups link to exact targets before and after component crea
       : evidenceBytes(JSON.stringify({ schemaVersion: 1,
         ...(receipt.representation === "dom" ? { nodes: [{ parentIndex: null, tag: "div", text: "Public" }] } : { styles: [{ color: "black" }] }) }));
     const attach = (service: PackCreatorService, receipts: PackEvidenceReceiptV1[]) => {
-      for (const receipt of receipts) service.attachDraftEvidence(receipt, {
-        bytes: bytes(receipt), mimeType: receipt.representation === "screenshot" ? "image/png" : "application/json",
-      }, makeBinding(service.currentSnapshot()));
+      service.attachDraftEvidenceGroup(receipts.map((receipt) => ({
+        receipt, bytes: bytes(receipt), mimeType: receipt.representation === "screenshot" ? "image/png" : "application/json",
+      })), makeBinding(service.currentSnapshot()));
     };
     const base = makeCandidate(workspace);
     const components = ["component-one", "component-two", "component-three", "component-four", "component-five"]
@@ -2145,6 +2205,38 @@ test("local capture groups link to exact targets before and after component crea
     assert.equal(afterRepeat.build?.status, "succeeded");
     assert.equal(afterRepeat.candidate!.contentHash, savedBuild!.snapshot.candidate!.contentHash);
     await final.saveDraft(makeBinding(afterRepeat));
+
+    const overflow = Array.from({ length: 42 }, (_, index) => group(`capture-overflow-${index}`, "component-one")).flat();
+    assert.throws(() => final.selectEvidence([...afterRepeat.selectedEvidence, ...overflow], makeBinding(afterRepeat)),
+      /Component "component-one" can link at most 128 evidence records/u);
+    assert.deepEqual(final.currentSnapshot(), afterRepeat);
+
+    const more = Array.from({ length: 38 }, (_, index) =>
+      group(`capture-expanded-${index}`, components[index % components.length]!.componentId));
+    for (const items of more) {
+      attach(final, items);
+      const groupId = items[0]!.evidenceId;
+      final.recordCaptureIdentity(groupId, captureIdentityTuple(groupId, {
+        documentUrl: url, documentHash: sha256(evidenceBytes("document")),
+        resources: Array.from({ length: 240 }, (_, index) =>
+          ({ url: `http://127.0.0.1:55997/resource-${index}`, hash: sha256(evidenceBytes(`resource-${index}`)) })),
+      }), url);
+    }
+    const expanded = await final.validateCandidate(makeBinding(final.currentSnapshot()));
+    assert.equal(expanded.candidate!.output.selectedEvidenceIds.length, 129);
+    const expandedBuilt = await final.build(makeBinding(expanded));
+    assert.equal(expandedBuilt.build?.status, "succeeded");
+    await final.saveDraft(makeBinding(expandedBuilt));
+    const expandedDisk = await store.loadWorkspace(workspace.workspaceId);
+    assert.ok(expandedDisk?.draftPackage);
+    assert.deepEqual(expandedDisk.snapshot.selectedEvidence, expandedBuilt.selectedEvidence);
+    assert.deepEqual(expandedDisk.draftPackage.manifest.references.map((item) => item.evidenceId),
+      expandedBuilt.candidate!.output.selectedEvidenceIds);
+    const continued = new PackCreatorService(expandedDisk.snapshot, dependencies(),
+      expandedDisk.draftPackage, true, expandedDisk.evidence);
+    const stillBuilt = await continued.validateCandidate(makeBinding(expandedDisk.snapshot));
+    assert.equal(stillBuilt.build?.status, "succeeded");
+    assert.equal(stillBuilt.candidate?.contentHash, expandedBuilt.candidate?.contentHash);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
