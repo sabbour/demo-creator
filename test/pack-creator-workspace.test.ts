@@ -9536,6 +9536,23 @@ test("real PackStore rejects a review when a fidelity comparison artifact was ch
 test("an affected saved draft reopens with recorded comparisons before review", async (t) => {
   const h = await realPackCaptureReviewHarness(t);
   const current = (await h.disk.loadWorkspace(h.service.currentSnapshot(h.base.window)!.workspaceId))!;
+  const legacy = structuredClone(current);
+  legacy.snapshot.fidelity = legacy.snapshot.fidelity!.map((item) => ({
+    ...item, inputKey: componentFidelityInputKey(legacy.snapshot, item, true),
+  }));
+  legacy.snapshot.patternFidelity = legacy.snapshot.patternFidelity!.map((item) => ({
+    ...item, inputKey: componentFidelityInputKey(legacy.snapshot, item, true),
+  }));
+  assert.notEqual(legacy.snapshot.fidelity[0]!.inputKey,
+    componentFidelityInputKey(legacy.snapshot, legacy.snapshot.fidelity[0]!));
+  assert.equal(legacy.snapshot.patternFidelity[0]!.inputKey,
+    componentFidelityInputKey(legacy.snapshot, legacy.snapshot.patternFidelity[0]!));
+  await h.disk.saveDraft(legacy.snapshot, legacy.draftPackage!, {
+    workspaceRevision: current.snapshot.revision,
+    candidateId: current.snapshot.candidate!.candidateId,
+    candidateRevision: current.snapshot.candidate!.revision,
+    candidateHash: current.snapshot.candidate!.contentHash,
+  });
   h.service.close(h.base.window);
   const reopened = (await h.service.load(h.base.window, current.snapshot.workspaceId))!;
   assert.deepEqual(reopened.fidelity, current.snapshot.fidelity);
