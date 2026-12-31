@@ -205,6 +205,10 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
   m2ProjectPacks: ProjectPackApi;
   getVoicePreferences(): Promise<import("./voice.js").VoicePreferences>;
   setVoicePreferences(preferences: import("./voice.js").VoicePreferences): Promise<void>;
+  getNarrationSettings(): Promise<import("./narration.js").SpeechSettingsState>;
+  testNarration(request: import("./narration.js").SpeechSelection & { requestId: string }): Promise<import("./narration.js").SpeechTestResult>;
+  cancelNarrationTest(requestId: string): Promise<void>;
+  saveNarration(testRevision: string): Promise<import("./narration.js").SpeechSettingsState>;
   openMicrophonePreferences(): Promise<void>;
   getPackPreviewSettings(): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
   setPackPreviewSandbox(enabled: boolean, expectedRevision: number): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;

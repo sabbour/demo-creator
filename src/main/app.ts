@@ -208,6 +208,9 @@ import { agentAlertChannels } from "../shared/agent-alerts.js";
 import { registerAgentAlerts } from "./agent-alerts.js";
 import { AppSettingsStore } from "./app-settings-store.js";
 import { registerAppSettingsIpc } from "./app-settings-ipc.js";
+import { registerNarrationIpc } from "./narration-ipc.js";
+import { SpeechNarrationService } from "./speech-service.js";
+import { AzureSpeechProvider } from "./azure-speech-provider.js";
 import {
   DECISION_SECRET_KEY_ID,
   endpointSecretKeyId,
@@ -445,6 +448,7 @@ let recentProjects = new RecentProjectsStore(
     : undefined
 );
 const appSettingsStore = new AppSettingsStore(app.getPath("userData"));
+export const speechService = new SpeechNarrationService(appSettingsStore, new AzureSpeechProvider());
 const modelEndpointSecrets = new ModelEndpointSecretStore(app.getPath("userData"));
 const modelEndpointRelay = new ModelEndpointRelay();
 const projectSettingsStore = new ProjectSettingsStore(app.getPath("userData"), {}, appSettingsStore);
@@ -571,6 +575,7 @@ registerAppSettingsIpc(
     onDecisionConfigChanged: invalidatePackDecisionClient,
   },
 );
+registerNarrationIpc(ipcMain, requireTrustedAppWindow, speechService);
 registerAgentAlerts({
   ipcMain,
   requireTrustedWindow: (event) => requireTrustedAppWindow(event),

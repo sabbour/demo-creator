@@ -28,6 +28,7 @@ import { normalizeDecisionEndpoint, normalizeModelEndpointBaseUrl } from "./mode
 import { defaultVoicePreferences, voicePreferencesSchema, type VoicePreferences } from "../shared/voice.js";
 import { parseProjectSettings } from "./project-settings-format.js";
 import { isSavedTools } from "./video-tools-settings-format.js";
+import { savedSpeechConfigurationSchema, type SavedSpeechConfiguration } from "../shared/narration.js";
 
 export const appSettingsReadErrorMessage =
   "Demo Creator could not read app-settings.json. Saved settings are not available, and setting changes cannot be saved.";
@@ -51,6 +52,7 @@ interface DocumentV2 {
   decisionConnection?: DecisionConnection;
   packBrowserDriver?: PackBrowserDriver;
   modelDefaults?: ModelDefaults;
+  narration?: SavedSpeechConfiguration;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -117,6 +119,7 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
         "decisionConnection",
         "packBrowserDriver",
         "modelDefaults",
+        "narration",
       ];
   if (Object.keys(raw).some(key => !allowed.includes(key)) ||
       (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
@@ -126,6 +129,7 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
       (raw.decisionConnection !== undefined && !decisionConnectionSchema.safeParse(raw.decisionConnection).success) ||
       (raw.packBrowserDriver !== undefined && !packBrowserDriverSchema.safeParse(raw.packBrowserDriver).success) ||
       (raw.modelDefaults !== undefined && !modelDefaultsSchema.safeParse(raw.modelDefaults).success) ||
+      (raw.narration !== undefined && !savedSpeechConfigurationSchema.safeParse(raw.narration).success) ||
       (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
       (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
       (raw.projects !== undefined && (!isRecord(raw.projects) ||
@@ -163,6 +167,7 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
     ...(parsedDecision === undefined ? {} : { decisionConnection: parsedDecision }),
     ...(parsedDriver === undefined ? {} : { packBrowserDriver: parsedDriver }),
     ...(parsedModelDefaults === undefined ? {} : { modelDefaults: parsedModelDefaults }),
+    ...(raw.narration === undefined ? {} : { narration: savedSpeechConfigurationSchema.parse(raw.narration) }),
     ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
   };
 }
@@ -532,6 +537,17 @@ export class AppSettingsStore {
   setVoicePreferences(value: unknown): Promise<void> {
     const validated = voicePreferencesSchema.parse(value);
     return this.update(document => { document.voice = validated; });
+  }
+
+  async getSpeechConfiguration(): Promise<SavedSpeechConfiguration | null> {
+    await this.ensureLoaded();
+    const parsed = savedSpeechConfigurationSchema.safeParse(this.document.narration);
+    return parsed.success ? structuredClone(parsed.data) : null;
+  }
+
+  setSpeechConfiguration(value: unknown): Promise<void> {
+    const validated = savedSpeechConfigurationSchema.parse(value);
+    return this.update(document => { document.narration = validated; });
   }
 
   async getVideoTools(): Promise<unknown> {
