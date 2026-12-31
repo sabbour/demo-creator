@@ -763,7 +763,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const patternTotal = patterns.reduce((total, pattern) =>
     total + new Set(pattern.evidence.map((item) => key(item.profileId, item.stateId, item.evidenceId))).size, 0);
   let componentCount = 0;
+  const componentMatches: string[] = [];
   let patternCount = 0;
+  const patternMatches: string[] = [];
   const overLimit = componentTotal + patternTotal > maxComparisons;
   for (const [id, component] of overLimit ? [] : components) {
     for (const profile of profiles) {
@@ -795,6 +797,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
               (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length)) {
             residualGaps.push(`${component.name}: (${profileId}, ${stateId}) ${result.reason ??
               "the text check does not cover every unmasked pixel"}`);
+          } else if (result.status === "matched") {
+            componentMatches.push(key(id, profileId, stateId));
           } else if (result.status === "differences-found" || result.status === "evidence-missing") {
             residualGaps.push(`${component.name}: (${profileId}, ${stateId}) ${
               componentFidelityReason(result, result.reason) ?? `the ${stateLabel(stateId)} state differs`}`);
@@ -831,7 +835,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         fidelityMissing.push(`${pattern.name}: add a current comparison for this page state.`);
       } else {
         patternCount++;
-        if (result.status === "differences-found" || result.status === "evidence-missing") {
+        if (result.status === "matched") {
+          patternMatches.push(key(pattern.patternId, item.profileId, item.stateId, item.evidenceId));
+        } else if (result.status === "differences-found" || result.status === "evidence-missing") {
           residualGaps.push(`${pattern.name}: (${item.profileId}, ${item.stateId}) ${
             result.reason ?? "the page differs from the reviewed screenshot"}`);
         }
@@ -978,8 +984,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     ],
     gaps: nextGaps,
     states: { count: stateCount, total: componentStates.reduce((total, item) => total + item.total, 0) },
-    components: { count: componentCount, total: componentTotal },
-    patterns: { count: patternCount, total: patternTotal },
+    components: { count: componentCount, matchedCount: componentMatches.length, total: componentTotal },
+    patterns: { count: patternCount, matchedCount: patternMatches.length, total: patternTotal },
+    matchedCases: [...componentMatches.map((item) => `component:${item}`),
+      ...patternMatches.map((item) => `pattern:${item}`)],
   };
 }
 

@@ -287,8 +287,8 @@ Library intake remain available.
   proposed capture setup and an exact dependency edit. The capture still
   needs approved site access. Scope, brief, and other candidate edits stay
   with the author. Stop automatic continuation after three consecutive turns
-  without new coverage or a successful build or consumer check. Report the
-  remaining gaps. File edits alone do not reset this limit.
+  without new coverage. Report the remaining gaps. File edits and rebuilds
+  alone do not reset this limit.
 
   **Autopilot after local capture review — Proposed.** When required local
   capture review pauses an authorized Autopilot run, the app keeps that run
@@ -1355,6 +1355,9 @@ than compiling again. Recorded differences and evidence gaps remain visible
 and do not count as matches. Library acceptance keeps its separate checks.
 The Canvas shows reviewed examples against targets, measured categories,
 component and pattern comparison counts, and the remaining gaps.
+In Autopilot, each new current component or page-pattern match counts as
+coverage progress. Failed comparisons, repeated matches, and rebuilds do not
+reset the three-turn limit.
 
 #### PACK-54 — Pack consumer contract
 
