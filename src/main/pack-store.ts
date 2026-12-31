@@ -20,7 +20,8 @@ import {
   type PackChatStateV1,
 } from "../shared/pack-chat.js";
 import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
-import { captureIdentityGroupsMatch } from "../shared/pack-capture-identity.js";
+import { activeCaptureTuples, captureIdentityGroupsMatch, captureIdentitySelection } from "../shared/pack-capture-identity.js";
+import { reviewedCaptureGroupIds } from "../shared/pack-component-coverage.js";
 import {
   packHashSchema,
   packIdSchema,
@@ -917,7 +918,7 @@ export class PackStore {
     });
   }
 
-  private validateDraft(snapshot: PackWorkspaceSnapshotV1, draftPackage: PackDraftPackageV1): void {
+  private validateDraft(snapshot: PackWorkspaceSnapshotV1, draftPackage: PackDraftPackageV1, loading = false): void {
     const candidate = snapshot.candidate!;
     const manifest = draftPackage.manifest;
     const snapshotBuildMatches = snapshot.build === null
@@ -989,11 +990,17 @@ export class PackStore {
       if (manifest.productBuild.status === "captured" && manifest.productBuild.kind === "fingerprint") {
         const session = snapshot.captureSession;
         const sessionId = manifest.productBuild.sessionId;
-        if (!session || !sessionId || session.sessionId !== sessionId ||
-            !captureIdentityGroupsMatch(session, receipts.map((receipt) => receipt.groupId ?? receipt.evidenceId), this.sha256) ||
+        if (!session || !sessionId || session.sessionId !== sessionId || session.digest !== capturedProductBuild ||
             !receipts.length || receipts.some((receipt) =>
               receipt.captureIdentity?.sessionId !== sessionId || receipt.captureIdentity.digest !== capturedProductBuild)) {
           throw new Error("The Pack fingerprint does not match its capture session and reviewed references.");
+        }
+        if (!captureIdentityGroupsMatch(session, reviewedCaptureGroupIds(receipts), this.sha256)) {
+          // Older drafts hashed all active groups. Open them for revalidation, but never save that binding.
+          if (!loading || !captureIdentitySelection(session, receipts.map((item) => item.groupId ?? item.evidenceId)) ||
+              !captureIdentityGroupsMatch(session, activeCaptureTuples(session).map((item) => item.groupId), this.sha256)) {
+            throw new Error("The Pack fingerprint does not match the selected captures.");
+          }
         }
       } else if (!receipts.length || receipts.some((receipt) =>
         receipt.productBuild.trim() !== capturedProductBuild || receipt.productBuild === "Product build not recorded.")) {
@@ -1163,7 +1170,7 @@ export class PackStore {
       this.sha256,
     );
     const materialized = { manifest: result.manifest, manifestYaml: draft.manifestYaml, files };
-    this.validateDraft(snapshot, materialized);
+    this.validateDraft(snapshot, materialized, true);
     return materialized;
   }
 

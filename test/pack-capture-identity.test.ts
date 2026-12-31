@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { chromium } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 import { PackCaptureResponses } from "../src/main/pack-capture-responses.js";
 import { captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, captureIdentityTuple,
   captureIdentityReasonMessage, packCaptureSessionSchema, type PackCaptureSession } from "../src/shared/pack-capture-identity.js";
@@ -12,6 +13,54 @@ const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest(
 const tuple = (groupId: string, documentUrl: string, document: string, resources: Array<[string, string]> = []) =>
   captureIdentityTuple(groupId, { documentUrl, documentHash: hash(document),
     resources: resources.map(([url, body]) => ({ url, hash: hash(body) })) })!;
+
+function controlledObservation(
+  allowed: (url: string, main: boolean, documentUrl: string) => boolean = () => true,
+) {
+  const mainFrame = { id: "main-frame" };
+  const cdp = new EventEmitter();
+  let address = "https://example.test/start";
+  let bodyReads = 0;
+  const page = Object.assign(new EventEmitter(), {
+    context: () => ({ newCDPSession: async () => Object.assign(cdp, {
+      send: async (command: string) => {
+        if (command === "Page.getFrameTree") return { frameTree: { frame: mainFrame } };
+        return {};
+      },
+    }) }),
+    isClosed: () => false,
+    mainFrame: () => mainFrame,
+    url: () => address,
+  }) as unknown as Page & EventEmitter;
+  const observer = new PackCaptureResponses();
+  const request = (value: {
+    url: string; type?: string; main?: boolean; frame?: object; from?: object; failFrame?: boolean;
+  }) => ({
+    url: () => value.url,
+    resourceType: () => value.type ?? "document",
+    isNavigationRequest: () => value.main ?? false,
+    frame: () => {
+      if (value.failFrame) throw new Error("frame should not be read");
+      return value.frame ?? mainFrame;
+    },
+    redirectedFrom: () => value.from ?? null,
+    redirectedTo: () => null,
+  });
+  const response = (source: ReturnType<typeof request>, status: number, body: string | (() => Promise<Buffer>)) => ({
+    request: () => source,
+    status: () => status,
+    headers: () => status === 302 ? { location: "/next.js" } : {},
+    body: async () => {
+      bodyReads++;
+      return typeof body === "string" ? Buffer.from(body) : body();
+    },
+  });
+  const commit = (url = address) => {
+    address = url;
+    cdp.emit("Page.frameNavigated", { frame: { ...mainFrame, url }, type: "Navigation" });
+  };
+  return { cdp, observer, page, request, response, commit, allowed, bodyReads: () => bodyReads };
+}
 
 test("fingerprints sort canonical tuples and resources, strip private URL parts, and do not infer old evidence", () => {
   const origin = "https://example.test";
@@ -28,7 +77,16 @@ test("fingerprints sort canonical tuples and resources, strip private URL parts,
   assert.match(captureIdentityGap({ ...session, tuples: [{ ...one, documentHash: null }] })!, /navigation response/u);
   assert.match(captureIdentityGap({ ...session, tuples: [{ ...one, missingResources: true }] })!, /resource response/u);
   assert.match(captureIdentityGap({ ...session, tuples: [one, { ...one, groupId: "another", documentHash: hash("changed") }] })!, /navigation response hashes/u);
-  assert.match(captureIdentityGap({ ...session, tuples: [one, { ...one, groupId: "another", resources: [] }] })!, /resource lists/u);
+  const later = { ...one, groupId: "another", resources: one.resources.slice(1) };
+  const varied = { ...session, tuples: [one, later] };
+  const variedDigest = sha256(new TextEncoder().encode(JSON.stringify([origin, [later, one]])));
+  assert.equal(captureIdentityDigest(varied, sha256), variedDigest);
+  assert.equal(captureIdentityGroupsMatch({ ...varied, digest: variedDigest }, ["group-a"], sha256), false);
+  assert.equal(captureIdentityGroupsMatch({ ...varied, digest: variedDigest, tuples: [one, one, later] },
+    ["group-a", "another"], sha256), false);
+  assert.equal(captureIdentityGroupsMatch({ ...varied, digest: variedDigest, tuples: [one, later, {
+    ...two, missingResources: true,
+  }] }, ["group-a", "another"], sha256), true);
   assert.match(captureIdentityGap({ ...session, tuples: [one, { ...two, resources: [{ url: one.resources[0]!.url, hash: hash("changed") }] }] })!, /resource response hashes/u);
   assert.match(captureIdentityGap({ ...session, tuples: [{ ...one, resources: [
     ...one.resources, { url: one.resources[0]!.url, hash: hash("changed") },
@@ -51,7 +109,7 @@ test("fingerprints sort canonical tuples and resources, strip private URL parts,
   assert.equal(captureIdentityDigest({ ...session, tuples: [failed] }, sha256), null);
 });
 
-test("Main observes real navigation, scripts and styles, SPA history/hash routes, and missing responses", async () => {
+test("Main observes real navigation, scripts and styles, SPA history/hash routes, and redirects", async () => {
   let script = "window.loaded = true;";
   let style = "body{color:red}";
   const html = "<!doctype html><link rel='stylesheet' href='/style.css?private=1'><script src='/app.js?private=2'></script><main>test</main>";
@@ -160,8 +218,8 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
     });
     await page.waitForTimeout(100);
     const missing = await observer.bind(page)("group-four", page.url());
-    assert.equal(missing.reason, "resource-body-missing");
-    assert.equal(missing.tuple?.missingResources, true);
+    assert.equal(missing.reason, null);
+    assert.equal(missing.tuple?.missingResources, undefined);
     await page.goto(`${origin}/redirect`);
     const redirected = await observer.bind(page)("group-redirect", page.url());
     assert.equal(redirected.reason, null);
@@ -234,6 +292,141 @@ test("early observation hashes permitted cross-origin scripts without granting p
   assert.equal(await denied.observe(deniedPage, (_url, main) => main), true);
   await deniedPage.goto(origin);
   const deniedResult = await denied.bind(deniedPage)("group-denied", deniedPage.url());
-  assert.equal(deniedResult.reason, "resource-body-missing");
+  assert.equal(deniedResult.reason, null);
   assert.deepEqual(deniedResult.tuple?.resources, []);
 });
+
+test("observer reports pending headers and bodies and uses late completion on retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controlled = controlledObservation();
+  assert.equal(await controlled.observer.observe(controlled.page, controlled.allowed), true);
+  const document = controlled.request({ url: "https://example.test/start", main: true });
+  controlled.page.emit("request", document);
+  controlled.page.emit("response", controlled.response(document, 200, "<main>start</main>"));
+  controlled.commit();
+  const resource = controlled.request({ url: "https://example.test/app.js", type: "script" });
+  controlled.page.emit("request", resource);
+
+  const headers = controlled.observer.bind(controlled.page)("headers", controlled.page.url());
+  t.mock.timers.tick(captureResponseDeadlineForTest);
+  const headersResult = await headers;
+  assert.equal(headersResult.reason, "resource-pending");
+  assert.equal(headersResult.tuple?.documentHash, hash("<main>start</main>"));
+
+  let finishBody!: (value: Buffer) => void;
+  const body = new Promise<Buffer>((resolve) => { finishBody = resolve; });
+  controlled.page.emit("response", controlled.response(resource, 200, () => body));
+  const unread = controlled.observer.bind(controlled.page)("body", controlled.page.url());
+  t.mock.timers.tick(captureResponseDeadlineForTest);
+  assert.equal((await unread).reason, "resource-pending");
+
+  finishBody(Buffer.from("window.ready = true;"));
+  await Promise.resolve();
+  const recovered = await controlled.observer.bind(controlled.page)("recovered", controlled.page.url());
+  assert.equal(recovered.reason, null);
+  assert.deepEqual(recovered.tuple?.resources, [{
+    url: "https://example.test/app.js", hash: hash("window.ready = true;"),
+  }]);
+});
+
+test("observer skips denied redirect hops, child frames, and unrelated resources without body reads", async () => {
+  let denyRedirect = false;
+  const controlled = controlledObservation((url) => {
+    return !(denyRedirect && url.includes("approved=false"));
+  });
+  assert.equal(await controlled.observer.observe(controlled.page, controlled.allowed), true);
+  const document = controlled.request({ url: "https://example.test/start", main: true });
+  controlled.page.emit("request", document);
+  controlled.page.emit("response", controlled.response(document, 200, "<main>start</main>"));
+  controlled.commit();
+
+  const redirect = controlled.request({ url: "https://example.test/asset.js?approved=true", type: "script" });
+  controlled.page.emit("request", redirect);
+  controlled.page.emit("response", controlled.response(redirect, 302, "redirect"));
+  denyRedirect = true;
+  const denied = controlled.request({
+    url: "https://example.test/asset.js?approved=false", type: "script", from: redirect,
+  });
+  controlled.page.emit("request", denied);
+  controlled.page.emit("response", controlled.response(denied, 200, "denied"));
+
+  const child = controlled.request({
+    url: "https://example.test/frame.js", type: "script", frame: { id: "child-frame" },
+  });
+  controlled.page.emit("request", child);
+  controlled.page.emit("response", controlled.response(child, 200, "child"));
+  const image = controlled.request({ url: "https://example.test/image.png", type: "image", failFrame: true });
+  controlled.page.emit("request", image);
+  controlled.page.emit("response", controlled.response(image, 200, "image"));
+
+  const result = await controlled.observer.bind(controlled.page)("allowed", controlled.page.url());
+  assert.equal(result.reason, null);
+  assert.deepEqual(result.tuple?.resources, []);
+  assert.equal(controlled.bodyReads(), 1);
+
+  const returnHop = controlled.request({ url: "https://example.test/other.js?approved=false", type: "script" });
+  controlled.page.emit("request", returnHop);
+  controlled.page.emit("response", controlled.response(returnHop, 302, "denied"));
+  const final = controlled.request({ url: "https://example.test/next.js", type: "script", from: returnHop });
+  controlled.page.emit("request", final);
+  controlled.page.emit("response", controlled.response(final, 200, "approved"));
+  const returned = await controlled.observer.bind(controlled.page)("returned", controlled.page.url());
+  assert.deepEqual(returned.tuple?.resources, [{ url: final.url(), hash: hash("approved") }]);
+  assert.equal(controlled.bodyReads(), 2);
+});
+
+test("observer ignores failures before response and retains unreadable required responses", async () => {
+  const setup = async (url: string) => {
+    const controlled = controlledObservation();
+    assert.equal(await controlled.observer.observe(controlled.page, controlled.allowed), true);
+    const document = controlled.request({ url, main: true });
+    controlled.page.emit("request", document);
+    controlled.page.emit("response", controlled.response(document, 200, "<main>start</main>"));
+    controlled.commit(url);
+    return controlled;
+  };
+
+  const beforeResponse = await setup("https://example.test/before");
+  const cancelled = beforeResponse.request({ url: "https://example.test/cancelled.js", type: "script" });
+  beforeResponse.page.emit("request", cancelled);
+  beforeResponse.page.emit("requestfailed", cancelled);
+  assert.equal((await beforeResponse.observer.bind(beforeResponse.page)("cancelled", beforeResponse.page.url())).reason, null);
+
+  for (const status of [300, 301, 304]) {
+    const terminal = await setup("https://example.test/terminal");
+    const cached = terminal.request({ url: "https://example.test/cached.css", type: "stylesheet" });
+    terminal.page.emit("request", cached);
+    terminal.page.emit("response", terminal.response(cached, status, "ignored"));
+    const result = await terminal.observer.bind(terminal.page)("cached", terminal.page.url());
+    assert.equal(result.reason, "resource-body-missing");
+    assert.equal(result.tuple?.missingResources, true);
+    assert.equal(terminal.bodyReads(), 1);
+  }
+
+  const afterResponse = await setup("https://example.test/after");
+  const failed = afterResponse.request({ url: "https://example.test/failed.js", type: "script" });
+  let rejectBody!: (error: Error) => void;
+  const failedBody = new Promise<Buffer>((_resolve, reject) => { rejectBody = reject; });
+  afterResponse.page.emit("request", failed);
+  afterResponse.page.emit("response", afterResponse.response(failed, 200, () => failedBody));
+  afterResponse.page.emit("requestfailed", failed);
+  rejectBody(new Error("unreadable"));
+  const failedResult = await afterResponse.observer.bind(afterResponse.page)("failed", afterResponse.page.url());
+  assert.equal(failedResult.reason, "resource-body-missing");
+  assert.equal(failedResult.tuple?.missingResources, true);
+
+  const redirected = await setup("https://example.test/redirected");
+  const first = redirected.request({ url: "https://example.test/same.js?hop=one", type: "script" });
+  redirected.page.emit("request", first);
+  redirected.page.emit("response", redirected.response(first, 302, "redirect"));
+  const last = redirected.request({ url: "https://example.test/same.js?hop=two", type: "script", from: first });
+  redirected.page.emit("request", last);
+  redirected.page.emit("response", redirected.response(last, 200, async () => {
+    throw new Error("unreadable redirect");
+  }));
+  const redirectedResult = await redirected.observer.bind(redirected.page)("redirected", redirected.page.url());
+  assert.equal(redirectedResult.reason, "resource-body-missing");
+  assert.equal(redirectedResult.tuple?.missingResources, true);
+});
+
+const captureResponseDeadlineForTest = 5_000;

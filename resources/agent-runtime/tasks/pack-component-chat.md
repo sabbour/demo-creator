@@ -41,9 +41,12 @@ the host's default build contract without asking the author to restate it.
    For a whole-page capture, the tool pairs the viewport
    image with a bounded read of page structure and styles. For a smaller
    region, pass its `selector` or current `elementId` from `browser_snapshot`.
-   If the tool returns `captureGap`, report the reason before taking more
-   evidence. For a structure size limit, use the returned `captureTargets`
-   selectors to capture the missing required parts separately; do not retry
+   If the tool returns `captureGap`, leave the failed attempt in history.
+   Follow the next Coverage action. For a pending file, wait for the page
+   to settle before one retry. For an unreadable file, retry after a new
+   approved page load. Use the same target, state, and profile. Never ask
+   the author to clean up captures. For a structure size limit, use the
+   returned `captureTargets` selectors to capture the missing required parts separately; do not retry
    the oversized region. When the tool omits structure from its response,
    use the saved evidence and capture a child only for a missing required
    part. Request a separate narrow snapshot only when the paired structure
