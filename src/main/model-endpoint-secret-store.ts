@@ -106,7 +106,7 @@ export async function readCredentials(
   const headersRequired = "models" in connection && connection.hasCustomHeaders;
   if (connection.auth === "none" && !headersRequired) return { headers: {} };
   if (!connection.credentialRevision) {
-    throw new EndpointSecurityError("key_required", "Enter the API key again and save this connection.");
+    throw new EndpointSecurityError("key_required", "Enter an API key and save this connection.");
   }
   try {
     const slot = credentialSlot(connection);

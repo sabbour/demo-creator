@@ -3,6 +3,7 @@ import {
   type SpeechSettingsState,
 } from "../shared/narration.js";
 import { settingsRow, settingsSection } from "./settings-layout.js";
+import { settingsErrorText } from "./renderer-error-text.js";
 
 export interface NarrationSettingsPane {
   element: HTMLElement;
@@ -23,6 +24,20 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
     row("Region", region, "Use the region configured for the resource."),
     row("Voice", voice, "Use an Azure Speech voice short name."),
   );
+  const fields = new Map<HTMLInputElement, HTMLElement>();
+  for (const [control, message] of [
+    [resourceId, "Enter the full Azure Speech resource ID."],
+    [region, "Enter the Azure region."],
+    [voice, "Enter the voice short name."],
+  ] as const) {
+    const error = document.createElement("p");
+    error.id = `${control.id}-error`;
+    error.className = "field-error-text";
+    error.textContent = message;
+    error.hidden = true;
+    control.parentElement?.append(error);
+    fields.set(control, error);
+  }
 
   const account = document.createElement("p");
   account.className = "settings-row-description";
@@ -67,6 +82,28 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
   let saving = false;
   let draftDirty = false;
   let generation = 0;
+  function clearField(control: HTMLInputElement): void {
+    control.removeAttribute("aria-invalid");
+    control.removeAttribute("aria-describedby");
+    fields.get(control)!.hidden = true;
+  }
+
+  function validate(): boolean {
+    let first: HTMLInputElement | undefined;
+    for (const control of [resourceId, region, voice]) {
+      clearField(control);
+      if (control.value.trim()) continue;
+      control.setAttribute("aria-invalid", "true");
+      control.setAttribute("aria-describedby", fields.get(control)!.id);
+      fields.get(control)!.hidden = false;
+      first ??= control;
+    }
+    if (first) {
+      first.focus();
+      return false;
+    }
+    return true;
+  }
 
   function updateControls(): void {
     checkAccountButton.disabled = saving || !!requestId;
@@ -102,6 +139,7 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
   for (const control of [resourceId, region, voice]) {
     control.addEventListener("input", () => {
       draftDirty = true;
+      clearField(control);
       invalidate();
       status.textContent = checked
         ? "Selection changed. Test this selection before saving."
@@ -115,6 +153,7 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
   async function runRequest(action: "account" | "voice"): Promise<void> {
     if (requestId || saving) return;
     const checkAccount = action === "account";
+    if (!checkAccount && (!checked || !validate())) return;
     generation++;
     tested = null;
     stopSample();
@@ -129,19 +168,20 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
         renderAccount(state.checkedIdentity);
         status.textContent = state.checkedIdentity
           ? "Review the account, then select Test voice."
-          : "Select Check account again.";
+          : "Azure account check failed. Sign in with az login, then select Check account again.";
         return;
       }
-      if (!checked) throw new Error("Select Check account before testing the voice.");
+      const identity = checked;
+      if (!identity) return;
       const result = await window.demoCreator.testNarration({
         requestId: activeRequest,
-        checkedIdentity: checked,
+        checkedIdentity: identity,
         resourceId: resourceId.value,
         region: region.value,
         voice: voice.value,
       });
       if (requestId !== activeRequest) return;
-      if (!selectionMatches(result.tested) || !sameSpeechIdentity(checked, result.tested)) {
+      if (!selectionMatches(result.tested) || !sameSpeechIdentity(identity, result.tested)) {
         status.textContent = "Selection changed. Check the account and test the current selection again.";
         invalidate();
         return;
@@ -158,7 +198,9 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
         : "The saved Narration voice is ready.";
     } catch (error) {
       if (requestId !== activeRequest) return;
-      status.textContent = error instanceof Error ? error.message : "The Narration request failed.";
+      status.textContent = settingsErrorText(error, checkAccount
+        ? "Azure account check failed. Sign in with az login, then select Check account again."
+        : "The Narration voice could not be tested. Check the resource, region, and voice, then try again.");
       if (!checkAccount) await syncAfterError();
     } finally {
       if (requestId === activeRequest) {
@@ -194,7 +236,7 @@ export function createNarrationSettingsPane(): NarrationSettingsPane {
       renderAccount(state.checkedIdentity);
       status.textContent = state.ready ? "Narration voice saved." : state.reason;
     } catch (error) {
-      status.textContent = error instanceof Error ? error.message : "The Narration settings could not be saved.";
+      status.textContent = settingsErrorText(error, "The Narration settings could not be saved.");
       await syncAfterError();
     } finally {
       saving = false;

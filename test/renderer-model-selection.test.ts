@@ -1002,7 +1002,7 @@ test("endpoint form rerenders preserve the draft key and all edited fields", asy
 
 test("failed endpoint save keeps the ephemeral key for correction", async () => {
   const { api } = customEndpointApi();
-  api.save = async () => { throw new Error("The endpoint rejected the settings."); };
+  api.save = async () => { throw new Error("The endpoint could not be saved."); };
   const controller = new CustomEndpointSettingsController(api);
   controller.add();
   fillEndpoint(controller, {
@@ -1013,7 +1013,7 @@ test("failed endpoint save keeps the ephemeral key for correction", async () => 
   controller.draft!.apiKey = "draft-secret";
   assert.equal(await controller.save(), false);
   assert.equal(controller.draft!.apiKey, "draft-secret");
-  assert.equal(controller.error, "The endpoint rejected the settings.");
+  assert.equal(controller.error, "The endpoint could not be saved.");
   controller.cancel();
   assert.equal(controller.draft, null);
 });
@@ -1123,7 +1123,7 @@ test("editing a keyless custom endpoint preserves auth none on Keep", async () =
 
 test("failed custom endpoint save preserves every draft field and secret", async () => {
   const { api } = customEndpointApi();
-  api.saveEndpoint = async () => { throw new Error("Storage is unavailable."); };
+  api.saveEndpoint = async () => { throw new Error("Protected credential storage is unavailable on this device."); };
   const controller = new CustomEndpointSettingsController(api);
   controller.add();
   fillEndpoint(controller, {
@@ -1139,7 +1139,7 @@ test("failed custom endpoint save preserves every draft field and secret", async
   assert.equal(controller.draft!.name, "Draft");
   assert.equal(controller.draft!.apiKey, "draft-key");
   assert.equal(controller.draft!.customHeaders, '{"X-Tenant":"draft"}');
-  assert.equal(controller.error, "Storage is unavailable.");
+  assert.equal(controller.error, "Protected credential storage is unavailable on this device.");
 });
 
 test("draft tests return structured readiness and discard stale results after an edit", async () => {
@@ -1160,6 +1160,26 @@ test("draft tests return structured readiness and discard stale results after an
   resolve({ ok: true, ready: true, message: "Connection ready." });
   assert.equal(await testing, null);
   assert.deepEqual(controller.draft!.testResults, {});
+});
+
+test("endpoint checks hide single-line provider errors and preserve a draft edited during Save", async () => {
+  const { api } = customEndpointApi();
+  let release!: () => void;
+  api.saveEndpoint = async () => new Promise<void>(resolve => { release = resolve; });
+  api.testEndpoint = async () => ({ ok: false, ready: false, message: "provider echo fixture-secret" });
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  fillEndpoint(controller, { name: "Draft", url: "https://draft.example.com/v1", modelId: "draft-model" });
+  const modelKey = controller.draft!.models[0]!.key;
+  const result = await controller.test(modelKey);
+  assert.equal(result?.message, "The model connection could not be tested.");
+  const saving = controller.save();
+  controller.draft!.name = "Edited during Save";
+  controller.markChanged();
+  release();
+  assert.equal(await saving, false);
+  assert.equal(controller.draft?.name, "Edited during Save");
+  assert.equal(controller.error, "Settings changed. Save again to keep your edits.");
 });
 
 test("custom Decision models need no generation capability metadata", async () => {

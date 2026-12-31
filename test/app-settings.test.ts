@@ -548,7 +548,9 @@ test("unbound keys require re-entry and draft tests cannot borrow credentials ac
     const save = handlers.get(appSettingsChannels.saveCustomModelEndpoint)!;
     const probe = handlers.get(appSettingsChannels.testCustomModelEndpointModel)!;
     const selection = { endpointId: endpoint.id, modelId: "m" };
-    assert.equal((await probe({}, selection)).code, "key_required");
+    assert.deepEqual(await probe({}, selection), {
+      ok: false, code: "key_required", message: "Enter the API key again and save this connection.", field: "key",
+    });
     assert.equal(hits.length, 0);
     const draft = { keyAction: "replace", customHeadersAction: "replace", customHeaders: '{"X-Project":"fixture-value"}' };
     assert.equal((await probe({}, { ...selection, endpoint, ...draft, draftKey: "new-key" })).ok, true);
@@ -608,6 +610,7 @@ test("Browser selections persist independently, and a late Test cannot approve a
         }) };
       },
     });
+
     const endpoint = customModelEndpointSchema.parse({
       id: "browser-id", role: "decision", type: "azure", auth: "none", name: "Browser",
       baseUrl: "https://demo.openai.azure.com", models: [{
@@ -642,6 +645,89 @@ test("Browser selections persist independently, and a late Test cannot approve a
     const restarted = new AppSettingsStore(directory);
     assert.deepEqual((await restarted.getCustomModelEndpoint(endpoint.id))?.readyModelIds, ["rank"]);
     assert.deepEqual((await restarted.getModelDefaults()).defaults, { chat: "copilot-choice", browser: "browser-id/rank" });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Decision-1 rechecks saved state after a provider response so a late test cannot overwrite a newer connection", async () => {
+  const directory = await fixture();
+  try {
+    const settings = new AppSettingsStore(directory);
+    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+    const secrets = new ModelEndpointSecretStore(directory, async () => createFakeSafeStorage(true));
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const requested = new Promise<void>(resolve => { started = resolve; });
+    registerAppSettingsIpc({
+      handle: (name, handler) => { handlers.set(name, handler); }, removeHandler: name => { handlers.delete(name); },
+    }, () => undefined, settings, () => true, () => true, undefined, undefined, undefined, {
+      secretStore: secrets,
+      decisionTestClient: { testConnection: async () => {
+        started();
+        await gate;
+        return { ok: true, code: "ok", message: "Decision connection works." };
+      } },
+    });
+    const save = handlers.get(appSettingsChannels.saveDecisionConnection)!;
+    const probe = handlers.get(appSettingsChannels.testDecisionConnection)!;
+    const connection = { endpoint: "https://contoso.services.ai.azure.com", deployment: "first", auth: "apiKey" as const };
+    const saved = await save({}, { connection, apiKey: "fixture" });
+    const pending = probe({}, {});
+    await requested;
+    await save({}, { connection: { ...saved.connection, deployment: "second" } });
+    release();
+    assert.deepEqual(await pending, { ok: false, code: "endpoint_invalid", message: "Settings changed. Test again." });
+    const current = (await settings.getDecisionConnection()).connection;
+    assert.equal(current?.deployment, "second");
+    assert.equal(current?.ready, false);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Decision-1 distinguishes a first missing key from unavailable storage and raw provider failures", async () => {
+  const directory = await fixture();
+  try {
+    const settings = new AppSettingsStore(directory);
+    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+    let storage = true;
+    let providerCalls = 0;
+    let failProvider = false;
+    const secrets = new ModelEndpointSecretStore(directory, async () => createFakeSafeStorage(storage));
+    registerAppSettingsIpc({
+      handle: (name, handler) => { handlers.set(name, handler); }, removeHandler: name => { handlers.delete(name); },
+    }, () => undefined, settings, () => true, () => true, undefined, undefined, undefined, {
+      secretStore: secrets,
+      decisionTestClient: {
+        testConnection: async () => {
+          providerCalls++;
+          if (failProvider) throw new Error("provider echo fixture-secret");
+          return { ok: true, code: "ok", message: "Decision connection works." };
+        },
+      },
+    });
+    const connection = { endpoint: "https://contoso.services.ai.azure.com", deployment: "Decision-1", auth: "apiKey" as const };
+    const probe = handlers.get(appSettingsChannels.testDecisionConnection)!;
+    assert.deepEqual(await probe({}, { connection }), {
+      ok: false, code: "key_required", message: "Enter an API key to test this connection.", field: "key",
+    });
+    assert.equal(providerCalls, 0);
+    await settings.saveDecisionConnection(connection);
+    storage = false;
+    assert.deepEqual(await probe({}, {}), {
+      ok: false, code: "store_unavailable", message: "Protected credential storage is unavailable on this device.",
+    });
+    await settings.removeDecisionConnection();
+    storage = false;
+    assert.equal((await probe({}, { connection, draftKey: "fixture" })).code, "ok");
+    failProvider = true;
+    assert.deepEqual(await probe({}, { connection, draftKey: "fixture" }), {
+      ok: false, code: "provider_unavailable", message: "The connection could not be tested. Try again.",
+    });
+    storage = true;
+    await handlers.get(appSettingsChannels.saveDecisionConnection)!({}, { connection, apiKey: "fixture" });
+    storage = false;
+    assert.deepEqual(await probe({}, {}), {
+      ok: false, code: "store_unavailable", message: "Protected credential storage is unavailable on this device.",
+    });
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

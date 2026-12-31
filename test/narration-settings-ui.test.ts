@@ -158,9 +158,19 @@ test("Narration keeps the checked account, draft and sample together across refr
     assert.equal(await testVoice.isEnabled(), true);
     assert.match(await page.locator("#host").innerText(), /checked@example\.com.*Principal: current/);
     assert.equal((await counters()).tests, 0);
+    await page.locator("#settings-narration-resource").fill("");
+    await page.locator("#settings-narration-region").fill("");
+    await page.locator("#settings-narration-voice").fill("");
+    await testVoice.click();
+    assert.equal((await counters()).tests, 0);
+    assert.equal(await page.locator("#settings-narration-resource").getAttribute("aria-invalid"), "true");
+    assert.equal(await page.locator("#settings-narration-region").getAttribute("aria-invalid"), "true");
+    assert.equal(await page.locator("#settings-narration-voice").getAttribute("aria-invalid"), "true");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "settings-narration-resource");
     await page.locator("#settings-narration-resource").fill("/resource/one");
     await page.locator("#settings-narration-region").fill("westus");
     await page.locator("#settings-narration-voice").fill("en-US-OtherNeural");
+    assert.equal(await page.locator("#settings-narration-resource").getAttribute("aria-invalid"), null);
     await refresh();
     assert.equal(await page.locator("#settings-narration-voice").inputValue(), "en-US-OtherNeural");
     await page.locator("#settings-narration-test").click();
@@ -229,6 +239,19 @@ test("Narration keeps the checked account, draft and sample together across refr
     assert.equal(await save.isDisabled(), true);
     assert.equal(await page.locator("#settings-narration-play").isHidden(), true);
     assert.equal((await counters()).saveCalls, 2);
+    await page.evaluate(() => {
+      (globalThis as any).demoCreator.testNarration = async () => { throw new Error("provider echo fixture-secret"); };
+    });
+    await testVoice.click();
+    assert.doesNotMatch(await page.locator(".settings-status").textContent() ?? "", /provider echo|fixture-secret/);
+    assert.match(await page.locator(".settings-status").textContent() ?? "", /could not be tested/);
+    await page.evaluate(() => {
+      (globalThis as any).demoCreator.testNarration = async () => {
+        throw new Error("Azure Speech is still stopping. Wait and try again. If it does not stop, restart Demo Creator.");
+      };
+    });
+    await testVoice.click();
+    assert.match(await page.locator(".settings-status").textContent() ?? "", /still stopping.*restart Demo Creator/);
   } finally {
     await browser.close();
   }

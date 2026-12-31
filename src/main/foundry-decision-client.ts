@@ -164,10 +164,10 @@ function responseError(status: number): FoundryDecisionClientError {
     return new FoundryDecisionClientError("Authentication was rejected. Check the API key.", "auth_rejected");
   }
   if (status === 404) {
-    return new FoundryDecisionClientError("The deployment was not found.", "deployment_unknown");
+    return new FoundryDecisionClientError("The deployment was not found. Check the endpoint and deployment name.", "deployment_unknown");
   }
   if (status === 429) {
-    return new FoundryDecisionClientError("The Decision service is rate limited.", "rate_limited");
+    return new FoundryDecisionClientError("The Decision service is rate limited. Try again later.", "rate_limited");
   }
   if (status === 422) {
     const hint = "Check the deployment name and question format.";

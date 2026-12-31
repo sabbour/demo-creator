@@ -215,7 +215,7 @@ export class SpeechNarrationService implements SpeechService {
   async save(testRevision: string, signal = new AbortController().signal): Promise<SpeechSettingsState> {
     const tested = this.tested;
     if (!tested || tested.testRevision !== testRevision) {
-      throw new Error("The Narration selection changed or was not tested. Test it again before saving.");
+      throw new Error("Test the current Narration selection before saving.");
     }
     await this.withTimeout(
       child => this.provider.assertIdentity(tested.configuration, child),
@@ -224,7 +224,7 @@ export class SpeechNarrationService implements SpeechService {
     throwIfAborted(signal);
     if (tested.generation !== this.testGeneration ||
         this.tested?.testRevision !== tested.testRevision) {
-      throw new Error("The Narration selection changed or was not tested. Test it again before saving.");
+      throw new Error("Test the current Narration selection before saving.");
     }
     await this.store.setSpeechConfiguration(tested.configuration);
     if (tested.generation === this.testGeneration) {

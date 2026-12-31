@@ -84,8 +84,13 @@ function modelIdentity({ label: _label, ...model }: CustomModelEntry) {
 
 function testError(error: unknown): ConnectionTestResult {
   return error instanceof EndpointSecurityError
-    ? { ok: false, code: error.code, message: error.message }
-    : { ok: false, code: "store_unavailable", message: "Could not save the connection status. Check storage access." };
+    ? { ok: false, code: error.code, message: error.message,
+        ...(error.code === "key_required" ? { field: "key" } :
+          error.code === "auth_rejected" ? { field: "key" } :
+          error.code === "endpoint_invalid" && error.message.startsWith("Endpoint ") ? { field: "endpoint" } :
+          error.code === "forbidden_destination" ? { field: "endpoint" } :
+          error.code === "deployment_unknown" ? { field: "deployment" } : {}) }
+    : { ok: false, code: "provider_unavailable", message: "The connection could not be tested. Try again." };
 }
 
 export function registerAppSettingsIpc(
@@ -142,7 +147,9 @@ export function registerAppSettingsIpc(
     if (!store) return unavailableKeyStatus();
     if (!connection.credentialRevision) {
       const status = await store.getKeyStatus(credentialSlot(connection));
-      return { ...status, configured: false, error: status.configured ? "Enter the API key again." : status.error };
+      return { ...status, configured: false, error: status.configured
+        ? "Enter the API key again and save this connection."
+        : status.error };
     }
     try {
       const credentials = await readCredentials(store, connection);
@@ -238,6 +245,14 @@ export function registerAppSettingsIpc(
       () => previous ? settings.saveDecisionConnection(previous, extraAllowedHosts, invalidateHosted)
         : settings.removeDecisionConnection(invalidateHosted));
     return decisionConnectionStateSchema.parse({ connection: next, keyStatus: await keyStatus(next), storageError: null });
+  }
+  async function missingKey(previous: ProviderConnection | null): Promise<EndpointSecurityError> {
+    if (previous && previous.auth === "apiKey") {
+      const status = await keyStatus(previous);
+      if (!status.available) return new EndpointSecurityError("store_unavailable", status.error ?? safeStorageUnavailableMessage);
+      if (status.error) return new EndpointSecurityError("key_required", status.error);
+    }
+    return new EndpointSecurityError("key_required", "Enter an API key to test this connection.");
   }
   function invalidateHosted() {
     discardDrafts(hostedId);
@@ -434,11 +449,11 @@ export function registerAppSettingsIpc(
         const model = endpoint.models.find(item => item.id === payload.modelId);
         if (!model) throw new EndpointSecurityError("deployment_unknown", "Choose a model on this endpoint.");
         const draft = await prepare(endpoint, previous, { ...payload, apiKey: payload.draftKey });
-        if (draft.next.auth === "apiKey" && !draft.credentials.apiKey) {
-          throw new EndpointSecurityError("key_required", "Enter the API key again.");
-        }
         latest.set(id, token);
         passed.delete(id);
+        if (draft.next.auth === "apiKey" && !draft.credentials.apiKey) {
+          throw await missingKey(previous);
+        }
         return { ...draft, model };
       });
       let result: ConnectionTestResult = { ok: true, code: "ok", message: "Model connection works." };
@@ -458,7 +473,11 @@ export function registerAppSettingsIpc(
           const ready = new Set(saved.readyModelIds);
           if (result.ok) ready.add(model.id);
           else ready.delete(model.id);
-          await settings.saveCustomModelEndpoint({ ...saved, readyModelIds: [...ready] }, extraAllowedHosts);
+          try {
+            await settings.saveCustomModelEndpoint({ ...saved, readyModelIds: [...ready] }, extraAllowedHosts);
+          } catch {
+            throw new EndpointSecurityError("store_unavailable", "Could not save the connection status. Check storage access.");
+          }
           if (!result.ok && saved.role === "decision") modelOptions.onDecisionConfigChanged?.(saved.id);
         } else if (result.ok) {
           passed.set(id, testIdentity(next, credentials, model));
@@ -533,19 +552,22 @@ export function registerAppSettingsIpc(
     const id = `${hostedId}/`;
     const token = Symbol();
     try {
-      const { next, credentials, unchanged } = await serialize(async () => {
+      const { next, apiKey, credentials, unchanged } = await serialize(async () => {
         const previous = (await settings.getDecisionConnection()).connection;
         const connection = payload.connection ?? structuredClone(previous);
         if (!connection) throw new EndpointSecurityError("endpoint_invalid", "Configure a Foundry Decision-1 endpoint and deployment first.");
         const draft = await prepare(connection, previous, { apiKey: payload.draftKey });
         latest.set(id, token);
         passed.delete(id);
-        return draft;
+        const apiKey = draft.credentials.apiKey;
+        if (!apiKey) throw await missingKey(previous);
+        return { ...draft, apiKey };
       });
-      if (!credentials.apiKey) throw new EndpointSecurityError("key_required", "Enter the API key again.");
       const result = await decisionClient.testConnection({
-        endpoint: next.endpoint, deployment: next.deployment, apiKey: credentials.apiKey,
+        endpoint: next.endpoint, deployment: next.deployment, apiKey,
       });
+      if (result.code === "auth_rejected" || result.code === "key_required") result.field = "key";
+      else if (result.code === "deployment_unknown") result.field = "deployment";
       return await serialize(async () => {
         if (latest.get(id) !== token) return { ok: false, code: "endpoint_invalid", message: "Settings changed. Test again." };
         latest.delete(id);
@@ -554,7 +576,11 @@ export function registerAppSettingsIpc(
           saved.credentialRevision === next.credentialRevision &&
           saved.deployment === next.deployment;
         if (exact) {
-          await settings.saveDecisionConnection({ ...saved, ready: result.ok }, extraAllowedHosts);
+          try {
+            await settings.saveDecisionConnection({ ...saved, ready: result.ok }, extraAllowedHosts);
+          } catch {
+            throw new EndpointSecurityError("store_unavailable", "Could not save the connection status. Check storage access.");
+          }
           if (!result.ok) modelOptions.onDecisionConfigChanged?.(hostedId);
         } else if (result.ok) {
           passed.set(id, testIdentity(next, credentials));
