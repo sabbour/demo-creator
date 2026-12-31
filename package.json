@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "node scripts\\build.mjs",
+    "build:release": "node scripts\\build.mjs --release",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-test-module-mocks --import tsx --test test\\*.test.ts",
     "test:voice-supervisor": "node --import tsx scripts\\test-voice-process-supervisor.mjs",
@@ -16,7 +17,11 @@
     "test:workspace-picker": "npm run build && node test\\workspace-picker-electron.mjs",
     "smoke:electron": "npm run build && node scripts\\electron-smoke.mjs",
     "start": "electron .",
-    "package:win": "npm run build && electron-builder --win dir"
+    "package:win": "npm run build && electron-builder --win dir",
+    "package:win:release": "npm run build:release && node scripts\\package-windows-release.mjs",
+    "test:release": "node --import tsx --test test\\windows-release.test.mjs",
+    "test:release-network": "node node_modules\\electron\\install.js && node scripts\\windows-release\\network-test.mjs",
+    "verify:release": "node scripts\\windows-release\\verify.mjs"
   },
   "dependencies": {
     "@fluentui/react-components": "9.75.1",

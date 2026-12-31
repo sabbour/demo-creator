@@ -3208,6 +3208,13 @@ The following failure rules apply only to later pipeline stages:
 
 ## Acceptance and validation
 
+### Windows release setup (Planned)
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Release and local packages keep distinct layouts. | Inspect both outputs. Verify the release omits the Copilot runtime and both Windows ML payloads, and local `package:win` keeps its existing layout. | Planned |
+| Setup requires consent and verifies downloads before launch. | On clean Windows x64 without npm, Node.js, or Python, decline and verify no download. Accept and verify both vendor downloads, the seven installed file hashes, and app launch. In separate runs, corrupt each archive or a required file, or block setup by policy. Verify setup reports the failure and does not launch the app. | Planned |
+
 ### Written-cue generation (Planned)
 
 | Criterion | How to verify | State or evidence |
@@ -3409,6 +3416,18 @@ The following criteria remain planned for later milestones:
 | The total-time meter matches the preflight runtime within one frame (20 ms at 50 fps). | UI test against a preflight report. | Planned |
 
 ## Rollout and compatibility
+
+**Windows release dependency setup.** Before downloading missing or invalid
+dependencies, setup shows the vendor terms and requires explicit acceptance
+and download consent. Setup downloads the GitHub Copilot `1.0.124-3`
+prerelease asset from GitHub and the `foundry-local-sdk` `2.2.1` archive
+from the official npm registry. It checks the Copilot archive's pinned
+SHA-256 and the Foundry archive's lockfile SHA-512 before extraction. It
+checks each of the six Copilot files and the one x64 Windows ML DLL against
+its exact SHA-256 in the [release manifest](../../scripts/windows-release/manifest.json)
+before installing those files. Setup uses Electron's bundled Node runtime and
+Windows `tar.exe`; it requires no installed npm, Node.js, or Python and does
+not change Windows policy. The normal local package keeps its bundled runtime.
 
 **Retained-image interaction revision — Proposed.** Deliver the shared viewer,
 compact markup controls, and Add/Remove from Chat with CHAT-54's composer tiles.

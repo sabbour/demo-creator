@@ -49,7 +49,7 @@ export function verifyRuntimeDirectory(dir, expectedFiles = PINNED_RUNTIME_FILES
   }
 }
 
-export async function prepareVendoredCopilotSdk() {
+export async function prepareVendoredCopilotSdk({ release = false } = {}) {
   const tscResult = spawnSync(
     process.execPath,
     [resolve(root, "node_modules", "typescript", "bin", "tsc"), "-p", join(sdkRoot, "tsconfig.json")],
@@ -82,7 +82,7 @@ export async function prepareVendoredCopilotSdk() {
   mkdirSync(cjsRoot, { recursive: true });
   writeFileSync(join(cjsRoot, "package.json"), JSON.stringify({ type: "commonjs" }, null, 2) + "\n");
 
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && !release) {
     ensureWin32Runtime();
   }
 }
