@@ -12,6 +12,19 @@ const moduleMock = mock as unknown as {
 };
 const saveDialog = { showSaveDialog: async (_options?: unknown): Promise<{ canceled: boolean; filePath?: string }> =>
   ({ canceled: true }) };
+const fileSystem = {
+  lstat: async (_path: string): Promise<never> => {
+    throw Object.assign(new Error("not found"), { code: "ENOENT" });
+  },
+};
+moduleMock.module("node:fs/promises", {
+  exports: {
+    link: async () => {},
+    lstat: (path: string) => fileSystem.lstat(path),
+    rm: async () => {},
+    writeFile: async () => {},
+  },
+});
 moduleMock.module("electron", {
   exports: {
     dialog: saveDialog,
@@ -207,6 +220,30 @@ test("cancel releases immediately and a late picker cannot clear a newer reserva
   assert.throws(() => service.reserve(9), /Another video export/u);
   await service.cancel(retry, 8);
   assert.deepEqual(closes, ["close"]);
+});
+
+test("cancel during destination validation cannot commit a job", async () => {
+  const { service } = await serviceHarness();
+  const validation = deferred<void>();
+  const entered = deferred<void>();
+  fileSystem.lstat = async () => {
+    entered.resolve();
+    await validation.promise;
+    throw Object.assign(new Error("not found"), { code: "ENOENT" });
+  };
+  saveDialog.showSaveDialog = async () => ({ canceled: false, filePath: "C:\\export\\late.mp4" });
+  const id = service.reserve(6);
+  const start = service.start({ reservationId: id, editionId: "demo", version: "version", mode: "silent" }, 6);
+  await entered.promise;
+  await service.cancel(id, 6);
+  const retry = service.reserve(7);
+  validation.resolve();
+  await assert.rejects(start, /cancelled/u);
+  assert.throws(() => service.reserve(8), /Another video export/u);
+  await service.cancel(retry, 7);
+  fileSystem.lstat = async () => {
+    throw Object.assign(new Error("not found"), { code: "ENOENT" });
+  };
 });
 
 test("failed picker and preflight release the reservation", async () => {
