@@ -94,7 +94,7 @@ function createHarness(
     PackCreatorWorkspaceOptions,
     "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "rediscoverIconInventory" |
     "builder" | "applyCaptureProfile" | "promotePackScope" |
-    "withComponentState" | "observeComponentOpenState" | "captureElementBox" |
+    "withComponentState" | "observeComponentOpenState" | "captureElementBox" | "captureTargetState" |
     "capturePairedComponentStructure" | "previewHost" | "consumerCheckAdapter"
   >>,
   acceptedLibrary?: {
@@ -8479,6 +8479,53 @@ test("browser capture with an existing candidate binds a new same-origin referen
   );
 });
 
+test("pack_capture_evidence skips identical target failures before profile work and allows a changed target", async (t) => {
+  const dir = await makeTestDirectory();
+  t.after(() => dir.cleanup());
+  const browserId = randomUUID();
+  let targetState = "missing";
+  let profiles = 0;
+  let boxes = 0;
+  let captures = 0;
+  const harness = createHarness(async () => null, true, async () => {
+    captures++;
+    const png = Uint8Array.from(encodeRgbaPng(20, 20, Buffer.alloc(20 * 20 * 4)));
+    return { ...makeBrowserCapture(browserId, png), pixelWidth: 20, pixelHeight: 20 };
+  }, dir.path, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    () => browserId, {
+      captureTargetState: async () => targetState,
+      applyCaptureProfile: async () => { profiles++; return async () => {}; },
+      captureElementBox: async () => {
+        boxes++;
+        if (targetState === "missing") {
+          throw new Error("The component selector must match exactly one visible region (matched 0 elements).");
+        }
+        return { x: 0, y: 0, width: 1000, height: 700 };
+      },
+    });
+  t.after(() => harness.destroy());
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(created.workspaceId, "source-main", "https://example.test/");
+  const canvas = harness.service.canvasTools(harness.window).find((item) => item.name === "canvas_invoke_action")!;
+  await canvas.handler!({ action: "set-coverage-plan", expectedRevision: created.revision, input: {
+    plan: { schemaVersion: 1, pages: {}, components: [] },
+  } }, { sessionId: "s", toolCallId: "plan", toolName: "canvas_invoke_action", arguments: {} });
+  const tool = harness.service.componentEvidenceTools(harness.window)[0]!;
+  const call = (selector = "#region") => tool.handler!({
+    surfaceId: "overview", selector,
+  }, { sessionId: "s", toolCallId: "capture", toolName: "pack_capture_evidence", arguments: {} }) as Promise<{
+    resultType?: string; textResultForLlm?: string;
+  } | string>;
+  assert.equal((await call() as { resultType: string }).resultType, "failure");
+  assert.equal((await call() as { resultType: string }).resultType, "failure");
+  assert.deepEqual([profiles, boxes, captures], [1, 1, 0]);
+  targetState = "visible";
+  const result = await call();
+  assert.equal(typeof result, "string", JSON.stringify(result));
+  assert.deepEqual([profiles, boxes, captures], [2, 2, 1]);
+  assert.ok(JSON.parse(result as string).evidenceId);
+});
+
 test("pack_capture_evidence keeps a run active when same-origin capture saves a new reference", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   const modelStarted = deferred<void>();
@@ -8970,7 +9017,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   const unknownSurface = await tool.handler!({ ...captureInput, surfaceId: "top-bar" },
     { ...captureCall, toolCallId: "capture-unknown-surface" });
   assert.match(JSON.stringify(unknownSurface),
-    /\\"top-bar\\" is not a surface, component, or page pattern of this Pack\. Surfaces: overview\. Components with a surface: [^.]+\. Page patterns: [^.]+\. For an unlinked or planned component, pass one listed surface ID now and then link that surface through the component targets\./u,
+    /\\"top-bar\\" is not a surface, component, or page pattern of this Pack\. Surfaces: overview\. Components with a surface: [^.]+\. Page patterns: [^.]+\. For an unlinked or planned component or page pattern, pass one listed surface ID as surfaceId and this ID as targetId\./u,
     "the error names the surfaces, components, and page patterns that a capture can use");
   viewEvents.length = 0;
   await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover", selector: "#overview" },
@@ -13680,8 +13727,9 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   const regionless = JSON.parse(regionlessRaw as string);
   assert.ok(regionless.evidenceId);
   assert.equal(regionless.structure.status, "gap");
-  assert.match(regionless.structure.gap, /selector or a current elementId/u);
+  assert.match(regionless.structure.gap, /changed/u);
   assert.equal(regionless.structure.evidenceId, regionless.evidenceId);
+  assert.ok(pairedTargets.some((target) => target.selector === "body"));
 
   // When open signal IS observed, stateId is linked and counted toward coverage.
   observedSignal = true;
@@ -13702,9 +13750,10 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
     { selector: "#search-region" },
     { selector: "#no-longer-current" },
     { selector: "#search-region" },
+    { selector: "body" },
     { selector: "#search-region" },
   ]);
-  assert.equal(pairedCaptureOperations, 4);
+  assert.equal(pairedCaptureOperations, 5);
 });
 
 test("queued workspace write keeps original request binding across Stop and a new request reusing the same toolCallId", async (t) => {

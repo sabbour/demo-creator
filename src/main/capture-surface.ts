@@ -43,8 +43,30 @@ export function resolveCaptureSurface(snapshot: PackWorkspaceSnapshotV1, id: str
     `Surfaces: ${list(surfaces)}. ` +
     `Components with a surface: ${list(components.filter((item) => firstSurface(item.targets)).map((item) => item.componentId))}. ` +
     `Page patterns: ${list([...patterns.map((item) => item.patternId), ...plannedPatterns])}. ` +
-    "For an unlinked or planned component, pass one listed surface ID now and then link that surface through the component targets.",
+    "For an unlinked or planned component or page pattern, pass one listed surface ID as surfaceId and this ID as targetId.",
   );
+}
+
+export function resolveCaptureTarget(snapshot: PackWorkspaceSnapshotV1, surfaceId: string, targetId: string): string {
+  const surfaces = snapshot.brief.surfaces.map((surface) => surface.surfaceId);
+  if (!surfaces.includes(surfaceId)) throw new Error(
+    `"${surfaceId}" is not a surface of this Pack. Use one listed surface ID as surfaceId: ${surfaces.join(", ") || "none"}.`,
+  );
+  if (targetId === surfaceId) return surfaceId;
+  const known = snapshot.candidate?.output.components.some((item) => item.componentId === targetId) ||
+    readPatterns(snapshot).some((item) => item.patternId === targetId) ||
+    snapshot.coveragePlan?.components.some((item) => item.componentId === targetId) ||
+    Object.values(snapshot.coveragePlan?.pages ?? {}).some((page) =>
+      page?.status === "planned" && page.patternIds.includes(targetId));
+  if (!known) {
+    throw new Error(`"${targetId}" is not a component or page pattern of this Pack. Use a listed target ID or omit targetId.`);
+  }
+  let linked: string | undefined;
+  try { linked = resolveCaptureSurface(snapshot, targetId); } catch { /* An unlinked planned target is valid below. */ }
+  if (linked && linked !== surfaceId) {
+    throw new Error(`The capture target "${targetId}" is linked to "${linked}", not "${surfaceId}".`);
+  }
+  return surfaceId;
 }
 
 function readPatterns(snapshot: PackWorkspaceSnapshotV1) {

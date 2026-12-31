@@ -23,6 +23,7 @@ import {
 import { currentCaptureSignal, trackCaptureDrain, throwIfCaptureStopped } from "./pack-capture-coordinator.js";
 import { packFidelityPolicyDefaultsV1, packFidelityPolicyVersionV1 } from "../shared/pack-usability.js";
 import { sanitizeSiteBuildId } from "../shared/packs.js";
+import { CaptureTargetFailures } from "./capture-target-failures.js";
 
 export const componentCaptureToolNames = [
   "browser_component_styles",
@@ -120,6 +121,15 @@ function resolveCaptureScopeBounded(
 
 function locatorCountBounded(locator: Locator): Promise<number> {
   return boundedCaptureOperation(locator.count(), captureReadTimeoutMs, "component selector count");
+}
+
+async function visibleCaptureTarget(locator: Locator, count: number): Promise<void> {
+  if (count !== 1) throw new Error(count === 0
+    ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
+    : `The component selector must match exactly one visible region (matched ${count} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
+  if (typeof locator.isVisible === "function" && !await locator.isVisible()) {
+    throw new Error("The component selector matches a hidden element. Choose one visible region from browser_snapshot.");
+  }
 }
 
 async function waitForBodyLoad(scope: CaptureScope, selector: string): Promise<void> {
@@ -389,11 +399,13 @@ export interface ComponentCaptureObservation {
   };
   scopeKey: string;
   selector?: string;
+  frame?: string | undefined;
   viewport: { width: number; height: number; scale: number };
 }
 
 export interface PairedComponentStructure {
   status: "paired" | "gap";
+  targetChanged?: boolean;
   observation?: {
     browserId: string;
     tabId: string;
@@ -417,7 +429,7 @@ export async function readSiteBuildId(page: Page): Promise<string | null> {
 
 export async function capturePairedComponentSnapshot<T>(input: {
   page: Page;
-  target: { selector?: string; elementId?: string };
+  target: { selector?: string; elementId?: string; frame?: string };
   observe: NonNullable<ComponentCaptureToolOptions["captureObservation"]>;
   capture: () => Promise<T>;
   frameOptions?: CaptureFrameOptions;
@@ -435,7 +447,9 @@ export async function capturePairedComponentSnapshot<T>(input: {
     beforeBuildId = await read(() => readSiteBuildId(input.page));
     const selector = before?.selector ?? input.target.selector;
     if (!selector) throw new Error("The selected browser region is no longer available.");
-    raw = await read(() => captureComponentSnapshot(input.page, selector, "component", input.frameOptions, true));
+    raw = await read(() => captureComponentSnapshot(input.page, selector, "component", {
+      ...input.frameOptions, ...(before?.frame ? { frame: before.frame } : {}),
+    }, true));
   } catch (error) {
     readGap = error instanceof Error ? error.message : String(error);
   }
@@ -458,6 +472,8 @@ export async function capturePairedComponentSnapshot<T>(input: {
       capture,
       structure: {
         status: "gap",
+        ...(before && (!after || !sameObservation(before, after) || beforeBuildId !== afterBuildId)
+          ? { targetChanged: true } : {}),
         gap: readGap ?? "The selected browser region changed between the structural read and image capture.",
       },
     };
@@ -508,6 +524,7 @@ const componentCaptureResultCaches = new WeakMap<Page, {
   byKey: Map<string, CachedComponentCaptureResult>;
   byId: Map<string, CachedComponentCaptureResult>;
   pending: Map<string, Promise<string>>;
+  failures: CaptureTargetFailures;
 }>();
 
 interface ComponentCaptureToolDefinitionBase {
@@ -554,8 +571,9 @@ export function componentCaptureToolDefinitions(
       "Prefer an elementId from browser_snapshot. Do not pass locator code or options such as exact=true. " +
       "For a mode: \"layout\" page read, pass \"body\".",
   };
-  const frameOptions = (args: Record<string, unknown>): CaptureFrameOptions => ({
-    ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
+  const frameOptions = (args: Record<string, unknown>, observedFrame?: string): CaptureFrameOptions => ({
+    ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } :
+      observedFrame ? { frame: observedFrame } : {}),
     ...(options.isFrameAllowed ? { isFrameAllowed: options.isFrameAllowed } : {}),
   });
   const target = (args: Record<string, unknown>) => {
@@ -575,7 +593,7 @@ export function componentCaptureToolDefinitions(
     args: Record<string, unknown>,
     readType: ComponentCaptureReadType,
     readOptions: Record<string, unknown>,
-    capture: (selector: string) => Promise<string>,
+    capture: (selector: string, frame?: string) => Promise<string>,
     compact: (result: string) => string = (result) => result,
   ): Promise<string> => {
     const resultId = typeof args.resultId === "string"
@@ -608,8 +626,8 @@ export function componentCaptureToolDefinitions(
       },
       required: [],
       run: async (page, args) => directRead(
-        page, args, "styles", {}, (selector) =>
-          captureComponentStyles(page, selector, frameOptions(args)), compactComponentCaptureResult,
+        page, args, "styles", {}, (selector, frame) =>
+          captureComponentStyles(page, selector, frameOptions(args, frame)), compactComponentCaptureResult,
       ),
     },
     {
@@ -624,8 +642,8 @@ export function componentCaptureToolDefinitions(
       },
       required: [],
       run: async (page, args) => directRead(
-        page, args, "fonts", {}, (selector) =>
-          captureComponentFonts(page, selector, frameOptions(args)), compactComponentCaptureResult,
+        page, args, "fonts", {}, (selector, frame) =>
+          captureComponentFonts(page, selector, frameOptions(args, frame)), compactComponentCaptureResult,
       ),
     },
     {
@@ -643,11 +661,11 @@ export function componentCaptureToolDefinitions(
       required: [],
       run: async (page, args) => directRead(
         page, args, "snapshot", { mode: args.mode === "layout" ? "layout" : "component" },
-        (selector) => captureComponentSnapshot(
+        (selector, frame) => captureComponentSnapshot(
           page,
           selector,
           args.mode === "layout" ? "layout" : "component",
-          frameOptions(args),
+          frameOptions(args, frame),
         ),
         compactComponentCaptureResult,
       ),
@@ -666,14 +684,14 @@ export function componentCaptureToolDefinitions(
       required: ["state"],
       run: async (page, args, invocation) => directRead(
         page, args, "state", { state: args.state, actionSelector: args.actionSelector ?? null },
-        (selector) => captureComponentState(
+        (selector, frame) => captureComponentState(
           page,
           selector,
           args.state as "hover" | "focus" | "open",
           typeof args.actionSelector === "string"
             ? requireText(args.actionSelector, "actionSelector")
             : undefined,
-          frameOptions(args),
+          frameOptions(args, frame),
           undefined,
           options.componentStateGate?.(invocation, page),
         ),
@@ -694,14 +712,14 @@ export function componentCaptureToolDefinitions(
       required: ["widths"],
       run: async (page, args) => directRead(
         page, args, "breakpoints", { widths: Array.isArray(args.widths) ? args.widths : [] },
-        (selector) => captureComponentBreakpoints(
+        (selector, frame) => captureComponentBreakpoints(
           page,
           selector,
           Array.isArray(args.widths) ? args.widths : [],
           {
             ...(options.restoreViewport ? { restoreViewport: options.restoreViewport } : {}),
             expectedViewport: options.expectedViewport?.() ?? null,
-            ...frameOptions(args),
+            ...frameOptions(args, frame),
           },
         ),
         compactComponentCaptureResult,
@@ -725,11 +743,11 @@ export function componentCaptureToolDefinitions(
       required: [],
       run: async (page, args) => directRead(
         page, args, "css", { state: typeof args.state === "string" ? args.state : null },
-        (selector) => inspectComponentCss(
+        (selector, frame) => inspectComponentCss(
           page,
           selector,
           typeof args.state === "string" ? args.state as CssInspectState : undefined,
-          frameOptions(args),
+          frameOptions(args, frame),
         ),
         compactComponentCssResult,
       ),
@@ -782,7 +800,7 @@ export async function captureReusedComponentRead(input: {
   target?: { selector?: string; elementId?: string; frame?: string };
   options: Record<string, unknown>;
   resultId?: string;
-  capture: (selector: string) => Promise<string>;
+  capture: (selector: string, frame?: string) => Promise<string>;
   compact: (result: string) => string;
   detail?: boolean;
   observe?: ComponentCaptureToolOptions["captureObservation"];
@@ -791,6 +809,7 @@ export async function captureReusedComponentRead(input: {
     byKey: new Map<string, CachedComponentCaptureResult>(),
     byId: new Map<string, CachedComponentCaptureResult>(),
     pending: new Map<string, Promise<string>>(),
+    failures: new CaptureTargetFailures(),
   };
   componentCaptureResultCaches.set(input.page, state);
 
@@ -819,9 +838,13 @@ export async function captureReusedComponentRead(input: {
     const resolved = input.observe
       ? await input.observe(input.page, requestedTarget)
       : undefined;
-    return input.detail
-      ? await input.capture(resolved?.selector ?? selector)
-      : input.compact(await input.capture(resolved?.selector ?? selector));
+    const capture = () => input.capture(resolved?.selector ?? selector, requestedTarget.frame);
+    const value = await state.failures.run(
+      JSON.stringify([input.readType, requestedTarget, input.options]),
+      () => JSON.stringify(resolved?.snapshot ?? null),
+      capture,
+    );
+    return input.detail ? value : input.compact(value);
   }
   let before: ComponentCaptureObservation;
   try {
@@ -864,13 +887,17 @@ export async function captureReusedComponentRead(input: {
     throw new Error("The captured browser result is stale. Run the read again.");
   }
   if (input.readType === "state") {
-    const raw = await input.capture(selector);
+    const raw = await input.capture(selector, before.frame);
     return input.compact(raw);
   }
   const pending = state.pending.get(key);
   if (pending) return pending;
   const operation = (async () => {
-    const raw = await input.capture(selector);
+    const raw = await state.failures.run(
+      JSON.stringify([input.readType, requestedTarget, keyOptions, before.scopeKey]),
+      () => JSON.stringify([before.snapshot, before.viewport]),
+      () => input.capture(selector, before.frame),
+    );
     const after = await input.observe!(input.page, requestedTarget);
     if (!sameObservation(before, after)) {
       throw new Error("The page changed while the component was captured.");
@@ -1029,11 +1056,7 @@ export async function captureComponentStyles(
   const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
   const target = scope.locator;
   const matchCount = await locatorCountBounded(target);
-  if (matchCount !== 1) {
-    throw new Error(matchCount === 0
-      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
-      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
-  }
+  await visibleCaptureTarget(target, matchCount);
   const result = await boundedCaptureOperation(target.evaluate((root, input) => {
     const nodes = [root, ...Array.from(root.querySelectorAll("*"))].filter((element) => {
       const style = getComputedStyle(element);
@@ -1110,11 +1133,7 @@ export async function captureComponentFonts(
   const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
   const target = scope.locator;
   const matchCount = await locatorCountBounded(target);
-  if (matchCount !== 1) {
-    throw new Error(matchCount === 0
-      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
-      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
-  }
+  await visibleCaptureTarget(scope.locator, matchCount);
   await (scope.target as Page).evaluate(async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1220,11 +1239,7 @@ async function captureComponentSnapshotNow(
   if (mode !== "layout") return snapshotInScope(scope, selector, preserveStructure);
   await waitForBodyLoad(scope, selector);
   const matchCount = await locatorCountBounded(scope.locator);
-  if (matchCount !== 1) {
-    throw new Error(matchCount === 0
-      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
-      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
-  }
+  await visibleCaptureTarget(scope.locator, matchCount);
   const layout = withFrame(await captureComponentLayout(scope, selector), scope);
   const childDeadline = Date.now() + childFrameBudgetMs;
   const childWalk = await boundedCaptureOperation(
@@ -1280,11 +1295,7 @@ async function snapshotInScope(
 ): Promise<string> {
   const target = scope.locator;
   const matchCount = await locatorCountBounded(target);
-  if (matchCount !== 1) {
-    throw new Error(matchCount === 0
-      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
-      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
-  }
+  await visibleCaptureTarget(target, matchCount);
   const result = await boundedCaptureOperation(target.evaluate((root, input) => {
     (globalThis as unknown as { __name?: <T>(value: T) => T }).__name ??=
       <T>(value: T) => value;
