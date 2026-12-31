@@ -1082,14 +1082,23 @@ export class BrowserAgentControl {
   }
 
   async share(browserId: string, enabled: boolean): Promise<BrowserAgentState> {
-    if (this.stopping) await this.stopping;
     if (!enabled) {
-      if (this.browserId && this.browserId !== browserId) {
-        throw new Error("This browser sharing request is no longer current.");
+      const owner = this.options.getOwnerToken?.() ?? null;
+      this.assertShareStopCurrent(browserId);
+      const pendingStop = this.stopping;
+      if (pendingStop) {
+        await pendingStop;
+        this.assertShareStopCurrent(browserId);
+        const currentOwner = this.options.getOwnerToken?.() ?? null;
+        if ((owner && !sameBrowserOwner(owner, currentOwner)) || (!owner && currentOwner)) {
+          throw new Error("This browser sharing request is no longer current.");
+        }
+        return this.state();
       }
       await this.stop();
       return this.state();
     }
+    if (this.stopping) await this.stopping;
     const target = this.options.getTarget(browserId);
     if (!target || target.browserId !== browserId || !Number.isInteger(target.port) ||
         target.port < 1 || target.port > 65535) {
@@ -1165,6 +1174,14 @@ export class BrowserAgentControl {
     }
     this.emit();
     return this.state();
+  }
+
+  assertShareStopCurrent(browserId: string): void {
+    const targetBrowserId = this.options.getTarget()?.browserId ?? null;
+    if ((targetBrowserId && targetBrowserId !== browserId) ||
+        (this.browserId && this.browserId !== browserId)) {
+      throw new Error("This browser sharing request is no longer current.");
+    }
   }
 
   async stop(reason: string | null = null): Promise<void> {

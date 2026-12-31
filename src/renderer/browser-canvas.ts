@@ -38,6 +38,7 @@ export interface BrowserCanvasProps {
   addressValue: string;
   opening: boolean;
   operationPending: boolean;
+  takeoverPending?: boolean;
   notice: string;
   packShareEligible: boolean;
   activeTurn: boolean;
@@ -218,7 +219,8 @@ export function appendBrowserCanvasControls(
       if (sharedHere) void props.onStopSharing(state.browserId);
       else if (state.kind === "ready") void props.onShare(state.browserId);
     },
-    props.operationPending || !props.packShareEligible || !state ||
+    props.operationPending || props.takeoverPending === true ||
+      !props.packShareEligible || !state ||
       (!sharedHere && (state.kind !== "ready" || state.navigationStatus === "loading")),
     "m1d-browser-share",
     {
@@ -270,15 +272,20 @@ export function appendBrowserCanvasControls(
     addMenuAction(
       "Take control",
       () => (props.onTakeOver ?? props.onStopSharing)(state.browserId),
-      props.operationPending,
+      props.takeoverPending === true,
       "m1d-browser-take-control",
     );
   } else if (state && (state.controlState === "app" || state.controlState === "manual")) {
     const takingControl = state.controlState === "app";
     addMenuAction(
       takingControl ? "Take control" : "Return control",
-      () => props.onHandoff(takingControl),
-      state.kind !== "ready" || !state.visible || state.overlayHidden || props.operationPending,
+      () => takingControl
+        ? (props.onTakeOver
+            ? props.onTakeOver(state.browserId)
+            : props.onHandoff(true))
+        : props.onHandoff(false),
+      state.kind !== "ready" || !state.visible || state.overlayHidden ||
+        (takingControl ? props.takeoverPending === true : props.operationPending),
       takingControl ? "m1d-browser-take-control" : "m1d-browser-return-control",
     );
   }
@@ -369,7 +376,7 @@ export function appendBrowserCanvasControls(
       if (state) void (props.onTakeOver ?? props.onStopSharing)(state.browserId);
     }, {
       className: "button button-quiet reference-browser-driver-action",
-      disabled: props.operationPending || !state,
+      disabled: props.takeoverPending || !state,
     });
     takeover.id = "m1d-browser-takeover";
     statusBar.append(takeover);

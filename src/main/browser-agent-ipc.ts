@@ -582,10 +582,11 @@ export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => 
     const control = options.getControl(window);
     const current = control.state();
     if (!enabled) {
+      control.assertShareStopCurrent(browserId);
       if (current.sharing && current.browserId === browserId) {
         const [result] = await Promise.all([
           control.share(browserId, false),
-          options.cancelChatWork(window)
+          options.cancelChatWork(window),
         ]);
         return result;
       }

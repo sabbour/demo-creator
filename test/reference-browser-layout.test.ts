@@ -498,10 +498,16 @@ test("shared browser glows only while the agent controls that browser", async ()
       },
     },
   };
+  const retryControl = {};
+  let retryDisabled: boolean | undefined;
   const context = {
     document: {
       querySelector: (selector: string) =>
-        selector === "#m1d-reference-browser-viewport" ? viewport : null,
+        selector === "#m1d-reference-browser-viewport"
+          ? viewport
+          : selector === "#m1d-browser-take-control"
+            ? retryControl
+            : null,
     },
     m1dPageAcquisitionRequest: null,
     m1dCancelledPageRequestId: null,
@@ -532,7 +538,9 @@ test("shared browser glows only while the agent controls that browser", async ()
     activeChatMessageId: "",
     packChatToolStatus: null,
     packChatToolTaskId: null,
-    updateFluentButton: () => {},
+    updateFluentButton: (control: unknown, options: { disabled?: boolean }) => {
+      if (control === retryControl) retryDisabled = options.disabled;
+    },
     HTMLButtonElement: class {},
     HTMLInputElement: class {},
     resolveSystemOneBrowserDriver,
@@ -555,10 +563,13 @@ test("shared browser glows only while the agent controls that browser", async ()
   context.packChatRequestId = "turn-1";
 
   context.m1dBrowserAgentState.sharing = false;
+  context.m1dBrowserOperationPending = true;
   update();
   assert.equal(glow, false);
+  assert.equal(retryDisabled, false);
 
   context.m1dBrowserAgentState.sharing = true;
+  context.m1dBrowserOperationPending = false;
   context.m1dBrowserAgentState.error = "The agent lost control of the browser.";
   update();
   assert.equal(glow, false);
@@ -1494,6 +1505,7 @@ test("app and transition states never report You are browsing and expose truthfu
     hidden = false;
     disabled = false;
     label = "";
+    action: (() => unknown) | undefined;
     attributes = new Map<string, string>();
     children: Element[] = [];
     append(...items: Array<Element | string>) {
@@ -1518,11 +1530,12 @@ test("app and transition states never report You are browsing and expose truthfu
     onShowAccessInformation: () => {},
     onSelectViewport: () => {},
     dependencies: {
-      button: (label: string, _action: unknown, options: { className?: string; disabled?: boolean } = {}) => {
+      button: (label: string, action: () => unknown, options: { className?: string; disabled?: boolean } = {}) => {
         const el = new Element();
         el.label = label;
         el.className = options.className ?? "";
         el.disabled = Boolean(options.disabled);
+        el.action = action;
         return el;
       },
       iconButton: (label: string, _icon: string, _action: unknown, disabled = false, id = "") => {
@@ -1575,6 +1588,70 @@ test("app and transition states never report You are browsing and expose truthfu
       assert.equal(res.takeControl, undefined);
     }
   }
+
+  const sharedState = {
+    kind: "ready",
+    browserId: "b1",
+    controlState: "app",
+    active: true,
+    visible: true,
+    overlayHidden: false,
+  };
+  const renderSharedTakeover = (takeoverPending: boolean) => {
+    const panel = new Element();
+    const toolbar = new Element();
+    const props = {
+      ...makeProps(sharedState),
+      agentState: { sharing: true, browserId: "b1", error: null, action: null },
+      activeTurn: true,
+      operationPending: true,
+      takeoverPending,
+      onTakeOver: () => {},
+    };
+    render(panel, toolbar, props);
+    const all = (root: Element): Element[] => [root, ...root.children.flatMap(all)];
+    return all(panel).concat(all(toolbar)).find((node) => node.id === "m1d-browser-takeover");
+  };
+  assert.equal(renderSharedTakeover(false)?.disabled, false);
+  assert.equal(renderSharedTakeover(true)?.disabled, true);
+  const sharedTakeoverProps = {
+    ...makeProps(sharedState),
+    agentState: { sharing: true, browserId: "b1", error: null, action: null },
+    activeTurn: true,
+    operationPending: false,
+    takeoverPending: true,
+    onTakeOver: () => {},
+  };
+  const pendingPanel = new Element();
+  const pendingToolbar = new Element();
+  render(pendingPanel, pendingToolbar, sharedTakeoverProps);
+  const pendingNodes = (function all(root: Element): Element[] {
+    return [root, ...root.children.flatMap(all)];
+  })(pendingPanel).concat((function all(root: Element): Element[] {
+    return [root, ...root.children.flatMap(all)];
+  })(pendingToolbar));
+  assert.equal(
+    pendingNodes.find((node) => node.id === "m1d-browser-share")?.disabled,
+    true,
+  );
+  const retryCalls: string[] = [];
+  const retryPanel = new Element();
+  const retryToolbar = new Element();
+  render(retryPanel, retryToolbar, {
+    ...makeProps(sharedState),
+    operationPending: true,
+    onTakeOver: () => { retryCalls.push("takeover"); },
+    onHandoff: () => { retryCalls.push("handoff"); },
+  });
+  const retryNodes = [...(function all(root: Element): Element[] {
+    return [root, ...root.children.flatMap(all)];
+  })(retryPanel), ...(function all(root: Element): Element[] {
+    return [root, ...root.children.flatMap(all)];
+  })(retryToolbar)];
+  const retry = retryNodes.find((node) => node.id === "m1d-browser-take-control");
+  assert.equal(retry?.disabled, false);
+  retry?.action?.();
+  assert.deepEqual(retryCalls, ["takeover"]);
 
   const manual = inspect({
     kind: "ready", browserId: "b1", controlState: "manual",
