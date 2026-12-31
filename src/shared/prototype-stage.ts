@@ -124,7 +124,7 @@ export const prototypeStageSnapshotSchemaV1 = z.strictObject({
   visualState: z.string().max(64).optional(),
   observedInteraction: observed.optional(),
   controls: z.array(z.strictObject({
-    target: identifier, kind: prototypeInteractionKindSchemaV1, available: z.boolean(),
+    target: identifier, kind: prototypeInteractionKindSchemaV1, available: z.boolean(), invalidClick: z.literal(true).optional(),
   })).max(256).optional(),
   values: z.record(identifier, z.union([z.string().max(16_384), z.number(), z.boolean()])).optional(),
 });
@@ -134,7 +134,14 @@ export function prototypeStageControlAvailable(snapshot: PrototypeStageSnapshotV
   target: string; kind: PrototypeInteractionKindV1;
 }): boolean {
   const matches = snapshot.controls?.filter((item) => item.target === control.target && item.kind === control.kind);
-  return matches?.length === 1 && matches[0]!.available;
+  return matches?.length === 1 && matches[0]!.available && !matches[0]!.invalidClick;
+}
+
+export function invalidPrototypeClick(snapshot: PrototypeStageSnapshotV1, control: {
+  target: string; kind: PrototypeInteractionKindV1;
+}): boolean {
+  return control.kind === "click" && Boolean(snapshot.controls?.some((item) =>
+    item.target === control.target && item.kind === "click" && item.invalidClick));
 }
 
 export function prototypeStageInteractionMatches(snapshot: PrototypeStageSnapshotV1, interaction: {
@@ -186,24 +193,25 @@ export function prototypeStageBridgeSource(manifest: PrototypeInteractionManifes
       { readonly type: "number"; readonly required?: boolean; readonly enum?: readonly number[] } |
       { readonly type: "boolean"; readonly required?: boolean; readonly enum?: readonly boolean[] };
   }[];
-}): string {
-  return `(()=>{const __name=(target)=>target;globalThis.__demoMotion=${prototypeMotionSource()};(${prototypeStageBridge.toString()})(${JSON.stringify(manifest).replaceAll("<", "\\u003c")});})();`;
+}, clickControls = true): string {
+  return `(()=>{const __name=(target)=>target;globalThis.__demoMotion=${prototypeMotionSource(clickControls)};(${prototypeStageBridge.toString()})(${JSON.stringify(manifest).replaceAll("<", "\\u003c")},${clickControls});})();`;
 }
 
 export function upgradePrototypeStageBridge(html: string, manifest: Parameters<typeof prototypeStageBridgeSource>[0]): string {
   return html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (script, attributes: string, source: string) => {
     if (source.includes("demo-creator:prototype-stage") && source.includes("data-prototype-screen") && source.includes("postMessage")) {
-      return `<script${attributes}>${prototypeStageBridgeSource(manifest)}</script>`;
+      // Older saved previews dispatched to the marked element, including panels.
+      return `<script${attributes}>${prototypeStageBridgeSource(manifest, attributes.includes("data-prototype-click-controls"))}</script>`;
     }
     return script;
   });
 }
 
-function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSource>[0]): void {
+function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSource>[0], clickControls: boolean): void {
   type Action = { interactionId: string; input?: unknown; preserve?: boolean; motion?: boolean };
   type Snapshot = { activeScreenId: string; settled: boolean; observedInteraction?: {
     interactionId: string; screenId: string; target: string; kind: PrototypeInteractionKindV1;
-  }; visualState?: string; controls?: { target: string; kind: PrototypeInteractionKindV1; available: boolean }[];
+  }; visualState?: string; controls?: PrototypeStageSnapshotV1["controls"];
     values?: Record<string, string | number | boolean> };
   let port: MessagePort | undefined;
   let instanceId = "";
@@ -334,7 +342,8 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
             (control.kind !== "type" || writable(element)) &&
             (control.kind !== "select" || element instanceof HTMLSelectElement);
           return { ...control, available };
-        } catch {
+        } catch (error) {
+          if (error instanceof InvalidClick) return { ...control, available: false, invalidClick: true as const };
           return { ...control, available: false };
         }
       }),
@@ -361,17 +370,54 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     }
     throw new Error(destination ? `Interaction did not reach screen "${destination}".` : "The preview did not settle.");
   };
+  class InvalidClick extends Error {}
+  const linksAndButtons = "a[href],button,[role=button],[role=link]";
+  const clickable = `${linksAndButtons},input,select,textarea,summary,[role=tab],[role=menuitem],[role=checkbox],[role=radio],[role=switch],[role=option]`;
+  const normalize = (text: string) => text.trim().replace(/\s+/gu, " ");
+  const shown = (element: HTMLElement) => element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+    element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0;
+  const visibleText = (element: HTMLElement): string => {
+    // innerText includes transparent suffixes that cannot distinguish two visible labels.
+    if (!element.children.length) return element.innerText;
+    return Array.from(element.childNodes, (node) => {
+      if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+      if (node instanceof HTMLBRElement) return " ";
+      if (!(node instanceof HTMLElement)) return "";
+      const style = getComputedStyle(node);
+      if (style.opacity === "0" || style.visibility !== "visible" || style.display === "none") return "";
+      return visibleText(node);
+    }).join("");
+  };
+  const clickTarget = (marker: HTMLElement, id: string): HTMLElement => {
+    const label = attr(marker, "click-label");
+    let control: HTMLElement | undefined = marker;
+    if (label !== null) {
+      const text = normalize(label);
+      const matches = Array.from(marker.querySelectorAll(linksAndButtons))
+        .filter((item): item is HTMLElement => item instanceof HTMLElement && shown(item) && normalize(visibleText(item)) === text);
+      control = text && matches.length === 1 ? matches[0] : undefined;
+    }
+    if (!control || !control.matches(clickable) || control.querySelector(clickable) ||
+        !shown(control) || getComputedStyle(control).pointerEvents === "none") {
+      throw new InvalidClick(`Click target "${id}" must identify one visible control. Mark the control itself or name one Pack link or button with data-prototype-click-label.`);
+    }
+    return control;
+  };
   const target = (screenId: string, id: string, kind: PrototypeInteractionKindV1): HTMLElement => {
     const screens = marked("screen").filter(visible).filter((element) => attr(element, "screen") === screenId);
     const scope = screens.at(-1) ?? document.getElementById("root");
     if (!scope) throw new Error("The preview root is missing.");
     const elements = marked("target").filter((item) => attr(item, "target") === id &&
-      (item === scope || scope.contains(item)) && visible(item) &&
+      (item === scope || scope.contains(item)) && (visible(item) ||
+        (clickControls && kind === "click" && attr(item, "click-label") !== null && getComputedStyle(item).display === "contents")) &&
       (!attr(item, "interaction") || manifest.interactions.some((interaction) =>
         interaction.screenId === screenId && interaction.target === id &&
         interaction.kind === kind && interaction.interactionId === attr(item, "interaction"))));
-    if (elements.length !== 1) throw new Error(`The preview target "${id}" is ${elements.length ? "ambiguous" : "not available"}.`);
-    return elements[0]!;
+    if (elements.length !== 1) {
+      const message = `The preview target "${id}" is ${elements.length ? "ambiguous" : "not available"}.`;
+      throw clickControls && kind === "click" ? new InvalidClick(message) : new Error(message);
+    }
+    return clickControls && kind === "click" ? clickTarget(elements[0]!, id) : elements[0]!;
   };
   const validate = (action: Action) => {
     const screenId = current();
@@ -528,6 +574,11 @@ function prototypeStageBridge(manifest: Parameters<typeof prototypeStageBridgeSo
     const interaction = manifest.interactions.find((item) => item.screenId === screenId &&
       item.target === id && item.kind === kind && (!explicit || item.interactionId === explicit));
     if (interaction) {
+      if (clickControls && kind === "click") {
+        try {
+          if (!(event.target instanceof Element) || !target(screenId, interaction.target, kind).contains(event.target)) return;
+        } catch { return; }
+      }
       note(interaction);
       void wait().then(() => { if (!closed) send({ type: "snapshot", snapshot: snapshot() }); }).catch(() => undefined);
     }

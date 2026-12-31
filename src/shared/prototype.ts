@@ -119,6 +119,7 @@ export type PrototypeTaskV1 = z.infer<typeof prototypeTaskSchemaV1>;
 export const prototypeCandidateSchemaV1 = z.strictObject({
   id: id,
   taskId: z.string().min(1),
+  outputHash: hash.optional(),
   requestId: z.string().uuid(),
   inputHash: hash,
   contentHash: hash,

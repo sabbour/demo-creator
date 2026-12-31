@@ -2,11 +2,11 @@ export type PrototypeMotionPhase = "approach" | "settle" | "press" | "release" |
 export interface PrototypeMotionPoint { x: number; y: number; pressed: boolean }
 export interface PrototypeMotionEvent { phase: PrototypeMotionPhase; target: string; point: PrototypeMotionPoint; progress?: number | undefined }
 
-export function prototypeMotionSource(): string {
-  return `(()=>{const __name=(target)=>target;return (${prototypeMotion.toString()})();})()`;
+export function prototypeMotionSource(clickControls = false): string {
+  return `(()=>{const __name=(target)=>target;return (${prototypeMotion.toString()})(${clickControls});})()`;
 }
 
-export function prototypeMotion() {
+export function prototypeMotion(clickControls = false) {
   type Point = { x: number; y: number; pressed: boolean };
   type Phase = "approach" | "settle" | "press" | "release" | "activate" | "type";
   type Event = { phase: Phase; target: string; point: Point; progress?: number };
@@ -60,7 +60,14 @@ export function prototypeMotion() {
     return box;
   };
   const point = (element: HTMLElement): Point => {
-    const box = rect(element);
+    let box = rect(element);
+    // The center of a multi-line link's bounding box can fall between its lines.
+    if (clickControls && element.getClientRects().length > 1) {
+      const fragments = Array.from(element.getClientRects()).sort((a, b) => b.width - a.width);
+      const fragment = fragments.find((part) => part.width && part.height &&
+        element.contains(document.elementFromPoint(part.left + part.width / 2, part.top + part.height / 2)));
+      if (fragment) box = fragment;
+    }
     return { x: box.left + box.width / 2, y: box.top + box.height / 2, pressed: false };
   };
   const hit = (element: HTMLElement, location: Point) => {
