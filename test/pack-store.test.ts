@@ -936,6 +936,7 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     filePath: "references/evidence-primary.png",
     byteCount: png.byteLength,
     sha256: sha256(png),
+    captureGeometry: { cssWidth: 1280, cssHeight: 800, pixelRatio: 1, crop: { x: 0, y: 0, width: 1, height: 1 } },
     renderProfile: {
       profileId: "desktop-light",
       width: 1280,
@@ -1103,6 +1104,7 @@ test("repeated fidelity cases retain all 15 paths through validation, save, and 
     byteCount: png.byteLength,
     sha256: sha256(png),
     renderProfile: profile,
+    captureGeometry: { cssWidth: 1280, cssHeight: 800, pixelRatio: 1, crop: { x: 0, y: 0, width: 1, height: 1 } },
     provenance: {
       kind: "public-web" as const, workspaceId: "workspace-main", workspaceRevision: 0,
       workspaceGeneration: 1, browserId: "e6312725-7228-4a2d-bcb9-8485808d8432",
@@ -1114,9 +1116,15 @@ test("repeated fidelity cases retain all 15 paths through validation, save, and 
       url: "https://example.test/resource",
     },
   };
-  const workspace = makeWorkspace([receipt]);
-  const candidate = makeCandidate(workspace);
   const states = ["default", ...Array.from({ length: 14 }, (_, index) => `state-${index + 1}`)];
+  const receipts = states.map((stateId) => stateId === "default" ? receipt : {
+    ...receipt, evidenceId: `evidence-${stateId}`, filePath: `references/evidence-${stateId}.png`,
+    provenance: { ...receipt.provenance, captureContext: { ...receipt.provenance.captureContext, stateId } },
+  });
+  const workspace = makeWorkspace(receipts);
+  const candidate = makeCandidate(workspace);
+  candidate.selectedEvidenceIds = receipts.map(({ evidenceId }) => evidenceId);
+  candidate.components[0]!.evidenceIds = candidate.selectedEvidenceIds;
   candidate.components[0]!.supportedStates = states.map((stateId) => ({ stateId, values: {} }));
   const store = new PackStore("C:\\pack-repeated-fidelity-test-root", new MemoryFileSystem());
   const dependencies = {
@@ -1129,7 +1137,7 @@ test("repeated fidelity cases retain all 15 paths through validation, save, and 
     }),
   };
   const service = new PackCreatorService(workspace, dependencies);
-  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace, receipts) });
   let snapshot = await waitFor(service);
   const comparison = {
     status: "matched" as const, threshold: 0.05, colorThreshold: 0.1, width: 1, height: 1,
@@ -1137,7 +1145,7 @@ test("repeated fidelity cases retain all 15 paths through validation, save, and 
     maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
   };
   const record = (stateId: string) => service.recordFidelityComparison(makeBinding(snapshot), {
-    evidenceId: receipt.evidenceId, componentId: "overview", profileId: profile.profileId, stateId,
+    evidenceId: receipts[states.indexOf(stateId)]!.evidenceId, componentId: "overview", profileId: profile.profileId, stateId,
     previewPng: new Uint8Array(png), comparison,
   });
   for (const state of states) snapshot = await record(state);
@@ -1193,7 +1201,7 @@ test("repeated fidelity cases retain all 15 paths through validation, save, and 
   await assert.rejects(blockedService.validateCandidate(makeBinding(blockedService.currentSnapshot())),
     /missing or changed/u);
   changed = await reopened.build(makeBinding(changed));
-  assert.equal(changed.build?.status, "succeeded");
+  assert.equal(changed.build?.status, "succeeded", JSON.stringify(changed.build?.diagnostics));
   assert.ok(changed.fidelity?.find((item) => item.stateId === "default")?.evidencePaths.includes(changedPath));
   await reopened.saveDraft(makeBinding(changed));
   const builtSaved = await store.loadWorkspace(workspace.workspaceId);
@@ -1236,6 +1244,7 @@ test("switching a component screenshot prunes the previous comparison and keeps 
     byteCount: png.byteLength + index,
     sha256: sha256(Buffer.concat([png, Buffer.alloc(index)])),
     renderProfile: profile,
+    captureGeometry: { cssWidth: 1280, cssHeight: 800, pixelRatio: 1, crop: { x: 0, y: 0, width: 1, height: 1 } },
     provenance: {
       kind: "public-web" as const, workspaceId: "workspace-main", workspaceRevision: 0,
       workspaceGeneration: 1, browserId: "e6312725-7228-4a2d-bcb9-8485808d8432",
@@ -1597,7 +1606,7 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
 for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component Pack preview and completion against the current ${review} evidence`, async () => {
   const profile = makeWorkspace().brief.requestedCompatibility.renderProfiles[0]!;
   const capture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==";
-  const sources = new Map(["evidence-primary", "evidence-second"].map((id, index) =>
+  const sources = new Map(["evidence-primary", "evidence-second", "evidence-crop"].map((id, index) =>
     [id, Buffer.concat([Buffer.from(capture, "base64"), Buffer.from([index])])]));
   const evidence = [...sources].map(([id, bytes], index) => ({
     ...makeReceipt(id),
@@ -1611,6 +1620,10 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     sha256: sha256(bytes),
     byteCount: bytes.byteLength,
     renderProfile: profile,
+    captureGeometry: {
+      cssWidth: profile.width, cssHeight: profile.height, pixelRatio: profile.dpr,
+      crop: id === "evidence-crop" ? { x: 0, y: 0, width: 1, height: 1 } : null,
+    },
     provenance: {
       kind: "public-web" as const, url: `https://example.test/view-${index}`,
       workspaceId: "workspace-main", workspaceRevision: 0, workspaceGeneration: 1,
@@ -1625,6 +1638,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   const workspace = makeWorkspace(evidence);
   const candidate = makeCandidate(workspace);
   candidate.selectedEvidenceIds = evidence.map(({ evidenceId }) => evidenceId);
+  candidate.components[0]!.evidenceIds = ["evidence-primary", "evidence-crop"];
   const values = {
     schemaVersion: 1,
     categories: Object.fromEntries(Object.keys(packDesignCategories).map((category) => [
@@ -1632,7 +1646,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     ])),
   };
   const bounds = { x: 0, y: 0, width: 10, height: 10 };
-  const patterns = evidence.map(({ evidenceId, provenance }, index) => ({
+  const patterns = evidence.slice(0, 2).map(({ evidenceId, provenance }, index) => ({
     patternId: `overview-${index}`,
     name: `Overview ${index}`,
     type: "detail-overview",
@@ -1807,21 +1821,43 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     ["overview-0", "evidence-primary"], ["overview-0", "evidence-second"], ["overview-1", "evidence-second"],
   ]);
   const first = await service.recordFidelityComparison(makeBinding(built), {
-    componentId: "overview", ...patterns[0]!.evidence[0]!, previewPng: sources.get("evidence-primary")!, comparison,
+    componentId: "overview", evidenceId: "evidence-crop", profileId: profile.profileId, stateId: "default",
+    previewPng: sources.get("evidence-crop")!, comparison,
   });
   assert.deepEqual(openFidelityCases(first).componentCases, [], "a recorded case is not compared again");
-  const withCrop = structuredClone(first);
-  const fullPage = withCrop.selectedEvidence.find((item) => item.evidenceId === overview.evidenceIds[0])!;
-  withCrop.selectedEvidence.push({ ...fullPage, evidenceId: "evidence-crop" });
-  withCrop.candidate!.output.components[0]!.evidenceIds.push("evidence-crop");
-  withCrop.fidelity![0]!.evidenceId = "evidence-crop";
-  assert.deepEqual(openFidelityCases(withCrop).componentCases.map((item) => item.evidenceId), ["evidence-crop"],
-    "a recorded case is compared again with the evidence of its recorded result");
-  withCrop.fidelity = [];
-  const linked = withCrop.candidate!.output.components[0]!.evidenceIds;
-  linked.unshift(linked.pop()!);
-  assert.equal(openFidelityCases(withCrop).componentCases[0]?.evidenceId, "evidence-crop",
-    "without a recorded result, the component's first linked evidence is compared");
+  assert.equal(open.componentCases[0]?.evidenceId, "evidence-crop");
+  await assert.rejects(service.recordFidelityComparison(makeBinding(first), {
+    componentId: "overview", ...patterns[0]!.evidence[0]!, previewPng: sources.get("evidence-primary")!, comparison,
+  }), /targetId to overview/u);
+  const pageOnly = structuredClone(first);
+  pageOnly.selectedEvidence.find((item) => item.evidenceId === "evidence-crop")!.captureGeometry!.crop = null;
+  pageOnly.fidelity![0]!.evidenceId = "evidence-primary";
+  assert.deepEqual(openFidelityCases(pageOnly).componentCases, []);
+  assert.match(openFidelityCases(pageOnly).missingComponents[0]?.nextStep ?? "", /targetId to overview/u);
+  assert.ok(componentPackCoverage(pageOnly).gaps.some((gap) => gap.suggestedNextAction.includes("targetId to overview")));
+  await service.saveDraft(makeBinding(first));
+  const savedWithCrop = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(savedWithCrop?.draftPackage);
+  const reopenedPageOnly = new PackCreatorService(pageOnly, {
+    model: { isModelAvailable: () => false, generatePackCandidate: async () => null },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+  }, savedWithCrop.draftPackage).currentSnapshot();
+  const { componentPackEditorModel, componentResultStatus } =
+    await import("../src/renderer/component-pack-editor/model.js");
+  const editor = componentPackEditorModel(reopenedPageOnly);
+  assert.equal(componentResultStatus(editor, "overview"), "evidence-missing");
+  assert.equal(editor.componentResults.size, 0, "the reopened draft has no page-based component score");
+  for (const mismatch of [
+    { targetId: "page-heading" }, { stateId: "hover" }, { profileId: "mobile-light" },
+  ]) {
+    const wrong = structuredClone(built);
+    const crop = wrong.selectedEvidence.find((item) => item.evidenceId === "evidence-crop")!;
+    assert.equal(crop.provenance?.kind, "public-web");
+    Object.assign(crop.provenance.captureContext!, mismatch);
+    assert.deepEqual(openFidelityCases(wrong).componentCases, [], JSON.stringify(mismatch));
+    assert.equal(openFidelityCases(wrong).missingComponents[0]?.status, "evidence-missing");
+  }
   let snapshot = first;
   for (const pattern of patterns) {
     for (const example of pattern.evidence) {

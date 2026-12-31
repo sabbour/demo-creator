@@ -2065,7 +2065,8 @@ test("starter component Pack name matches its product name", () => {
 });
 
 test("production page-pattern comparison opens and compares a multi-component full layout", async () => {
-  const png = encodeRgbaPng(1, 1, new Uint8Array([10, 20, 30, 255]));
+  const makePng = () => encodeRgbaPng(2, 1, new Uint8Array([10, 20, 30, 255, 40, 50, 60, 255]));
+  const png = makePng();
   const receipt = {
     ...makeReceipt("evidence-page"),
     representation: "screenshot" as const,
@@ -2082,17 +2083,36 @@ test("production page-pattern comparison opens and compares a multi-component fu
       pixelRatio: 1,
       crop: null,
     },
+    provenance: {
+      kind: "public-web" as const, url: "https://example.test/overview", workspaceId: "workspace-main",
+      workspaceRevision: 0, workspaceGeneration: 1, browserId: "11111111-1111-4111-8111-111111111111",
+      browserOwnerGeneration: 1, navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main", surfaceId: "overview", targetId: "overview", profileId: "desktop-light",
+        stateDescription: "Default",
+      },
+    },
   };
-  let workspace = makeWorkspace([receipt]);
+  const region = {
+    ...receipt,
+    evidenceId: "evidence-region",
+    filePath: "references/region.png",
+    captureGeometry: {
+      ...receipt.captureGeometry,
+      crop: { x: 0, y: 0, width: 2, height: 1 },
+      element: { x: 0, y: 0, width: 2, height: 1 },
+    },
+  };
+  let workspace = makeWorkspace([receipt, region]);
   const harness = createHarness(
     async () => ({
       snapshot: workspace,
       draftPackage: null,
-      evidence: [{
+      evidence: [receipt, region].map((receipt) => ({
         receipt,
-        bytes: png,
+        bytes: makePng(),
         mimeType: "image/png",
-      }],
+      })),
     }),
     true,
     undefined,
@@ -2101,6 +2121,8 @@ test("production page-pattern comparison opens and compares a multi-component fu
     async () => {
       const candidate = makeCandidate(workspace, undefined, "evidence-page");
       const details = structuredClone(candidate.components[0]!);
+      candidate.selectedEvidenceIds.push(region.evidenceId);
+      candidate.components[0]!.evidenceIds.push(region.evidenceId);
       details.componentId = "details";
       details.name = "Details";
       details.sourceEntry = "src/Details.tsx";
@@ -2183,11 +2205,11 @@ test("production page-pattern comparison opens and compares a multi-component fu
     }>;
   };
   const openPattern = patternInternals.openWorkspaces.get(harness.window)!;
-  workspace = openPattern.service.attachDraftEvidence(
-    receipt,
-    { bytes: png, mimeType: "image/png" },
-    makeBinding(openPattern.service.currentSnapshot()),
-  );
+  for (const evidence of [receipt, region]) {
+    workspace = openPattern.service.attachDraftEvidence(
+      evidence, { bytes: makePng(), mimeType: "image/png" }, makeBinding(openPattern.service.currentSnapshot()),
+    );
+  }
   const review = await harness.service.preparePackChat(harness.window, {
     binding: makeBinding(workspace),
     message: "Save the page pattern.",
@@ -2199,7 +2221,7 @@ test("production page-pattern comparison opens and compares a multi-component fu
   });
   const change = proposed.changeSets.at(-1);
   assert.ok(change, JSON.stringify(proposed));
-  assert.equal(harness.service.currentSnapshot(harness.window)!.selectedEvidence.length, 1);
+  assert.equal(harness.service.currentSnapshot(harness.window)!.selectedEvidence.length, 2);
   await harness.service.acceptPackChatChangeSet(harness.window, {
     binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
     changeSetId: change.changeSetId,
@@ -2208,6 +2230,7 @@ test("production page-pattern comparison opens and compares a multi-component fu
   const previewCalls: Array<Record<string, unknown>> = [];
   const outer = harness.service as unknown as {
     options: {
+      capturePreview: (...args: unknown[]) => Promise<unknown>;
       capturePreviewAt: (...args: unknown[]) => Promise<unknown>;
       capturePreviewStructure: (...args: unknown[]) => Promise<unknown>;
     };
@@ -2220,7 +2243,13 @@ test("production page-pattern comparison opens and compares a multi-component fu
       fixtures: Record<string, unknown>,
       hostComponentId: string,
     ) => Promise<unknown>;
+    comparisonPreview: (...args: unknown[]) => Promise<unknown>;
     alignedComparisonImages: (...args: unknown[]) => Promise<unknown>;
+    compareOpenFidelityCases: (window: ReferenceBrowserWindow) => Promise<{
+      missingComponents: Array<{ componentId: string; status: string; nextStep: string }>;
+      differences: Array<{ componentId?: string }>;
+    }>;
+    capturedContent: Map<string, import("../src/main/capture-content.js").CapturedContent>;
   };
   outer.options.capturePreviewAt = async () => { throw new Error("Alignment is exercised below."); };
   outer.options.capturePreviewStructure = async () => ({});
@@ -2242,19 +2271,41 @@ test("production page-pattern comparison opens and compares a multi-component fu
       epoch: 1,
     };
   };
-  outer.alignedComparisonImages = async () => ({
-    source: png,
-    preview: png,
-    structure: {
-      regions: [],
-      placements: [],
-    },
-  });
   const componentService = openPattern.service as unknown as {
     recordPatternFidelityComparison: () => Promise<PackWorkspaceSnapshotV1>;
   };
   componentService.recordPatternFidelityComparison = async () =>
     harness.service.currentSnapshot(harness.window)!;
+
+  const componentCase = {
+    evidenceId: "evidence-page", componentId: "overview", profileId: "desktop-light", stateId: "default",
+  };
+  let componentRenders = 0;
+  outer.options.capturePreview = async () => makePng();
+  outer.comparisonPreview = async () => { componentRenders++; return {}; };
+  const missing = await harness.service.compareComponentScreenshots(harness.window, componentCase);
+  assert.equal(missing.status, "evidence-missing");
+  assert.equal(missing.differingPixelRatio, null);
+  assert.equal(missing.textDifferences, undefined);
+  assert.match(missing.nextStep ?? "", /targetId to overview, stateId to default, profileId to desktop-light/u);
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)?.fidelity ?? [], []);
+  assert.equal(componentRenders, 0);
+  outer.capturedContent.set(region.evidenceId, {
+    texts: [{ text: "Heading", masked: false, box: { x: 0, y: 0, width: 1, height: 1 } }],
+    icons: [],
+  });
+  outer.alignedComparisonImages = async () => ({ source: makePng(), preview: makePng(), textRuns: [] });
+  const measured = await harness.service.compareComponentScreenshots(harness.window,
+    { ...componentCase, evidenceId: region.evidenceId });
+  assert.equal(componentRenders, 1);
+  assert.equal(measured.differingPixelRatio, 0, measured.gap ?? undefined);
+  assert.equal(measured.textDifferences?.[0]?.text, "Heading");
+  assert.equal(measured.textDifferences?.[0]?.property, "missing");
+  assert.equal(harness.service.currentSnapshot(harness.window)?.fidelity?.[0]?.evidenceId, region.evidenceId);
+
+  outer.alignedComparisonImages = async () => ({
+    source: makePng(), preview: makePng(), structure: { regions: [], placements: [] },
+  });
 
   const result = await harness.service.comparePatternScreenshots(harness.window, {
     evidenceId: "evidence-page",
@@ -2262,7 +2313,8 @@ test("production page-pattern comparison opens and compares a multi-component fu
     profileId: "desktop-light",
     stateId: "default",
   });
-  assert.equal(result.status, "evidence-missing");
+  assert.equal(result.status, "differences-found");
+  assert.equal(result.differingPixelRatio, 0);
   assert.equal(previewCalls.length, 1);
   assert.equal(previewCalls[0]!.hostComponentId, "overview");
   assert.deepEqual(Object.keys(
@@ -2273,6 +2325,12 @@ test("production page-pattern comparison opens and compares a multi-component fu
     "details-placement": { title: "details" },
     "overview-again": { title: "alternate" },
   });
+  const automatic = await outer.compareOpenFidelityCases(harness.window);
+  assert.deepEqual(automatic.missingComponents.map(({ componentId, status }) => [componentId, status]),
+    [["details", "evidence-missing"]]);
+  assert.match(automatic.missingComponents[0]!.nextStep, /targetId to details/u);
+  assert.ok(automatic.differences.every(({ componentId }) => componentId !== "details"));
+  assert.equal(componentRenders, 1, "the saved crop is current and the page cannot render a component case");
 });
 
 test("page comparison resolves repeated component placements independently and keeps capture fallback", () => {
@@ -2498,6 +2556,7 @@ test("reviewing evidence clears stale component and pattern fidelity", async () 
     byteCount: receiptBytes.byteLength,
     sha256: sha256(receiptBytes),
     representation: "screenshot" as const,
+    captureGeometry: { cssWidth: 1280, cssHeight: 800, pixelRatio: 1, crop: { x: 0, y: 0, width: 1, height: 1 } },
     renderProfile: {
       profileId: "desktop-light",
       width: 1280,
@@ -11232,6 +11291,7 @@ async function consumerCheckReadyHarness(
     supplyPurposes: ["local-review" as const, "model-context" as const, "pack-asset" as const],
     assetId: null,
     renderProfile: created.brief.requestedCompatibility.renderProfiles[0]!,
+    captureGeometry: { cssWidth: 1280, cssHeight: 800, pixelRatio: 1, crop: { x: 0, y: 0, width: 1, height: 1 } },
     provenance: {
       kind: "public-web" as const,
       url: "https://example.test/",

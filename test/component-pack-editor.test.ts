@@ -756,6 +756,12 @@ test("coverage identifies durable target-specific evidence without requiring rev
     item.evidenceId.startsWith("evidence-pattern-storage-accounts-"));
   assert.ok(componentTarget);
   assert.equal(patternTargets.length, 2);
+  componentTarget.captureGeometry = {
+    cssWidth: componentTarget.renderProfile!.width,
+    cssHeight: componentTarget.renderProfile!.height,
+    pixelRatio: componentTarget.renderProfile!.dpr,
+    crop: { x: 0, y: 0, width: 100, height: 100 },
+  };
   componentTarget.review = "pending";
   for (const target of patternTargets) target.review = "pending";
   for (const target of [componentTarget, ...patternTargets]) {
@@ -806,7 +812,7 @@ test("coverage identifies durable target-specific evidence without requiring rev
   const peerGap = coverage.gaps.find((item) => item.itemId === "resource-group-picker");
   assert.match(pageGap?.suggestedNextAction ?? "", /Review and link the existing/u);
   assert.match(componentGap?.suggestedNextAction ?? "", /Review and link the existing/u);
-  assert.match(peerGap?.suggestedNextAction ?? "", /Complete the component state matrix/u);
+  assert.match(peerGap?.suggestedNextAction ?? "", /targetId to resource-group-picker/u);
 });
 
 test("Component Pack editor does not request review for auto-masked captures", () => {

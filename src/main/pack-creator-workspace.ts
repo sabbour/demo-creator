@@ -34,8 +34,11 @@ import {
 import {
   captureReviewBlocker,
   componentCoverageMessage,
+  componentFidelityCaptureAction,
   componentFidelityInputKey,
   componentPackCoverage,
+  isComponentFidelityEvidence,
+  isFullViewportCapture,
   packDesignValuesSchemaV1,
 } from "../shared/pack-component-coverage.js";
 import {
@@ -166,18 +169,6 @@ function isShortPackBuildReference(
   return !/[?]/u.test(message) &&
     !/\b(add|pin|include|replace|upgrade|switch|change|update|use|reuse)\b/iu.test(clause) &&
     /\b(build|create|continue|rebuild)\b/iu.test(tail);
-}
-
-function isFullViewportCapture(
-  geometry: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
-): boolean {
-  if (!geometry.crop) return true;
-  const expectedWidth = Math.round(geometry.cssWidth * geometry.pixelRatio);
-  const expectedHeight = Math.round(geometry.cssHeight * geometry.pixelRatio);
-  return geometry.crop.x === 0 &&
-    geometry.crop.y === 0 &&
-    Math.abs(geometry.crop.width - expectedWidth) <= 1 &&
-    Math.abs(geometry.crop.height - expectedHeight) <= 1;
 }
 
 import {
@@ -322,6 +313,7 @@ import { validateA2UIMessageStrings } from "./a2ui.js";
 import {
   alignPngPair,
   compareComponentPngs,
+  componentCaptureLimits,
   comparePatternStructure,
   compareTextRuns,
   withTextCheck,
@@ -983,6 +975,11 @@ function candidateSelection(snapshot: PackWorkspaceSnapshotV1): PackCandidateSel
   };
 }
 
+type MissingComponentFidelityCase = {
+  componentId: string; profileId: string; stateId: string;
+  status: "evidence-missing"; nextStep: string;
+};
+
 /**
  * Lists the component and pattern fidelity cases that have matching accepted evidence and no
  * result for the current build. The other declared cases count as without evidence.
@@ -990,12 +987,14 @@ function candidateSelection(snapshot: PackWorkspaceSnapshotV1): PackCandidateSel
 export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
   componentCases: Array<{ evidenceId: string; componentId: string; profileId: string; stateId: string }>;
   patternCases: Array<{ evidenceId: string; patternId: string; profileId: string; stateId: string }>;
+  missingComponents: MissingComponentFidelityCase[];
   withoutEvidence: number;
   failures: string[];
 } {
   const cases = {
     componentCases: [] as Array<{ evidenceId: string; componentId: string; profileId: string; stateId: string }>,
     patternCases: [] as Array<{ evidenceId: string; patternId: string; profileId: string; stateId: string }>,
+    missingComponents: [] as MissingComponentFidelityCase[],
     withoutEvidence: 0,
     failures: [] as string[],
   };
@@ -1003,22 +1002,12 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
   if (!output) return cases;
   const accepted = start.selectedEvidence.filter((receipt) =>
     receipt.representation === "screenshot" && isAcceptedPackEvidenceReview(receipt));
-  const recorded = new Set((start.fidelity ?? []).map((item) =>
-    `${item.componentId}\0${item.profileId}\0${item.stateId}`));
   for (const component of output.components) {
     for (const profile of output.compatibility.renderProfiles) {
       for (const state of component.supportedStates) {
-        // The component's own evidence order is the agent's choice, so its first match is the default.
+        const item = { componentId: component.componentId, profileId: profile.profileId, stateId: state.stateId };
         const matches = component.evidenceIds.flatMap((evidenceId) =>
-          accepted.filter((item) => item.evidenceId === evidenceId)).filter((item) => {
-          const capture = item.provenance && item.provenance.kind !== "accepted-pack"
-            ? item.provenance.captureContext
-            : undefined;
-          // A linked evidence ID is the agent's record that the capture shows this component.
-          return component.evidenceIds.includes(item.evidenceId) &&
-            item.renderProfile?.profileId === profile.profileId && capture !== undefined &&
-            (capture.stateId ?? "default") === state.stateId;
-        });
+          accepted.filter((receipt) => receipt.evidenceId === evidenceId && isComponentFidelityEvidence(receipt, item, profile)));
         const existing = (start.fidelity ?? []).find((item) =>
           item.componentId === component.componentId &&
           item.profileId === profile.profileId &&
@@ -1027,10 +1016,10 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
         const receipt = matches.find((item) => item.evidenceId === existing?.evidenceId) ?? matches[0];
         if (!receipt) {
           cases.withoutEvidence++;
+          cases.missingComponents.push({ ...item, status: "evidence-missing", nextStep: componentFidelityCaptureAction(item) });
           continue;
         }
-        if (recorded.has(`${component.componentId}\0${profile.profileId}\0${state.stateId}`) &&
-            existing && existing.inputKey === componentFidelityInputKey(start, {
+        if (existing && existing.inputKey === componentFidelityInputKey(start, {
               componentId: component.componentId,
               evidenceId: receipt.evidenceId,
               profileId: profile.profileId,
@@ -4658,7 +4647,7 @@ export class PackCreatorWorkspaceService {
       ),
       tool(
         "pack_build",
-        "Complete the Component Pack after the coverage and fidelity checks. Set previewOnly to compile an isolated draft at any time after one component exists; the host then compares every case that has matching evidence.",
+        "Complete the Component Pack after the coverage and fidelity checks. Set previewOnly to compile an isolated draft after one component exists. The host compares cases with matching evidence and lists missing component regions with a next step.",
         { previewOnly: { type: "boolean" } },
         [],
         async (raw, signal, onExecutionStarted) => {
@@ -4711,7 +4700,7 @@ export class PackCreatorWorkspaceService {
           const comparisons = previewOnly && snapshot.build?.status === "succeeded"
             ? await this.compareOpenFidelityCases(window, signal)
             : null;
-          const nextCoverage = componentPackCoverage(snapshot);
+          const nextCoverage = componentPackCoverage(workspace.service.currentSnapshot());
           const consumerCheckPending = !previewOnly &&
             workspace.service.consumerCheckPending();
           return JSON.stringify({
@@ -5806,6 +5795,7 @@ export class PackCreatorWorkspaceService {
     matched: number;
     repaired: number;
     differences: Array<Record<string, unknown>>;
+    missingComponents: ReturnType<typeof openFidelityCases>["missingComponents"];
     withoutEvidence: number;
     failures: string[];
   }> {
@@ -5814,11 +5804,13 @@ export class PackCreatorWorkspaceService {
       matched: 0,
       repaired: 0,
       differences: [] as Array<Record<string, unknown>>,
+      missingComponents: [] as ReturnType<typeof openFidelityCases>["missingComponents"],
       withoutEvidence: 0,
       failures: [] as string[],
     };
     const cases = openFidelityCases(this.requireWorkspace(window).service.currentSnapshot());
     summary.withoutEvidence = cases.withoutEvidence;
+    summary.missingComponents = cases.missingComponents.slice(0, 12);
     summary.failures.push(...cases.failures);
     const { componentCases, patternCases } = cases;
     const limit = 60;
@@ -5831,6 +5823,13 @@ export class PackCreatorWorkspaceService {
       if (signal?.aborted || summary.compared >= limit) break;
       try {
         const result = await this.compareComponentScreenshots(window, item);
+        if (result.nextStep) {
+          summary.withoutEvidence++;
+          if (summary.missingComponents.length < 12) {
+            summary.missingComponents.push({ ...item, status: "evidence-missing", nextStep: result.nextStep });
+          }
+          continue;
+        }
         summary.compared++;
         if (result.status === "matched") summary.matched++;
         else summary.differences.push({
@@ -5885,11 +5884,23 @@ export class PackCreatorWorkspaceService {
       const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === args.evidenceId);
       const component = snapshot.candidate?.output.components.find((item) =>
         item.componentId === args.componentId);
-      if (!receipt || !component || !component.evidenceIds.includes(args.evidenceId)) {
-        throw new Error("The comparison evidence is not linked to the current component.");
+      const profile = snapshot.candidate?.output.compatibility.renderProfiles.find(({ profileId }) => profileId === args.profileId);
+      if (!profile || !component || !component.supportedStates.some(({ stateId }) => stateId === args.stateId)) {
+        throw new Error("Select a declared component, state, and render profile for the comparison.");
       }
-      if (receipt.representation !== "screenshot" || !isAcceptedPackEvidenceReview(receipt)) {
-        throw new Error("Review a source screenshot before comparing it with the preview.");
+      if (!receipt || !component.evidenceIds.includes(args.evidenceId) || !isComponentFidelityEvidence(receipt, args, profile)) {
+        return {
+          status: "evidence-missing",
+          threshold: componentCaptureLimits.differingPixelRatio,
+          colorThreshold: componentCaptureLimits.colorThreshold,
+          width: null, height: null,
+          comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
+          maskedPixels: 0, maskedPixelRatio: null,
+          dimensionDelta: { width: null, height: null },
+          gap: "A reviewed screenshot of the matching component region is missing.",
+          nextStep: componentFidelityCaptureAction(args),
+          overlayPng: null,
+        };
       }
       const previewBinding = await this.comparisonPreview(
         workspace, args.componentId, args.profileId, args.stateId, args.evidenceId);

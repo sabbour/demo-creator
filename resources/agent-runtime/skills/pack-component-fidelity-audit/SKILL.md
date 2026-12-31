@@ -17,6 +17,11 @@ Build the isolated preview with the Pack's reusable components and templates.
    Only the author can disable them. The limits are 5% differing pixels and
    4 CSS pixels for position or size; the boundaries pass. With strict checks
    off, an otherwise valid over-limit result is a warning, never a match.
+   Use a reviewed crop of the matching component, state, and profile.
+   Use the full page for page-pattern checks. If the host reports a missing
+   component region, follow `nextStep`: reuse a matching saved region or
+   request that region once in this run. Continue other work if the region
+   is unavailable. A missing capture is not a reason to edit the preview.
 2. **Check structure and behavior separately.** Verify exact content, tokens,
    icon identity, region and component order, required placements, focus,
    responsive overflow, and local control behavior. A passing pixel score

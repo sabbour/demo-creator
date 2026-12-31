@@ -955,6 +955,25 @@ viewport, scroll position, and DPR in the source and the isolated render.
 Check after fonts and layout settle. For motion, compare matching stable
 states, then check the recorded motion settings separately.
 
+**Component evidence scope ([#139](https://github.com/sabbour/demo-creator/issues/139), Proposed).**
+A component comparison needs a linked, reviewed screenshot cropped to the
+component's region. The engine checks the saved crop bounds against the
+viewport and checks the capture target, state, and render profile against the
+comparison case. A capture without an explicit state represents the default
+state. A full-viewport capture can still document where the component appears
+and serve as page-pattern evidence. It cannot score an individual component,
+even when the component links to it.
+
+The comparison engine applies the same evidence check to direct requests,
+automatic selection, and saved results. When no eligible capture exists, it
+reports the component, state, and profile as **Evidence missing** before
+rendering or scoring. The agent checks for an existing matching region first.
+If none exists, the agent requests the region once for that case in the current
+run, through the existing capture and review controls. If the region is
+unavailable, it reports the missing capture and continues other work. It does
+not repair the preview based on an evidence gap. The engine applies the same
+rules when it reuses a saved result.
+
 - **Pixels:** The strict default passes when at most **5%** of counted
   pixels differ; the inclusive boundary passes. Apply PACK-59's per-Pack
   option and keep a result above the limit as a warning when disabled.
@@ -3534,6 +3553,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
 | PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixtures previously verified the historical 1% boundary and an over-limit difference with an overlay; the 5% contract and strict/warning modes remain Planned. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
 | PACK-51 excludes text boxes from pixel scoring and checks the text separately. | Use a text-heavy menu fixture. Change letter-shape pixels within captured text boxes without changing text or style; verify the score and unmasked share stay the same. Change the text and each required style property in turn; verify that the case fails even when the pixel score passes. Shift a box by exactly 4 CSS pixels and by more than 4; verify that the position check accepts the boundary and reports the larger shift under the active policy. Change pixels outside the excluded regions and verify the 5% limit uses the remaining pixel count. Check that a mask hiding the state still causes an evidence gap. | Planned |
+| PACK-51 requires matching component evidence. | Link a reviewed page screenshot to a heading. Run both comparison paths and check for a heading capture request without a score, text differences, or a saved result. Repeat with a crop for the wrong target, state, or profile. Check that a stale result from the page screenshot cannot satisfy fidelity. Link a reviewed heading crop with the matching profile and no explicit state; both checks run for the default state. A page-pattern comparison still uses the full viewport. | Planned |
 | PACK-52 captures named page patterns. | On controlled local fixture pages, capture a resource list with its command bar and grid, an overview page, and a settings page. Check region order, component placement, spacing tokens, and responsive and scroll behavior. | Local Chromium fixtures in `component-capture-tools.test.ts` cover list, overview, settings, region order, grid columns, placement, spacing, scroll, and sticky behavior. Live Azure portal evidence remains Planned. |
 | PACK-52 preserves form fields while replacing real or sensitive values. | Observe a controlled two-step create wizard fixture in empty, filled, invalid, and disabled states. Verify groups, labels, required markers, field widths and spacing, help and validation positions, step navigation, and action order. Confirm `valueReplaced` marks a same-shape replacement and no original value leaves capture, including values echoed in messages. Verify no live input, clicks, or submissions. | Local Chromium fixtures cover retained field structure and styles, same-shape replacement, echoed validation redaction, groups, labels, markers, actions, and steps. Live Azure portal form evidence remains Planned. |
 | PACK-52 keeps layout reads within the approved capture scope. | Reject an unapproved origin, stale document, and out-of-scope page or overlay. Verify that a probe returns bounded layout facts without a page tree or raw markup. Report over-limit and incomplete reads as evidence gaps. | The host-owned layout probe uses existing browser bindings and bounded region, placement, and field limits. Live unapproved-origin and stale-document integration cases remain Planned. |
