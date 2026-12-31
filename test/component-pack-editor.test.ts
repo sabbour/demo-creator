@@ -161,6 +161,72 @@ test("required page coverage is screen-first and keeps legacy thresholds", () =>
     "legacy multiple IDs retain the one-example threshold");
 });
 
+test("required screen retry handles a previous whole-screen capture before a candidate exists", () => {
+  const snapshot = componentPackEditorFixture();
+  const attempt = snapshot.selectedEvidence.find(
+    (item) => item.evidenceId === "evidence-pattern-storage-accounts-desktop")!;
+  const profile = snapshot.brief.requestedCompatibility.renderProfiles[0]!;
+  attempt.groupId = "capture-home";
+  attempt.sourceId = "portal";
+  attempt.captureGeometry = {
+    cssWidth: profile.width,
+    cssHeight: profile.height,
+    pixelRatio: profile.dpr,
+    crop: null,
+  };
+  attempt.provenance = {
+    kind: "public-web",
+    url: "https://portal.azure.com",
+    workspaceId: snapshot.workspaceId,
+    workspaceRevision: snapshot.revision,
+    workspaceGeneration: 1,
+    browserId: "00000000-0000-4000-0000-000000000000",
+    browserOwnerGeneration: 1,
+    navigationGeneration: 1,
+    captureContext: {
+      referenceId: "portal",
+      surfaceId: "home",
+      targetId: "portal-home",
+      profileId: profile.profileId,
+      stateDescription: "Portal Home",
+      stateId: "default",
+    },
+  };
+  snapshot.selectedEvidence = [attempt];
+  snapshot.brief.sourceIds = ["portal"];
+  snapshot.brief.surfaces = [{ surfaceId: "home", description: "Portal Home" }];
+  snapshot.coveragePlan = {
+    schemaVersion: 1,
+    pages: {
+      "list-browse": {
+        status: "planned",
+        patternIds: ["portal-home"],
+        requiredPatternIds: ["portal-home"],
+      },
+    },
+    components: [],
+  };
+  snapshot.captureSession = {
+    sessionId: "session-home",
+    origin: "https://portal.azure.com",
+    frozen: false,
+    digest: null,
+    tuples: [{
+      groupId: "capture-home",
+      documentUrl: "https://portal.azure.com/",
+      documentHash: null,
+      resources: [],
+      reason: "document-body-missing",
+    }],
+  };
+  snapshot.candidate = null;
+
+  const gap = componentPackCoverage(snapshot).gaps.find(
+    (item) => item.missing.includes("portal-home"))!;
+  assert.match(gap.suggestedNextAction,
+    /Use pack_capture_evidence once after a new approved page load.*targetId portal-home.*Capture the full viewport\./u);
+});
+
 test("Component Pack history keeps 37 decisions and minimum coverage distinct", () => {
   const snapshot = componentPackCaptureHistoryFixture();
   const model = componentPackEditorModel(snapshot);
