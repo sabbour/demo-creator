@@ -7297,7 +7297,7 @@ export class PackCreatorWorkspaceService {
       }
     }
     workspace.service.preflightCaptureGroup(
-      [],
+      groupReceipts.map((item) => item.receipt),
       capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity
         ? {
           groupId: evidenceId,
@@ -7307,7 +7307,6 @@ export class PackCreatorWorkspaceService {
         }
         : undefined,
     );
-    this.markEarlierCaptureChoicesStale(window, capture);
     for (const item of groupReceipts) {
       workspace.evidenceStore.register(item.receipt, {
         bytes: new Uint8Array(item.bytes),
@@ -7319,6 +7318,7 @@ export class PackCreatorWorkspaceService {
       workspace.service.recordCaptureIdentity(evidenceId, identityRead?.tuple ?? null, capture.provenance.url,
         identityRead ? identityRead.reason : "observation-unavailable");
     }
+    this.markEarlierCaptureChoicesStale(window, capture);
     const selected = workspace.evidenceStore.reviewItems(
       workspace.service.currentSnapshot().selectedEvidence.map((item) => item.evidenceId),
     ).find((item) => item.receipt.evidenceId === evidenceId);
@@ -12410,7 +12410,7 @@ export class PackCreatorWorkspaceService {
     let registered = false;
     try {
       workspace.service.preflightCaptureGroup(
-        groupReceipts.map((item) => item.receipt),
+        [],
         provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity
           ? {
             groupId: evidenceId,
