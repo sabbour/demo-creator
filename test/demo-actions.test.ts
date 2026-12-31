@@ -445,8 +445,73 @@ test("orientation stays on the initial screen and later cues disambiguate compet
     assert.equal(path.problem, undefined);
     assert.deepEqual(path.interactions.map((item) => item.interactionId), ["second", "edit"]);
   }
+  story.cues[1]!.actions = [{ id: "selected", kind: "click", summary: "Open a project.", target: "project" }];
+  assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 3.*reachable type interaction.*archive/u);
+  story.cues[1]!.actions = [];
   story.cues[1]!.narration = "Open the archive.";
   assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 3.*reachable type interaction.*archive/u);
   story.cues[1]!.narration = "Open notifications.";
   assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 2.*reachable transition/u);
+  story.cues[1]!.narration = "Open a project.";
+  manifest.interactions = manifest.interactions.map((item) => item.interactionId === "first"
+    ? { ...item, target: "project-alpha" } : item);
+  manifest.screens[0]!.controls = [{ target: "project-alpha", kind: "click" }, { target: "project-beta", kind: "click" }];
+  assert.deepEqual(prototypeGoalPath(story, manifest).interactions.map((item) => item.interactionId), ["second", "edit"]);
+  story.cues.pop();
+  assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 2.*multiple reachable destinations/u);
+  story.cues.push({ id: "return", narration: "Return to home.", actions: [] });
+  manifest.screens[2]!.controls = [...manifest.screens[2]!.controls, { target: "back", kind: "click" }];
+  manifest.interactions = [...manifest.interactions,
+    { interactionId: "back", screenId: "draft", target: "back", kind: "click", destinationScreenId: "home" }];
+  assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 2.*multiple reachable destinations/u);
+});
+
+test("a cue can click a local control before its final navigation", () => {
+  const story: Story = { cues: [{ id: "browse", narration: "Click Other, then open details.", actions: [
+    { id: "first", kind: "click", summary: "Click Other.", target: "other", prototypeInteraction: { interactionId: "other" } },
+    { id: "second", kind: "click", summary: "Open details.", target: "go", prototypeInteraction: { interactionId: "go" } },
+  ] }] };
+  const clicks = () => prototypeGoalPath(story, applied.manifest).interactions.map((item) => item.interactionId);
+  assert.deepEqual(clicks(), ["other", "go"]);
+  for (const action of story.cues[0]!.actions) delete action.prototypeInteraction;
+  assert.deepEqual(clicks(), ["other", "go"]);
+  story.cues[0]!.actions.reverse();
+  assert.match(prototypeGoalPath(story, applied.manifest).problem!, /Cue 1.*transition/u);
+});
+
+test("a generated proposal must keep required interactions in order even for narration-only cues", async () => {
+  const story: Story = { cues: [{ id: "first", narration: "Enter a name.", actions: [] },
+    { id: "second", narration: "Click Other.", actions: [] }] };
+  const state = await setup(story);
+  try {
+    const after: Story = { cues: story.cues.map((cue) => ({ ...cue, prototypeScreenId: "home" })) };
+    after.cues[1]!.actions = [{ id: "other", kind: "click", summary: "Click Other.", target: "other",
+      prototypeInteraction: { interactionId: "other" } }];
+    state.set({ message: "Review.", story: after, a2uiMessages: [] });
+    await assert.rejects(state.chat.sendMessage("Generate actions.", "edition-1", "model"), /needs the type interaction "name".*home/u);
+    after.cues[1]!.actions.push(mapped.cues[0]!.actions[0]!);
+    assert.throws(() => normalizeDemoProposal(story, after, applied.manifest), /click interaction "other".*Story order/u);
+    after.cues[0]!.actions = [after.cues[1]!.actions.pop()!];
+    assert.deepEqual(normalizeDemoProposal(story, after, applied.manifest), after);
+    assert.deepEqual(state.store.getSavedProject().editions[0]!.story, story);
+  } finally { await state.directory.cleanup(); }
+});
+
+test("action generation receives the complete pinned path and never a failed prefix", async () => {
+  const state = await setup(goalStory);
+  try {
+    state.artifact({ ...applied, manifest: goalManifest });
+    const preview = await state.chat.prepareRequest("Generate actions.", "edition-1", "model");
+    const prompt = validateChatSinglePrompt(JSON.parse(preview.prompt));
+    assert.deepEqual(prompt.demo?.goalPath, [
+      { screenId: "welcome", interactionId: "show" }, { screenId: "catalog", interactionId: "record" },
+      { screenId: "record", interactionId: "return" }, { screenId: "catalog", interactionId: "form" },
+      { screenId: "entry-form", interactionId: "name" },
+    ]);
+    assert.deepEqual(prompt.story, goalStory);
+    state.chat.cancelPreparedRequest(preview.consentId);
+    state.artifact({ ...applied, manifest: { ...goalManifest, interactions: goalManifest.interactions.slice(0, -1) } });
+    const missing = await state.chat.prepareRequest("Generate actions.", "edition-1", "model");
+    assert.equal(validateChatSinglePrompt(JSON.parse(missing.prompt)).demo?.goalPath, undefined);
+  } finally { await state.directory.cleanup(); }
 });
