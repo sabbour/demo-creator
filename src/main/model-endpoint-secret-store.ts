@@ -152,8 +152,10 @@ export async function publishConnection(
       throw new Error(safeStorageUnavailableMessage);
     }
   }
+  let published = false;
   try {
     await publish();
+    published = true;
     if (oldSlot && oldSlot !== newSlot) {
       try {
         if (previous?.credentialRevision && (previous.auth === "apiKey" ||
@@ -163,11 +165,12 @@ export async function publishConnection(
         await store?.removeKey(oldSlot);
       } catch {
         await restore();
+        published = false;
         throw new Error(safeStorageUnavailableMessage);
       }
     }
   } catch (error) {
-    if (stage) await store?.removeKey(newSlot).catch(() => undefined);
+    if (stage && !published) await store?.removeKey(newSlot).catch(() => undefined);
     throw error;
   }
 }

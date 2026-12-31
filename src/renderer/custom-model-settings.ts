@@ -73,9 +73,20 @@ export interface CustomModelSettingsApi {
       endpoint: string;
       deployment: string;
       keySaved: boolean;
+      configRevision?: string;
     } | null>;
-    save(endpoint: string, deployment: string, draftKey?: string): Promise<{ keySaved: boolean }>;
-    test(endpoint: string, deployment: string, draftKey?: string): Promise<string>;
+    save(
+      endpoint: string,
+      deployment: string,
+      draftKey?: string,
+      configRevision?: string,
+    ): Promise<{ keySaved: boolean; configRevision?: string }>;
+    test(
+      endpoint: string,
+      deployment: string,
+      draftKey?: string,
+      configRevision?: string,
+    ): Promise<string>;
   };
   setDefaultModel?(role: string, modelId: string): Promise<void>;
 }
@@ -627,13 +638,15 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   const decision = new CustomEndpointSettingsController(api, "decision");
   const controller = chat;
   const controllers = [chat, decision];
-  const editorOpeners = new Map<"chat" | "decision", HTMLElement>();
+  const editorOpeners = new Map<"chat" | "decision", string>();
   let busy = "";
   let actionError = "";
   let actionErrorRole: "chat" | "decision" | null = null;
   let hostedEndpoint = "";
   let hostedDeployment = "";
   let hostedKey = "";
+  let hostedConfigRevision: string | undefined;
+  let pendingFocusId = "";
   let hostedKeySaved = false;
   let hostedStatus = "";
 
@@ -643,12 +656,26 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   const onInput = (element: HTMLElement, update: (value: string) => void) => {
     element.addEventListener("input", () => update(queryInput(element)?.value ?? ""));
   };
-  const focus = (id: string) => queueMicrotask(() =>
-    host.querySelector<HTMLElement>(`#${CSS.escape(id)}`)?.focus());
+  const applyFocus = (id: string) => queueMicrotask(() => {
+    const target = host.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
+    const control = target?.matches("input, textarea, button, [role='combobox']")
+      ? target
+      : target?.querySelector<HTMLElement>("input, textarea, button, [role='combobox']");
+    (control ?? target)?.focus();
+  });
+  const focus = (id: string) => {
+    pendingFocusId = id;
+    applyFocus(id);
+  };
   const render = () => {
     host.replaceChildren();
     host.setAttribute("aria-busy", String(Boolean(busy)));
     host.append(renderChatSection(), renderDecisionSection());
+    if (pendingFocusId) {
+      const id = pendingFocusId;
+      pendingFocusId = "";
+      applyFocus(id);
+    }
   };
   const run = async (
     label: string,
@@ -1025,7 +1052,14 @@ export function customModelSettings(api: CustomModelSettingsApi): {
           focus(`${controller.role}-add-endpoint`);
         } else {
           const firstError = Object.keys(controller.fieldErrors)[0];
-          if (firstError) focus(`${controller.role}-${firstError.replace("model-", "model-")}`);
+          if (firstError) {
+            const field = firstError.startsWith("model-")
+              ? firstError
+              : firstError === "baseUrl"
+                ? "endpoint-url"
+                : `endpoint-${firstError}`;
+            focus(`${controller.role}-${field}`);
+          }
         }
       }, { primary: true, target: controller.role }),
       fluentButton("Cancel", {
@@ -1033,7 +1067,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
         onClick: () => {
           controller.cancel();
           render();
-          editorOpeners.get(controller.role)?.focus();
+          focus(editorOpeners.get(controller.role) ?? `${controller.role}-add-endpoint`);
         },
       }),
     );
@@ -1079,9 +1113,11 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       controls.className = "section-actions";
       controls.append(
         fluentButton("Edit", {
+          id: `${controller.role}-edit-${endpoint.id}`,
           disabled: Boolean(busy),
-          onClick: (event: Event) => {
-            editorOpeners.set(controller.role, event.currentTarget as HTMLElement);
+          onClick: () => {
+            const openerId = `${controller.role}-edit-${endpoint.id}`;
+            editorOpeners.set(controller.role, openerId);
             controller.edit(endpoint);
             render();
             focus(`${controller.role}-endpoint-name`);
@@ -1128,9 +1164,11 @@ export function customModelSettings(api: CustomModelSettingsApi): {
         );
         modelRow.element.classList.add("custom-model-row");
         const test = fluentButton("Test", {
+          id: `${controller.role}-test-${endpoint.id}-${model.id}`,
           disabled: Boolean(busy),
-          onClick: (event: Event) => {
-            editorOpeners.set(controller.role, event.currentTarget as HTMLElement);
+          onClick: () => {
+            const openerId = `${controller.role}-test-${endpoint.id}-${model.id}`;
+            editorOpeners.set(controller.role, openerId);
             controller.edit(endpoint);
             void run("Test", async () => {
               await controller.test(controller.draft!.models.find(item => item.sourceId === model.id)!.key);
@@ -1148,7 +1186,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
         disabled: Boolean(busy),
         appearance: "primary",
         onClick: (event: Event) => {
-          editorOpeners.set(controller.role, event.currentTarget as HTMLElement);
+          editorOpeners.set(controller.role, `${controller.role}-add-endpoint`);
           controller.add();
           render();
           focus(`${controller.role}-endpoint-name`);
@@ -1222,11 +1260,13 @@ export function customModelSettings(api: CustomModelSettingsApi): {
           inputValue(endpoint),
           inputValue(deployment),
           inputValue(key) || undefined,
+          hostedConfigRevision,
         );
         hostedEndpoint = inputValue(endpoint);
         hostedDeployment = inputValue(deployment);
         hostedKeySaved = result?.keySaved ?? hostedKeySaved;
         hostedKey = "";
+        hostedConfigRevision = result?.configRevision ?? hostedConfigRevision;
         hostedStatus = "Decision-1 connection saved.";
       }, { primary: true, target: "hosted" }),
       actionButton("Test connection", async () => {
@@ -1234,6 +1274,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
           inputValue(endpoint),
           inputValue(deployment),
           inputValue(key) || undefined,
+          hostedConfigRevision,
         ) ?? "Decision-1 is not connected.";
       }, { target: "hosted" }),
     );
@@ -1261,6 +1302,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       hostedEndpoint = connection.endpoint;
       hostedDeployment = connection.deployment;
       hostedKeySaved = connection.keySaved;
+      hostedConfigRevision = connection.configRevision;
     }
     render();
   };
@@ -1274,6 +1316,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       hostedEndpoint = "";
       hostedDeployment = "";
       hostedKey = "";
+      hostedConfigRevision = undefined;
       hostedKeySaved = false;
       hostedStatus = "";
       actionError = "";

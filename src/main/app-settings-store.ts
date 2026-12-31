@@ -347,6 +347,7 @@ export class AppSettingsStore {
   async saveCustomModelEndpoint(
     endpoint: CustomModelEndpoint,
     extraAllowedHosts: readonly string[] = [],
+    onPublished?: () => void,
   ): Promise<{ endpoint: CustomModelEndpoint; previousEndpoint: CustomModelEndpoint | null }> {
     const parsed = customModelEndpointSchema.parse(endpoint);
     const normalizedBaseUrl = normalizeModelEndpointBaseUrl(
@@ -368,11 +369,11 @@ export class AppSettingsStore {
         : [...existing, normalized];
       customModelEndpointsListSchema.parse(next);
       document.customModelEndpoints = next;
-    });
+    }, onPublished);
     return { endpoint: structuredClone(normalized), previousEndpoint };
   }
 
-  async removeCustomModelEndpoint(id: string): Promise<boolean> {
+  async removeCustomModelEndpoint(id: string, onPublished?: () => void): Promise<boolean> {
     let removed = false;
     await this.update(document => {
       const existing = document.customModelEndpoints ?? [];
@@ -383,7 +384,7 @@ export class AppSettingsStore {
       } else {
         delete document.customModelEndpoints;
       }
-    });
+    }, onPublished);
     return removed;
   }
 
@@ -402,6 +403,7 @@ export class AppSettingsStore {
   async saveDecisionConnection(
     connection: DecisionConnection,
     extraAllowedHosts: readonly string[] = [],
+    onPublished?: () => void,
   ): Promise<{ connection: DecisionConnection; previousConnection: DecisionConnection | null }> {
     const parsed = decisionConnectionSchema.parse(connection);
     const normalizedEndpoint = normalizeDecisionEndpoint(parsed.endpoint, { extraAllowedHosts });
@@ -415,18 +417,18 @@ export class AppSettingsStore {
         ? structuredClone(document.decisionConnection)
         : null;
       document.decisionConnection = normalized;
-    });
+    }, onPublished);
     return { connection: structuredClone(normalized), previousConnection };
   }
 
-  async removeDecisionConnection(): Promise<boolean> {
+  async removeDecisionConnection(onPublished?: () => void): Promise<boolean> {
     let removed = false;
     await this.update(document => {
       if (document.decisionConnection !== undefined) {
         removed = true;
         delete document.decisionConnection;
       }
-    });
+    }, onPublished);
     return removed;
   }
 
@@ -591,7 +593,7 @@ export class AppSettingsStore {
     });
   }
 
-  private update(change: (document: DocumentV2) => void): Promise<void> {
+  private update(change: (document: DocumentV2) => void, onPublished?: () => void): Promise<void> {
     const write = this.queue.then(async () => {
       await this.ensureLoaded();
       const next = structuredClone(this.document);
@@ -599,6 +601,7 @@ export class AppSettingsStore {
       await this.writeDocument(next);
       this.document = next;
       this.migrationWarning = null;
+      onPublished?.();
     });
     this.queue = write.catch(() => undefined);
     return write;

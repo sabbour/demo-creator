@@ -740,8 +740,9 @@ type ResolvedPackDecisionClient = {
   client: FoundryDecisionClient | CustomDecisionClient;
   signal: AbortSignal;
 } | null;
-const runDrivers = new WeakMap<AbortSignal, Promise<ResolvedPackDecisionClient>>();
-const runDriverSignals = new WeakMap<AbortSignal, AbortSignal>();
+type CopilotRun = NonNullable<ReturnType<CopilotService["currentRun"]>>;
+const runDrivers = new WeakMap<CopilotRun, Promise<ResolvedPackDecisionClient>>();
+const runDriverSignals = new WeakMap<CopilotRun, AbortSignal>();
 const driverBindings = new Map<string, AbortController>();
 
 function invalidatePackDecisionClient(endpointId?: string): void {
@@ -789,7 +790,7 @@ async function loadPackDecisionClient(): Promise<ResolvedPackDecisionClient> {
 }
 
 function resolvePackDecisionClient(): Promise<ResolvedPackDecisionClient> {
-  const run = copilot.currentRequestSignal();
+  const run = copilot.currentRun();
   if (!run) return loadPackDecisionClient();
   const pending = runDrivers.get(run) ?? loadPackDecisionClient().then(resolved => {
     if (resolved) runDriverSignals.set(run, resolved.signal);
@@ -817,7 +818,7 @@ copilot.setBrowserToolsProvider((taskName) => {
       : copilot.canvasTools()
     : [];
   if (taskName?.startsWith("pack-")) {
-    if (copilot.currentRequestSignal()) void resolvePackDecisionClient().catch(() => undefined);
+    if (copilot.currentRun()) void resolvePackDecisionClient().catch(() => undefined);
     const control = mainWindow ? browserAgentControls.get(mainWindow.id) : undefined;
     const exploreTool = control ? buildBrowserExploreTool({
       control: {
@@ -836,8 +837,8 @@ copilot.setBrowserToolsProvider((taskName) => {
       },
       signal: () => copilot.currentRequestSignal(),
       mode: "active",
-      scroll: async (direction, signal, approval) => {
-        await control.scrollBrowserPage(direction, owner, signal, approval);
+      scroll: async (direction, snapshot, signal, approval) => {
+        await control.scrollBrowserPage(direction, snapshot, owner, signal, approval);
       },
       generateText: async (goal) => {
         const text = extractGoalText(goal);
@@ -2146,7 +2147,7 @@ function createWindow(): void {
       return resolved?.client instanceof CustomDecisionClient || resolved?.signal.aborted ? null : resolved;
     },
     getDecisionSignal: () => {
-      const run = copilot.currentRequestSignal();
+      const run = copilot.currentRun();
       return run && runDriverSignals.get(run);
     },
     getRequestSignal: () => copilot.currentRequestSignal(),
@@ -2458,6 +2459,12 @@ function createWindow(): void {
           }
         )
           .then(() => {
+            if (process.env.DEMO_CREATOR_SMOKE_PROVIDERS_ONLY === "true") {
+              smokeFinished = true;
+              console.log("[electron-smoke] provider-only check passed");
+              app.quit();
+              return;
+            }
             if (electronSmokeC4Only) {
               smokeFinished = true;
               console.log("[electron-smoke] C4 project lifecycle passed");

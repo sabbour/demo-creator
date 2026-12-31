@@ -704,7 +704,12 @@ test("explorePackBrowser passes element state and recentActions, blocks repeated
   const legit = await explorePackBrowser({
     goal: "Scroll and fill",
     mode: "active",
-    scroll: async () => { scrolls += 1; },
+    scroll: async (direction, seen) => {
+      assert.equal(direction, "down");
+      assert.equal(seen.documentKey, "doc-static");
+      assert.equal(seen.revision, step);
+      scrolls += 1;
+    },
     control: {
       captureBrowserElementSnapshot: async () => ({
         ...snapshot(step + 1),

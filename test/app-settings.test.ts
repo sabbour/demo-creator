@@ -464,7 +464,7 @@ test("custom endpoints keep metadata and keys separate, keep key on label edit, 
     assert.equal(JSON.stringify(listed).includes(secretA), false);
 
     // Label edit preserves key
-    await save(trusted, { endpoint: { ...endpointA, name: "Foundry A Renamed" } });
+    await save(trusted, { endpoint: { ...await store.getCustomModelEndpoint(endpointA.id), name: "Foundry A Renamed" } });
     assert.deepEqual(await keyStatus(trusted, { endpointId: "foundry-a" }), {
       configured: true,
       available: true,
@@ -476,7 +476,7 @@ test("custom endpoints keep metadata and keys separate, keep key on label edit, 
     assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), null);
 
     // Destination change deletes old key
-    const changed = { ...endpointA, baseUrl: "https://contoso-other.services.ai.azure.com/openai/v1" };
+    const changed = { ...original, baseUrl: "https://contoso-other.services.ai.azure.com/openai/v1" };
     await assert.rejects(save(trusted, { endpoint: changed }), /Replace or clear/);
     await save(trusted, { endpoint: changed, keyAction: "clear" });
     assert.deepEqual(await keyStatus(trusted, { endpointId: "foundry-a" }), {
@@ -487,7 +487,7 @@ test("custom endpoints keep metadata and keys separate, keep key on label edit, 
     assert.equal(await secretStore.getKey(credentialSlot(original)), null);
 
     // Re-save key, then remove endpoint -> key deleted
-    await save(trusted, { endpoint: endpointA, apiKey: secretB });
+    await save(trusted, { endpoint: await store.getCustomModelEndpoint(endpointA.id), apiKey: secretB });
     const replaced = (await store.getCustomModelEndpoint("foundry-a"))!;
     assert.equal((await readCredentials(secretStore, replaced)).apiKey, secretB);
     await remove(trusted, { endpointId: "foundry-a" });
@@ -565,7 +565,7 @@ test("unbound keys require re-entry and draft tests cannot borrow credentials ac
       { baseUrl: `${endpoint.baseUrl}/other` }, { type: "openai" }, { auth: "none" },
       { wireApi: "responses" }, { role: "decision" }, { baseUrl: "https://other.openai.azure.com" },
     ]) {
-      const result = await probe({}, { ...selection, endpoint: { ...endpoint, ...edit }, keyAction: "keep" });
+      const result = await probe({}, { ...selection, endpoint: { ...saved.endpoint, ...edit }, keyAction: "keep" });
       assert.equal(result.ok, false);
     }
     assert.equal(hits.length, 2);
@@ -574,7 +574,7 @@ test("unbound keys require re-entry and draft tests cannot borrow credentials ac
     assert.equal(hits.length, 2);
     readable = true;
     writable = false;
-    await assert.rejects(save({}, { endpoint, apiKey: "replacement" }), /storage/i);
+    await assert.rejects(save({}, { endpoint: saved.endpoint, apiKey: "replacement" }), /storage/i);
     await assert.rejects(handlers.get(appSettingsChannels.removeCustomModelEndpoint)!({}, { endpointId: endpoint.id }), /storage/i);
     const restarted = new AppSettingsStore(directory);
     assert.equal((await restarted.getModelDefaults()).defaults.chat, "stable/m");
@@ -626,9 +626,15 @@ test("Browser selections persist independently, and a late Test cannot approve a
     const late = probe({}, testPayload);
     await requested;
     assert.equal(url, "https://demo.openai.azure.com/openai/v1/responses");
+    const stale = { ...structuredClone(saved), name: "Older edit" };
     saved.models[0].deployment = "second";
     saved.readyModelIds = ["rank"];
-    await save({}, { endpoint: saved });
+    const updated = (await save({}, { endpoint: saved })).endpoint;
+    assert.equal(updated.credentialRevision, stale.credentialRevision);
+    assert.notEqual(updated.configRevision, stale.configRevision);
+    await assert.rejects(save({}, { endpoint: stale }), /saved connection changed/);
+    assert.equal((await probe({}, { ...testPayload, endpoint: stale })).code, "endpoint_invalid");
+    assert.equal((await settings.getCustomModelEndpoint(endpoint.id))?.models[0]?.deployment, "second");
     finish();
     assert.equal((await late).ok, false);
     assert.deepEqual((await settings.getCustomModelEndpoint(endpoint.id))?.readyModelIds, []);
@@ -779,12 +785,18 @@ test("registerAppSettingsIpc invokes onDecisionConfigChanged when Decision setti
   try {
     const store = new AppSettingsStore(directory);
     const keys = new Map<string, string>();
+    const invalidationsAtDelete: number[] = [];
+    let failDelete = false;
     const secretStore = {
       isAvailable: () => true,
       getKeyStatus: async (id: string) => ({ configured: keys.has(id), available: true, error: null }),
       getKey: async (id: string) => keys.get(id) ?? null,
       setKey: async (id: string, value: string) => { keys.set(id, value); },
-      removeKey: async (id: string) => { keys.delete(id); },
+      removeKey: async (id: string) => {
+        invalidationsAtDelete.push(invalidations);
+        if (failDelete) throw new Error("Storage unavailable.");
+        keys.delete(id);
+      },
     } as unknown as ModelEndpointSecretStore;
 
     const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
@@ -827,12 +839,25 @@ test("registerAppSettingsIpc invokes onDecisionConfigChanged when Decision setti
 
     await handlers.get(appSettingsChannels.setDecisionConnectionKey)!({}, { apiKey: "secret-2" });
     assert.equal(invalidations, 4);
+    assert.deepEqual(invalidationsAtDelete, [4]);
 
     await handlers.get(appSettingsChannels.removeDecisionConnectionKey)!({});
     assert.equal(invalidations, 5);
 
     await handlers.get(appSettingsChannels.removeDecisionConnection)!({});
     assert.equal(invalidations, 6);
+
+    await handlers.get(appSettingsChannels.saveDecisionConnection)!({}, {
+      connection: { endpoint: "https://contoso.services.ai.azure.com", deployment: "original", auth: "apiKey" },
+      apiKey: "fixture",
+    });
+    const original = (await store.getDecisionConnection()).connection!;
+    failDelete = true;
+    await assert.rejects(handlers.get(appSettingsChannels.removeDecisionConnection)!({}), /storage/i);
+    assert.equal(invalidationsAtDelete.at(-1), 8);
+    assert.equal(invalidations, 9);
+    assert.deepEqual((await store.getDecisionConnection()).connection, original);
+    assert.equal((await readCredentials(secretStore, original)).apiKey, "fixture");
 
     unregister();
   } finally {

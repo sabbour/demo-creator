@@ -139,7 +139,8 @@ export interface PackBrowserExploreOptions {
   mode?: "shadow" | "active";
   now?: () => number;
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
-  scroll?: (direction: "up" | "down", signal: AbortSignal, approval?: { start(): void; end(): void }) => Promise<void>;
+  scroll?: (direction: "up" | "down", snapshot: BrowserElementSnapshot, signal: AbortSignal,
+    approval?: { start(): void; end(): void }) => Promise<void>;
   quickChecks?: {
     expectedSite?: string;
     pageReady?: boolean;
@@ -433,7 +434,7 @@ export async function explorePackBrowser(
         if (!options.scroll) {
           return stop(observations, decisions, step + 1, acted, "error", "Scrolling is unavailable; the main model resumes.");
         }
-        await options.scroll(operation.value === "SCROLL_UP" ? "up" : "down", signals, custom ? onApprovalWait : undefined);
+        await options.scroll(operation.value === "SCROLL_UP" ? "up" : "down", snapshot, signals, custom ? onApprovalWait : undefined);
         history.push({
           step: step + 1,
           operation: operation.value,

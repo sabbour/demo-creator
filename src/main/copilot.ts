@@ -734,6 +734,7 @@ export class CopilotService {
   }
   private activeRequestUsesBrowserTools = false;
   private activeRequestController: AbortController | undefined;
+  private activeRun: { id: string } | undefined;
   private activePackActivity?: (update: PackChatActivityUpdate) => void;
   private activePackToolContext?: {
     requestId: string | undefined;
@@ -1140,6 +1141,10 @@ export class CopilotService {
 
   currentRequestSignal(): AbortSignal | undefined {
     return this.activeRequestController?.signal;
+  }
+
+  currentRun(): Readonly<{ id: string }> | undefined {
+    return this.activeRun;
   }
 
   reportBrowserToolProgress(
@@ -3176,6 +3181,8 @@ export class CopilotService {
     if (signal?.aborted) throw new Error("The Copilot request was stopped.");
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
     let requestController = new AbortController();
+    const runId = randomUUID();
+    this.activeRun = { id: runId };
     this.activeRequestController = requestController;
     const allBrowserTools = includeBrowserTools ? this.browserToolsProvider?.(taskName) ?? [] : [];
     const rawBrowserTools = readOnly
@@ -3224,7 +3231,6 @@ export class CopilotService {
     this.activeRequestUsesBrowserTools = browserTools.length > 0;
 
     const client = this.client;
-    const runId = randomUUID();
     const requestQueuedAt = performance.now();
     const diagnosticBase = {
       runId,
@@ -4045,6 +4051,7 @@ export class CopilotService {
       }
       if (this.activeRequestController === requestController) {
         this.activeRequestController = undefined;
+        this.activeRun = undefined;
       }
       if (this.deferredReadinessCheck) {
         const forceFreshClient = this.deferredFreshReadinessCheck;

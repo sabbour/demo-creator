@@ -10,6 +10,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const smokeRunId = `${process.pid}-${Date.now()}`;
 const startupOnly = process.argv.includes("--startup-only");
+const providersOnly = process.argv.includes("--providers-only");
 const projectArgumentIndex = process.argv.indexOf("--project");
 const projectArgument = projectArgumentIndex < 0 ? undefined : process.argv[projectArgumentIndex + 1];
 if (projectArgumentIndex >= 0 && (!projectArgument || projectArgument.startsWith("--"))) {
@@ -31,11 +32,15 @@ const packagedExecutable = packagedArgument ? path.resolve(packagedArgument) : u
 if (packagedExecutable) {
   await access(packagedExecutable);
 }
-const baseline = (demoEditorOnly || startupOnly) && process.env.DEMO_CREATOR_SMOKE_BASELINE
+const baseline = (demoEditorOnly || startupOnly || providersOnly) &&
+  process.env.DEMO_CREATOR_SMOKE_BASELINE
   ? path.resolve(process.env.DEMO_CREATOR_SMOKE_BASELINE)
   : tmpdir();
 const workspace = path.join(baseline, `.electron-smoke-workspace-${smokeRunId}`);
 const artifactsDirectory = path.join(baseline, `demo-creator-smoke-artifacts-${smokeRunId}`);
+if (providersOnly) {
+  console.log(`[electron-smoke] provider screenshots: ${artifactsDirectory}`);
+}
 const startupScreenshotPath = path.join(artifactsDirectory, "packaged-startup.png");
 if (c2VisualOnly) {
   console.log(`[electron-smoke] C2 screenshots: ${artifactsDirectory}`);
@@ -316,6 +321,7 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_PROJECT_CREATION_ONLY: projectCreationOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_DEMO_EDITOR_ONLY: demoEditorOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_STARTUP_ONLY: startupOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_PROVIDERS_ONLY: providersOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_RECENT_A: startupProjectPath,
   DEMO_CREATOR_SMOKE_RECENT_B: recentProjectBPath,
   DEMO_CREATOR_SMOKE_RECENT_MISSING: recentMissingPath,
@@ -385,7 +391,9 @@ try {
   try {
     if ((await readFile(marker, "utf8")) === markerText) {
       await rm(workspace, { recursive: true, force: true });
-      if (!startupOnly) await rm(artifactsDirectory, { recursive: true, force: true });
+      if (!startupOnly && !providersOnly) {
+        await rm(artifactsDirectory, { recursive: true, force: true });
+      }
     }
   } catch (error) {
     if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") {
