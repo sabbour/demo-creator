@@ -200,6 +200,7 @@ test("cancel releases immediately and a late picker cannot clear a newer reserva
   const start = service.start({ reservationId: id, editionId: "demo", version: "version", mode: "silent" }, 7);
   await new Promise((resolve) => setImmediate(resolve));
   await service.cancel(id, 7);
+  assert.deepEqual(closes, ["close"]);
   const retry = service.reserve(8);
   picker.resolve({ canceled: false, filePath: "C:\\export\\late.mp4" });
   await assert.rejects(start, /cancelled/u);
@@ -221,6 +222,25 @@ test("failed picker and preflight release the reservation", async () => {
   );
   const third = service.reserve(1);
   await service.cancel(third, 1);
+});
+
+test("cancelling before video tools resolve closes their late guard once", async () => {
+  const { service } = await serviceHarness();
+  const ready = deferred<{ directory: string; guard: { check(): Promise<void>; close(): Promise<void> } }>();
+  const closes: string[] = [];
+  (service as unknown as { tools: { requireReady(): Promise<unknown> } }).tools = {
+    requireReady: () => ready.promise,
+  };
+  const id = service.reserve(3);
+  const start = service.start({ reservationId: id, editionId: "demo", version: "version", mode: "silent" }, 3);
+  await new Promise((resolve) => setImmediate(resolve));
+  await service.cancel(id, 3);
+  ready.resolve({
+    directory: "C:\\tools",
+    guard: { check: async () => {}, close: async () => { closes.push("close"); } },
+  });
+  await assert.rejects(start, /cancelled/u);
+  assert.deepEqual(closes, ["close"]);
 });
 
 test("main process permits one pending or active export globally", async () => {
