@@ -1312,6 +1312,7 @@ export const componentPackAutoContinueLimit = 5;
 export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
   fingerprint: string;
   coverage: number[];
+  matchedCases: string[];
 } {
   const output = snapshot.candidate?.output;
   const coverage = componentPackCoverage(snapshot);
@@ -1321,9 +1322,8 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
     ...coverage.buildingBlocks.map((item) =>
       Number((item.status === "supported" || item.status === "absent") && !item.gap)),
     coverage.states.count,
-    coverage.components.count,
-    coverage.patterns.count,
-    Number(snapshot.build?.status === "succeeded"),
+    coverage.components.matchedCount,
+    coverage.patterns.matchedCount,
   ];
   return {
     fingerprint: sha256(new TextEncoder().encode(JSON.stringify({
@@ -1331,6 +1331,8 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
       components: output?.components ?? [],
       dependencies: output?.dependencies ?? [],
       milestones,
+      matchedCases: coverage.matchedCases,
+      build: snapshot.build?.status ?? null,
       // A new gap gets a continuation. Repeating the same failed capture is not progress.
       captureGaps: snapshot.captureSession ? coverage.gaps.map((gap) => gap.suggestedNextAction) : [],
       states: coverage.states.count,
@@ -1344,6 +1346,7 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
         : null,
     }))),
     coverage: milestones,
+    matchedCases: coverage.matchedCases,
   };
 }
 
@@ -12820,6 +12823,7 @@ export class PackCreatorWorkspaceService {
       let turnId = approved?.turnId ?? review.reviewId;
       let previous = progressBefore;
       const bestCoverage = [...progressBefore.coverage];
+      const matchedCases = new Set(progressBefore.matchedCases);
       let turnsWithoutCoverage = 0;
       let recoveredAfterGuardStop = false;
       const firstCount = approved?.firstCount ?? 1;
@@ -12991,10 +12995,12 @@ export class PackCreatorWorkspaceService {
           }
         }
         if (approved?.autopilot) {
-          const improved = progress.coverage.some((value, index) => value > bestCoverage[index]!);
+          const improved = progress.coverage.some((value, index) => value > bestCoverage[index]!) ||
+            progress.matchedCases.some((item) => !matchedCases.has(item));
           progress.coverage.forEach((value, index) => {
             bestCoverage[index] = Math.max(bestCoverage[index]!, value);
           });
+          progress.matchedCases.forEach((item) => matchedCases.add(item));
           turnsWithoutCoverage = improved ? 0 : turnsWithoutCoverage + 1;
           if (turnsWithoutCoverage >= 3) {
             return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,

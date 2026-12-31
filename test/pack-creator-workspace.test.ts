@@ -53,9 +53,9 @@ import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackProgress, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
 import { packCaptureCoordinator } from "../src/main/pack-capture-coordinator.js";
-import { componentFidelityInputKey, requiredCaptureReviewEvidenceIds } from "../src/shared/pack-component-coverage.js";
+import { componentFidelityInputKey, componentPackCoverage, requiredCaptureReviewEvidenceIds } from "../src/shared/pack-component-coverage.js";
 import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
-import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
+import { componentPackCaptureHistoryFixture, componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
@@ -13251,6 +13251,208 @@ test("coverage progress credits reviewed building blocks, not unrelated file edi
   });
   assert.notEqual(componentPackProgress(snapshot).fingerprint, resolvedAbsence.fingerprint,
     "an accepted dependency pin counts as a workspace change");
+});
+
+test("coverage progress counts only distinct current component and pattern matches", () => {
+  const snapshot = componentPackCaptureHistoryFixture();
+  const component = snapshot.fidelity![0]!;
+  const pattern = snapshot.patternFidelity![0]!;
+  for (const result of snapshot.fidelity!) result.status = "differences-found";
+  for (const result of snapshot.patternFidelity!) result.status = "differences-found";
+  const failed = componentPackCoverage(snapshot);
+  assert.equal(failed.components.count, 8);
+  assert.equal(failed.patterns.count, 5);
+  assert.equal(failed.components.matchedCount, 0);
+  assert.equal(failed.patterns.matchedCount, 0);
+  const failedProgress = componentPackProgress(snapshot);
+  assert.deepEqual(failedProgress.coverage.slice(-2), [0, 0]);
+
+  component.status = "matched";
+  snapshot.fidelity!.push({ ...component });
+  const componentMatch = componentPackCoverage(snapshot);
+  assert.equal(componentMatch.components.count, 8);
+  assert.equal(componentMatch.components.matchedCount, 1);
+  assert.deepEqual(componentPackProgress(snapshot).coverage.slice(-2), [1, 0]);
+  pattern.status = "matched";
+  snapshot.patternFidelity!.push({ ...pattern });
+  const both = componentPackCoverage(snapshot);
+  assert.equal(both.patterns.count, 5);
+  assert.equal(both.patterns.matchedCount, 1);
+  assert.deepEqual(componentPackProgress(snapshot).coverage.slice(-2), [1, 1]);
+  assert.equal(componentPackProgress(snapshot).matchedCases.length, 2);
+  snapshot.fidelity!.push({ ...component });
+  snapshot.patternFidelity!.push({ ...pattern });
+  assert.deepEqual(componentPackProgress(snapshot).coverage.slice(-2), [1, 1]);
+  assert.equal(componentPackProgress(snapshot).matchedCases.length, 2);
+
+  const file = snapshot.candidate!.output.files.find((item) => item.path === "src/resource-group-picker.tsx")!;
+  file.content += "\n// An edit invalidates all current comparisons.";
+  assert.equal(componentPackCoverage(snapshot).components.matchedCount, 0);
+  assert.equal(componentPackCoverage(snapshot).patterns.matchedCount, 0);
+  assert.deepEqual(componentPackProgress(snapshot).coverage.slice(-2), [0, 0]);
+  assert.deepEqual(componentPackProgress(snapshot).matchedCases, []);
+  for (const result of snapshot.fidelity!) result.inputKey = componentFidelityInputKey(snapshot, result);
+  for (const result of snapshot.patternFidelity!) result.inputKey = componentFidelityInputKey(snapshot, result);
+  assert.deepEqual(componentPackProgress(snapshot).coverage.slice(-2), [1, 1]);
+});
+
+test("coverage progress excludes incomplete component text-only matches", () => {
+  const snapshot = componentPackCaptureHistoryFixture();
+  for (const result of snapshot.fidelity!) result.status = "differences-found";
+  const result = snapshot.fidelity![0]!;
+  Object.assign(result, {
+    status: "matched", differingPixelRatio: null, comparedPixels: 0, differingPixels: 0,
+    maskedPixelRatio: 0, unmaskedShare: 1, textExcludedPixels: 100, textCoversUnmaskedPixels: true,
+    textDifferences: [],
+  });
+  assert.equal(componentPackCoverage(snapshot).components.matchedCount, 1);
+  result.textDifferences = [{ text: "Label", property: "font-size", source: "14px", preview: "16px" }];
+  assert.equal(componentPackCoverage(snapshot).components.matchedCount, 0);
+  assert.ok(componentPackCoverage(snapshot).residualGaps.some((gap) => gap.includes("text check")));
+  result.textDifferences = [];
+  result.textCoversUnmaskedPixels = false;
+  assert.equal(componentPackCoverage(snapshot).components.matchedCount, 0);
+});
+
+test("Autopilot continues for visual matches and does not reset progress on duplicate matches or rebuilds", async (t) => {
+  let turns = 0;
+  const { harness, workspace } = await consumerCheckReadyHarness(async () => {
+    turns++;
+    const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+    if (turns === 1) {
+      snapshot.fidelity![0]!.status = "matched";
+    } else if (turns === 2) {
+      snapshot.patternFidelity![0]!.status = "matched";
+    } else if (turns === 3) {
+      snapshot.fidelity!.push({ ...snapshot.fidelity![0]! });
+      snapshot.patternFidelity!.push({ ...snapshot.patternFidelity![0]! });
+    } else if (turns === 4) {
+      snapshot.build = {
+        schemaVersion: 1, binding: baselineBuild.binding, runtime: baselineBuild.runtime,
+        options: baselineBuild.options, diagnostics: [], status: "failed", outputs: [], reason: "Build failed.",
+      };
+    } else if (turns === 5) {
+      snapshot.build = baselineBuild;
+    }
+    return { message: `Visual turn ${turns}.`, changeSet: null };
+  }, { async runAgent() { assert.fail("The build must remain incomplete in this test."); },
+    async render() { assert.fail("The build must remain incomplete in this test."); } });
+  t.after(() => harness.destroy());
+  const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+  const baselineBuild = snapshot.build!;
+  snapshot.build = null;
+  snapshot.coveragePlan!.buildingBlocks = snapshot.coveragePlan!.buildingBlocks!.map((block) =>
+    block.blockId === "top-bar"
+      ? { blockId: "top-bar", status: "supported", componentIds: ["missing-component"], patternIds: [],
+        evidenceIds: [], reason: null }
+      : block);
+  snapshot.fidelity![0]!.status = "differences-found";
+  snapshot.patternFidelity![0]!.status = "differences-found";
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), message: "Repair the visuals.", modelId: "model-live", mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), reviewId: review.reviewId,
+  });
+  assert.equal(turns, 5);
+  assert.match(state.messages.at(-1)!.text, /^Automatic continuation stopped after three turns without improving coverage\./u);
+});
+
+test("Autopilot credits a new component match when it replaces an earlier match at the same count", async (t) => {
+  let turns = 0;
+  const { harness, workspace } = await consumerCheckReadyHarness(async () => {
+    turns++;
+    const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+    if (turns === 1) {
+      snapshot.fidelity![0]!.status = "differences-found";
+      snapshot.fidelity![1]!.status = "matched";
+    } else {
+      snapshot.fidelity![0]!.differingPixelRatio = turns / 100;
+    }
+    return { message: `Replacement turn ${turns}.`, changeSet: null };
+  }, { async runAgent() { assert.fail("The build must remain incomplete in this test."); },
+    async render() { assert.fail("The build must remain incomplete in this test."); } });
+  t.after(() => harness.destroy());
+  const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+  snapshot.build = null;
+  const component = snapshot.candidate!.output.components[0]!;
+  const first = snapshot.fidelity![0]!;
+  const receipt = snapshot.selectedEvidence[0]!;
+  const hoverReceipt = structuredClone(receipt);
+  hoverReceipt.evidenceId = "evidence-hover";
+  if (hoverReceipt.provenance?.kind === "public-web" && hoverReceipt.provenance.captureContext) {
+    hoverReceipt.provenance.captureContext.stateId = "hover";
+  }
+  harness.evidenceStore.register(hoverReceipt, { bytes: evidenceBytes(), mimeType: "image/png" });
+  (workspace as unknown as { evidenceMaterials: Map<string, unknown> }).evidenceMaterials.set(hoverReceipt.evidenceId, {
+    receipt: hoverReceipt, bytes: evidenceBytes(), mimeType: "image/png",
+  });
+  snapshot.selectedEvidence.push(hoverReceipt);
+  snapshot.candidate!.output.selectedEvidenceIds.push(hoverReceipt.evidenceId);
+  component.evidenceIds.push(hoverReceipt.evidenceId);
+  component.supportedStates.push({ stateId: "hover", values: {} });
+  snapshot.coveragePlan!.components[0]!.states.hover = { status: "capture", stateId: "hover" };
+  const second = { ...first, evidenceId: hoverReceipt.evidenceId, stateId: "hover", status: "differences-found" as const };
+  snapshot.fidelity = [first, second];
+  for (const result of snapshot.fidelity) result.inputKey = componentFidelityInputKey(snapshot, result);
+  assert.equal(componentPackCoverage(snapshot).components.matchedCount, 1);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), message: "Repair the visuals.", modelId: "model-live", mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), reviewId: review.reviewId,
+  });
+  assert.equal(turns, 4);
+  assert.equal(componentPackCoverage(workspace.currentSnapshot()).components.matchedCount, 1);
+  assert.match(state.messages.at(-1)!.text, /^Automatic continuation stopped after three turns without improving coverage\./u);
+});
+
+test("Autopilot stops after three turns that repeat the same current failure despite edits", async (t) => {
+  let turns = 0;
+  const { harness, workspace } = await consumerCheckReadyHarness(async () => {
+    turns++;
+    const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+    snapshot.candidate!.output.files.push({
+      path: `notes/turn-${turns}.md`, role: "design", content: `Edit ${turns}.`,
+    });
+    return { message: `Failure turn ${turns}.`, changeSet: null };
+  }, { async runAgent() { assert.fail("The build must remain incomplete in this test."); },
+    async render() { assert.fail("The build must remain incomplete in this test."); } });
+  t.after(() => harness.destroy());
+  const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+  snapshot.build = null;
+  snapshot.fidelity![0]!.status = "differences-found";
+  snapshot.patternFidelity![0]!.status = "differences-found";
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), message: "Repair the visuals.", modelId: "model-live", mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), reviewId: review.reviewId,
+  });
+  assert.equal(turns, 3);
+  assert.match(state.messages.at(-1)!.text, /^Automatic continuation stopped after three turns without improving coverage\./u);
+});
+
+test("Autopilot stops when a current comparison failure is unchanged", async (t) => {
+  let turns = 0;
+  const { harness, workspace } = await consumerCheckReadyHarness(async () => {
+    turns++;
+    return { message: "The same comparison failed.", changeSet: null };
+  }, { async runAgent() { assert.fail("The build must remain incomplete in this test."); },
+    async render() { assert.fail("The build must remain incomplete in this test."); } });
+  t.after(() => harness.destroy());
+  const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+  snapshot.build = null;
+  snapshot.fidelity![0]!.status = "differences-found";
+  snapshot.patternFidelity![0]!.status = "differences-found";
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), message: "Repair the visuals.", modelId: "model-live", mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace.currentSnapshot()), reviewId: review.reviewId,
+  });
+  assert.equal(turns, 1);
+  assert.match(state.messages.at(-1)!.text, /The same comparison failed\./u);
 });
 
 test("a component scope opens an empty saved draft, so the agent writes files and components with tools from its first request", async (t) => {
