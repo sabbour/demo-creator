@@ -14,6 +14,7 @@ import {
   prototypeInteractionManifestSchemaV1,
   prototypeStageBridgeSource,
   prototypeStageUrl,
+  upgradePrototypeStageBridge,
 } from "../src/shared/prototype-stage.js";
 import { prototypeStageCandidateId } from "../src/main/prototype-stage.js";
 import { stageFixtureDelayedSource, stageFixtureManifest, stageFixturePack, stageFixtureSource } from "./prototype-stage-fixture.js";
@@ -42,6 +43,16 @@ test("the stage manifest validates scoped targets and bounded interaction input"
     ...stageFixtureManifest,
     interactions: [{ ...stageFixtureManifest.interactions[0], target: "missing" }],
   }), /no matching screen control/u);
+});
+
+test("stage bridge upgrades preserve legacy click handling and keep marked bridges strict", () => {
+  const old = `<script id="bridge">${prototypeStageBridgeSource(stageFixtureManifest)}</script>`;
+  assert.equal(
+    upgradePrototypeStageBridge(old, stageFixtureManifest),
+    `<script id="bridge">${prototypeStageBridgeSource(stageFixtureManifest, false)}</script>`,
+  );
+  const marked = `<script data-prototype-click-controls id="bridge">${prototypeStageBridgeSource(stageFixtureManifest)}</script>`;
+  assert.equal(upgradePrototypeStageBridge(marked, stageFixtureManifest), marked);
 });
 
 for (const packaged of [false, true]) test(packaged
@@ -238,6 +249,23 @@ for (const packaged of [false, true]) test(packaged
   assert.equal(result.selectedValue, "second");
   assert.equal(result.selected.values.choice, "second");
   assert.equal(result.final.observedInteraction.interactionId, "choice");
+  for (const invalid of result.rendered.invalid) {
+    assert.equal(invalid.available, false);
+    assert.equal(invalid.invalidClick, true);
+    assert.match(invalid.error, /target "open"/u);
+    assert.deepEqual(invalid.clicks, []);
+  }
+  for (const valid of [result.rendered.ordinary, result.rendered.motion]) {
+    assert.equal(valid.error, "");
+    assert.equal(valid.available, true);
+    assert.deepEqual(valid.clicks, ["link-1"]);
+  }
+  assert.equal(result.rendered.motion.pressedLink, "link-1");
+  for (const valid of [result.rendered.single, result.rendered.wrapped]) {
+    assert.equal(valid.error, "");
+    assert.equal(valid.pressedLink, "link-0");
+    assert.deepEqual(valid.clicks, ["link-0"]);
+  }
   assert.equal(result.afterNavigation, "prototype-stage://preview/fixture", stderr);
   assert.deepEqual(requests, []);
   const html = await readFile(path.join(directory, "frame.html"), "utf8");

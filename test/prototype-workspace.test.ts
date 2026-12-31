@@ -7,6 +7,7 @@ import { PrototypeWorkspace } from "../src/main/prototype-workspace.js";
 import { makeTestDirectory } from "./helpers.js";
 import { stageFixtureManifest, stageFixturePack, stageFixtureSource } from "./prototype-stage-fixture.js";
 import type { Edition } from "../src/shared/model.js";
+import type { PrototypeStageSnapshotV1 } from "../src/shared/prototype-stage.js";
 
 function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -383,6 +384,39 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
   assert.match(compositionFailure.prototypes[1]!.task!.error!, /"compositions",\s*0,\s*"composition"/u);
   assert.match(compositionFailure.prototypes[1]!.task!.error!, /"patternId",\s*"profileId",\s*"regions"/u);
   assert.equal(corrections.length, 2);
+
+  await workspace.start(goalPrototype.id, "Build a clickable return path.", "story-source");
+  status = "idle";
+  candidate = validCandidate.replace("<button data-prototype-target", "<div data-prototype-target")
+    .replace("Back to resources</button>", "<a href='#list'>Back</a><a href='#other'>Other</a></div>");
+  const panel = (await workspace.refresh(goalPrototype.id)).prototypes[1]!.candidate!;
+  assert.match(panel.previewHtml, /<script data-prototype-click-controls>/u);
+  const invalidBack = { ...selected, controls: [selected.controls[0]!,
+    { target: "back", kind: "click" as const, available: false, invalidClick: true as const }] };
+  const confirmPanel = (first = opened) => workspace.confirmPrototypeStage(goalPrototype.id, panel.id,
+    panel.contentHash, `${panel.id}-${randomUUID()}`, initial, [first, typed, invalidBack]);
+  await confirmPanel({ ...opened, observedInteraction: { ...opened.observedInteraction, interactionId: "wrong" } });
+  assert.equal(corrections.length, 2);
+  const original = candidate;
+  candidate = validCandidate;
+  const stale = await confirmPanel();
+  assert.match(stale.prototypes[1]!.candidate!.checks.at(-1)!.message, /"back".*"details"/u);
+  assert.equal(corrections.length, 2);
+  candidate = original;
+  const repairing = (await confirmPanel()).prototypes[1]!;
+  assert.equal(repairing.candidate, undefined);
+  assert.equal(repairing.task?.correction?.sent, true);
+  assert.match(corrections[2]!, /"back".*"details".*data-prototype-click-label/u);
+  assert.doesNotMatch(corrections[2]!, /#other/u);
+  status = "idle";
+  assert.equal((await workspace.refresh(goalPrototype.id)).prototypes[1]!.candidate, undefined);
+  candidate = validCandidate;
+  const repaired = (await workspace.refresh(goalPrototype.id)).prototypes[1]!.candidate!;
+  const confirmRepair = (...results: PrototypeStageSnapshotV1[]) => workspace.confirmPrototypeStage(goalPrototype.id,
+    repaired.id, repaired.contentHash, `${repaired.id}-${randomUUID()}`, initial, [opened, typed, ...results]);
+  assert.equal((await confirmRepair(invalidBack)).prototypes[1]!.candidate!.checks.at(-1)!.status, "failing");
+  assert.equal(corrections.length, 3);
+  assert.equal((await confirmRepair(selected, returned)).prototypes[1]!.candidate!.checks.at(-1)!.status, "passing");
 
   await workspace.start(review.id, "Build from the documented candidate contract.");
   const example = structuredClone(outputContract.example);

@@ -46,11 +46,45 @@ async function run(window) {
   const selected = await parent(`globalThis.stageHost.dispatch({interactionId:"choice",input:"second"})`);
   const selectedValue = await child(`document.querySelector("select")?.value`);
   const final = await parent("globalThis.stageHost.getSnapshot()");
+  await child(`document.addEventListener("demo-motion", ({ detail }) => {
+    if (detail.phase === "press") window.pressedLink = document.elementFromPoint(detail.point.x, detail.point.y)?.closest("a")?.id;
+  })`);
+  const panel = async (label, labels, motion = false, style = "") => {
+    const links = labels.map((text, index) => `<a id="link-${index}" href="#shared-route">${text}</a><br>`).join("");
+    await child(`(() => {
+      window.clicks = [];
+      window.pressedLink = null;
+      const root = document.getElementById("root");
+      root.innerHTML = '<main data-prototype-screen="home"><section data-prototype-target="open" data-prototype-interaction="open" style="height:110px"></section></main>';
+      const panel = root.querySelector("section");
+      panel.innerHTML = ${JSON.stringify(links)};
+      panel.style.cssText += ${JSON.stringify(style)};
+      if (${JSON.stringify(label)} !== null) panel.dataset.prototypeClickLabel = ${JSON.stringify(label)};
+      panel.onclick = event => {
+        event.preventDefault();
+        window.clicks.push(event.target.id);
+        root.innerHTML = '<main data-prototype-screen="details">Details</main>';
+      };
+    })()`);
+    const snapshot = await parent("globalThis.stageHost.getSnapshot()");
+    const error = await parent(`globalThis.stageHost.dispatch({interactionId:"open",motion:${motion}}).then(() => "", error => error.message)`);
+    return { ...snapshot.controls[0], error, ...await child("({clicks:window.clicks, pressedLink:window.pressedLink})") };
+  };
+  const links = ["First", "Open   details", "Other"];
+  const rendered = {
+    invalid: [await panel(null, links), await panel(null, ["Return"]), await panel("Missing", links),
+      await panel("Open details", [...links, "Open details"]),
+      await panel("Open details", [...links, 'Open details<span style="opacity:0"> suffix</span>'])],
+    ordinary: await panel("Open details", links),
+    motion: await panel("Open details", links, true, "display:contents"),
+    single: await panel("Return", ["Return"], true),
+    wrapped: await panel("Go back", ["Go<br>back"], true, "text-indent:180px"),
+  };
   await child(`setTimeout(() => { location.href = 'http://127.0.0.1:${process.env.PROTOTYPE_STAGE_TEST_PORT}/navigation'; }, 0); true`);
   await new Promise((resolve) => setTimeout(resolve, 300));
   const afterNavigation = frame.url;
   await parent("globalThis.stageHost.close()");
-  const result = { initial, bridge, network, popup, rejected, failed, afterFailed, details, title, changed, retainedValue, field, output, second, retained, readOnly, readOnlySnapshot, badInput, selected, selectedValue, final, afterNavigation };
+  const result = { initial, bridge, network, popup, rejected, failed, afterFailed, details, title, changed, retainedValue, field, output, second, retained, readOnly, readOnlySnapshot, badInput, selected, selectedValue, final, rendered, afterNavigation };
   process.stdout.write(`STAGE_RESULT:${JSON.stringify(result)}\n`);
 }
 

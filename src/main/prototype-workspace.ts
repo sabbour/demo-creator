@@ -17,7 +17,7 @@ import {
   type PrototypeStateV1,
   type PrototypeAppliedArtifactsV1,
 } from "../shared/prototype.js";
-import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource, prototypeStageControlAvailable, prototypeStageInteractionMatches,
+import { invalidPrototypeClick, prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource, prototypeStageControlAvailable, prototypeStageInteractionMatches,
   prototypeStageSnapshotSchemaV1, upgradePrototypeStageBridge,
   type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import {
@@ -54,7 +54,7 @@ type AgentOutput = z.infer<typeof agentOutputSchema>;
 const agentOutputContract = {
   schema: z.toJSONSchema(agentOutputSchema.required({ manifest: true }), { io: "input", target: "draft-7" }),
   example: {
-    files: [{ path: "src/App.tsx", content: "export default function App() { return <main />; }" }],
+    files: [{ path: "src/App.tsx", content: 'export default function App() { return <main data-prototype-screen="home"><details><summary data-prototype-target="open" data-prototype-interaction="open">Open</summary>Details</details></main>; }' }],
     manifest: {
       schemaVersion: 1,
       initialScreenId: "home",
@@ -83,6 +83,7 @@ const agentOutputContract = {
   rules: [
     "Return one JSON object. Use files[].path and files[].content for generated Prototype source. The disclosed consumerKits[].files[].text is input only; never use text as a generated file field.",
     "Return the manifest for a playable candidate. Every interaction must name a matching screen control; a screen change declares destinationScreenId. IDs are unique as described by the schema.",
+    "For every click, put data-prototype-target and data-prototype-interaction on the visible control itself. If a pinned Pack renders the link or button internally, put both markers and data-prototype-click-label on its wrapper. Set the label to the exact visible text of one intended link or button. Keep the Pack intact. Handle that control's click, not blank space or sibling links. Never choose by position or a shared href. Correct all such bindings together.",
     "Return a compositions[] entry for every Pack used as a base or mounted kit. Each entry has exactly packId and composition. Put patternId, profileId, regions, gaps and validation inside composition, never alongside packId.",
     "Select patternId, profileId, regionId and componentIds from the exact pinned Pack's disclosed patterns and consumer manifest. Keep every region in declared order. Use componentIds for components placed in a region, including an empty array when none are placed; do not use componentPlacementIds or placements.",
     "gaps is a required array inside composition. For each spacing token declared by the selected layout, return { tokenId, value } using the exact token ID and a number from the selected profile's token values. Use [] when no gaps are declared.",
@@ -195,8 +196,20 @@ export class PrototypeWorkspace {
       if (problem) {
         this.liveStages.delete(this.stageKey(context.project.id, prototypeId, candidateId, candidateHash));
         delete candidate.stageReadiness;
+        const task = prototype.task;
+        if (typeof problem !== "string" && task?.status === "done" && !task.correction && candidate.outputHash &&
+            task.id === candidate.taskId && task.requestId === candidate.requestId && task.inputHash === candidate.inputHash &&
+            task.projectVersion === context.version && task.prototypeRevision === prototype.revision) {
+          const info = await this.options.agentTasks.task(context, task.id);
+          const raw = info?.result ?? info?.latestResponse;
+          if (info?.status === "idle" && raw && digest(raw) === candidate.outputHash &&
+              task.parentSessionId === this.options.agentTasks.parentSessionId(context.project.id)) {
+            await this.correctCandidate(context, prototype, task, raw, new Error(problem.invalidClick));
+            return publicState(state);
+          }
+        }
         candidate.checks = candidate.checks.filter((item) => item.id !== "stage-manifest");
-        candidate.checks.push({ id: "stage-manifest", status: "failing", message: problem });
+        candidate.checks.push({ id: "stage-manifest", status: "failing", message: typeof problem === "string" ? problem : problem.invalidClick });
         await this.writeState(state);
         return publicState(state);
       }
@@ -534,7 +547,8 @@ export class PrototypeWorkspace {
           !stageInstanceMatches(candidateId, candidate.stageReadiness.instanceId) ||
           stageProblem)) {
         const stage = candidate.checks.find((item) => item.id === "stage-manifest");
-        throw new Error(`The Prototype stage is not ready. ${stageProblem ?? (stage?.status === "failing" ? stage.message : "Open review and wait for its controls to respond.")}`);
+        const reason = typeof stageProblem === "object" ? stageProblem.invalidClick : stageProblem;
+        throw new Error(`The Prototype stage is not ready. ${reason ?? (stage?.status === "failing" ? stage.message : "Open review and wait for its controls to respond.")}`);
       }
       if (candidate.reviewHash && (!candidate.compositions || candidate.reviewHash !== candidateReviewHash(candidate, context.project.id) ||
           candidate.contentHash !== candidateDigest(candidate) || !manifestMatches(candidate.manifest, candidate.manifestJson))) {
@@ -651,6 +665,8 @@ export class PrototypeWorkspace {
     if (task.projectVersion !== context.version || task.prototypeRevision !== prototype.revision) {
       throw new Error("The Prototype changed while its task was running.");
     }
+    const outputHash = digest(raw);
+    if (task.correction?.outputHash === outputHash) throw new Error(task.correction.problem);
     const output = parseAgentOutput(raw);
     const packs = await this.loadComponentPacks(context.project);
     const checks: PrototypeCandidateV1["checks"] = [];
@@ -706,6 +722,7 @@ export class PrototypeWorkspace {
     const candidate = {
       id: randomUUID(),
       taskId: task.id,
+      outputHash,
       requestId: task.requestId,
       inputHash: task.inputHash,
       contentHash: "",
@@ -858,7 +875,7 @@ export class PrototypeWorkspace {
       if (!javascript) throw new Error("The Prototype build did not emit JavaScript.");
       return {
         ok: true,
-        html: `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"><style>html,body,#root{min-height:100%;margin:0}body{font-family:Segoe UI,system-ui,sans-serif}${escapeStyle(css)}</style></head><body><div id="root"></div>${output.manifest ? `<script>${escapeScript(prototypeStageBridgeSource(output.manifest))}</script>` : ""}<script>${escapeScript(javascript)}</script></body></html>`,
+        html: `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"><style>html,body,#root{min-height:100%;margin:0}body{font-family:Segoe UI,system-ui,sans-serif}${escapeStyle(css)}</style></head><body><div id="root"></div>${output.manifest ? `<script data-prototype-click-controls>${escapeScript(prototypeStageBridgeSource(output.manifest))}</script>` : ""}<script>${escapeScript(javascript)}</script></body></html>`,
         error: "",
       };
     } catch (error) {
@@ -1061,7 +1078,7 @@ function stageInstanceMatches(candidateId: string, instanceId: string): boolean 
 }
 
 function stageReadinessProblem(manifest: NonNullable<PrototypeCandidateV1["manifest"]>, snapshot: PrototypeStageSnapshotV1,
-  story?: Story, snapshots: PrototypeStageSnapshotV1[] = []): string | undefined {
+  story?: Story, snapshots: PrototypeStageSnapshotV1[] = []): string | { invalidClick: string } | undefined {
   const controls = manifest.screens.find((screen) => screen.screenId === manifest.initialScreenId)!.controls;
   const hasInitialInteraction = manifest.interactions.some((item) => item.screenId === manifest.initialScreenId);
   if (snapshot.activeScreenId !== manifest.initialScreenId || !snapshot.settled || !snapshot.controls ||
@@ -1071,19 +1088,30 @@ function stageReadinessProblem(manifest: NonNullable<PrototypeCandidateV1["manif
 
   const path = story ? prototypeGoalPath(story, manifest) : { interactions: [], reviewInputs: undefined, problem: undefined };
   if (path.problem) return path.problem;
+  const incomplete = "Run the selected Story path in the live preview before applying this candidate.";
   if (snapshots.length !== path.interactions.length) {
-    return "Run the selected Story path in the live preview before applying this candidate.";
+    const next = path.interactions[snapshots.length];
+    if (!next || !invalidPrototypeClick(snapshots.at(-1) ?? snapshot, next)) return incomplete;
   }
+  const invalidClick = (screen: string, target: string) => ({
+    invalidClick: `Click target "${target}" on screen "${screen}" must identify one visible control. Mark the control itself or set data-prototype-click-label to the exact text of one Pack link or button.`,
+  });
   const unavailable = controls.filter((control) =>
     !path.interactions.some((item) => item.screenId === manifest.initialScreenId && item.target === control.target && item.kind === control.kind) &&
     !prototypeStageControlAvailable(snapshot, control));
   if (unavailable.length) {
+    const invalid = unavailable.find((control) => invalidPrototypeClick(snapshot, control));
+    if (invalid) return invalidClick(snapshot.activeScreenId, invalid.target);
     return `The stage control "${unavailable.map((item) => item.target).join(", ")}" is missing, disabled, or ambiguous. Mark a unique usable control on the initial screen and build again.`;
   }
 
   let source = snapshot;
   for (const [index, interaction] of path.interactions.entries()) {
-    const result = snapshots[index]!;
+    const result = snapshots[index];
+    if (!result && source.settled && source.activeScreenId === interaction.screenId && invalidPrototypeClick(source, interaction)) {
+      return invalidClick(source.activeScreenId, interaction.target);
+    }
+    if (!result) return incomplete;
     if (!source.settled || source.activeScreenId !== interaction.screenId ||
         !prototypeStageControlAvailable(source, interaction)) {
       return `The live Story path did not find a unique usable control "${interaction.target}" for interaction "${interaction.interactionId}" on screen "${interaction.screenId}".`;
@@ -1165,7 +1193,7 @@ function publicState(state: PrototypeStateV1): PrototypeStateV1 {
 
 function candidateReviewHash(
   candidate: Pick<PrototypeCandidateV1, "projectVersion" | "prototypeId" | "prototypeRevision" | "taskId" |
-    "inputHash" | "files" | "packPins" | "compositions">,
+    "inputHash" | "outputHash" | "files" | "packPins" | "compositions">,
   projectId: string,
 ): string {
   return digest(JSON.stringify({
@@ -1175,6 +1203,7 @@ function candidateReviewHash(
     prototypeRevision: candidate.prototypeRevision,
     taskId: candidate.taskId,
     inputHash: candidate.inputHash,
+    outputHash: candidate.outputHash,
     files: candidate.files,
     packPins: candidate.packPins,
     compositions: candidate.compositions,

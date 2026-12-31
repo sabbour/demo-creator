@@ -160,6 +160,14 @@ previous action. On each visit, the expected screen must have exactly one
 usable control with the required target and kind. A match on another visit
 does not count.
 
+For a new click target, mark the visible control itself. If a Pack renders
+the link or button internally, put `data-prototype-click-label` beside the
+target and interaction markers on the wrapper. Its text must match exactly
+one visible link or button after trimming and collapsing whitespace. Review,
+rehearsal and export use that control for the click, never the panel center.
+An invalid binding stops the step and uses the same one-correction limit
+as other malformed replies. Older saved previews keep their original targets.
+
 Each result must identify the interaction, source screen, target and kind,
 and settle on the declared destination or stay on the source screen. For
 typing and selection, the control must remain usable and retain the required

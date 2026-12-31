@@ -402,7 +402,7 @@ import {
   type WelcomeChatState
 } from "../shared/welcome-chat.js";
 import type { PrototypeStateV1 } from "../shared/prototype.js";
-import { prototypeInteractionManifestSchemaV1, prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
+import { invalidPrototypeClick, prototypeInteractionManifestSchemaV1, prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { createPrototypeStageHost } from "./prototype-stage.js";
 import type { PrototypeInteractionInput, PrototypeVersionRef } from "../shared/model.js";
 import {
@@ -21969,28 +21969,34 @@ function renderProjectPrototypes(): HTMLElement {
         };
         host = createPrototypeStageHost(frame, manifest, {
           ...(stageInstanceId ? { instanceId: stageInstanceId } : {}),
-          onReady: (snapshot) => {
-            update(snapshot.activeScreenId);
-            status.textContent = `Interactive review: checking controls · ${snapshot.activeScreenId}`;
+          onReady: (ready) => {
+            update(ready.activeScreenId);
+            status.textContent = `Interactive review: checking controls · ${ready.activeScreenId}`;
             const goal = prototype.task?.goal?.story;
             const run = async () => {
-              if (!goal) return [];
+              const snapshot = await host.getSnapshot();
+              if (!goal) return window.demoCreator.confirmPrototypeStage(prototype.id, candidate.id, candidate.contentHash, host.instanceId, snapshot);
               const path = prototypeGoalPath(goal, manifest);
               if (path.problem) throw new Error(path.problem);
               const results: PrototypeStageSnapshotV1[] = [];
               for (const [index, interaction] of path.interactions.entries()) {
+                if (invalidPrototypeClick(results.at(-1) ?? snapshot, interaction)) break;
                 const input = prototypeGoalReviewInput(interaction, path.reviewInputs?.[index]);
                 await host.dispatch({ interactionId: interaction.interactionId, ...(input !== undefined ? { input } : {}) });
                 results.push(await host.getSnapshot());
               }
-              return results;
+              return window.demoCreator.confirmPrototypeStage(prototype.id, candidate.id, candidate.contentHash, host.instanceId, snapshot, results);
             };
-            void run().then((goalSnapshots) =>
-              window.demoCreator.confirmPrototypeStage(prototype.id, candidate.id, candidate.contentHash, host.instanceId, snapshot,
-                goal ? goalSnapshots : undefined))
+            void run()
               .then((state) => {
                 if (hostClosed) return;
-                const check = state.prototypes.find((item) => item.id === prototype.id)?.candidate?.checks.find((item) => item.id === "stage-manifest");
+                const reviewed = state.prototypes.find((item) => item.id === prototype.id);
+                if (reviewed?.task?.correction && !reviewed.candidate) {
+                  prototypeState = state;
+                  render();
+                  return;
+                }
+                const check = reviewed?.candidate?.checks.find((item) => item.id === "stage-manifest");
                 if (!check) return;
                 if (stageCheckItem) {
                   stageCheckItem.textContent = `${check.status === "passing" ? "Pass" : "Fail"} — ${check.message}`;
