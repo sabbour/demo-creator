@@ -11,6 +11,7 @@ import type { CaptureMaskRect, CaptureMaskScan, CaptureTextStyle } from "./captu
 export interface CapturedContent {
   texts: Array<{ text: string; masked: boolean; box: CaptureMaskRect; style?: CaptureTextStyle }>;
   icons: Array<{ viewBox: string; path: string; box: CaptureMaskRect }>;
+  textScanComplete?: boolean;
 }
 
 export const capturedContentLimits = Object.freeze({
@@ -58,12 +59,16 @@ export function capturedContentFromScan(
   masks: readonly CaptureMaskRect[],
 ): CapturedContent | null {
   if (!scan || scan.failure) return null;
-  const content: CapturedContent = { texts: [], icons: [] };
+  const content: CapturedContent = { texts: [], icons: [], textScanComplete: true };
   for (const candidate of scan.candidates) {
     if (candidate.kind === "text") {
-      if (content.texts.length >= capturedContentLimits.texts) continue;
       const box = union(candidate.rects);
       if (!within(box, region)) continue;
+      if (content.texts.length >= capturedContentLimits.texts || candidate.text.length > capturedContentLimits.textChars) {
+        content.textScanComplete = false;
+        continue;
+      }
+      if (content.texts.length === capturedContentLimits.texts - 1) content.textScanComplete = false;
       content.texts.push({
         text: candidate.text.slice(0, capturedContentLimits.textChars),
         masked: candidate.rects.some((rect) => masks.some((mask) => overlaps(rect, mask))),
@@ -145,7 +150,8 @@ export function captureFixtureFor(
 
 /**
  * Maps the captured text boxes to image pixels of the saved capture, with the same CSS-to-device
- * mapping and crop as the masks. Returns null when the capture has no element position to map from.
+ * mapping and crop as the masks. Masked text stays out of the separate text check. Returns null
+ * when the capture has no element position to map from.
  */
 export function captureTextBoxes(
   content: CapturedContent,
@@ -159,7 +165,7 @@ export function captureTextBoxes(
   const originX = geometry.crop ? geometry.element!.x : 0;
   const originY = geometry.crop ? geometry.element!.y : 0;
   const ratio = geometry.pixelRatio;
-  return content.texts.map((item) => ({
+  return content.texts.filter((item) => !item.masked).map((item) => ({
     x: (originX + item.box.x) * ratio - (geometry.crop?.x ?? 0),
     y: (originY + item.box.y) * ratio - (geometry.crop?.y ?? 0),
     width: item.box.width * ratio,

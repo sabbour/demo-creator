@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
-import { isPackPatternTextPositionDifference, packComponentSnapshotRetentionCount } from "../shared/pack-usability.js";
+import { isPackPatternTextPositionDifference, packComponentSnapshotRetentionCount, packComponentTextOnlyEvidenceV1 } from "../shared/pack-usability.js";
 import { packFidelityPolicyDefaultsV1 } from "../shared/pack-usability.js";
 import {
   directorPackCreationBindingSchemaV1,
@@ -1081,21 +1081,24 @@ export class PackStore {
         throw new Error("The Pack fidelity result does not match its current candidate and package.");
       }
       if (result.status === "matched" &&
-          (result.differingPixelRatio === null || result.differingPixelRatio > result.threshold ||
-           result.dimensionDelta.width !== 0 || result.dimensionDelta.height !== 0 ||
-           result.textDifferences?.length)) {
+          (result.differingPixelRatio === null ? !packComponentTextOnlyEvidenceV1(result)
+            : result.differingPixelRatio > result.threshold) ||
+          result.status === "matched" && (result.dimensionDelta.width !== 0 || result.dimensionDelta.height !== 0 ||
+            result.textDifferences?.length)) {
         throw new Error("A Pack fidelity result exceeds its Matched threshold.");
       }
       if (result.status === "differences-found" &&
-          (result.differingPixelRatio === null || result.differingPixelRatio <= result.threshold) &&
+          (result.differingPixelRatio === null ? !packComponentTextOnlyEvidenceV1(result)
+            : result.differingPixelRatio <= result.threshold) &&
           !result.textDifferences?.length && !result.reason?.includes("The text check found")) {
         throw new Error("A Pack fidelity result does not contain a measured difference.");
       }
       if (result.status === "warning") {
         const positionOnly = (result.textDifferences ?? []).every((item) => item.property === "position");
-        const visualOverLimit = (result.differingPixelRatio ?? 0) > result.threshold ||
+        const visualOverLimit = result.differingPixelRatio !== null && result.differingPixelRatio > result.threshold ||
           Boolean(result.textDifferences?.length);
         if (result.fidelityPolicy?.strictVisual !== false || !positionOnly || !visualOverLimit ||
+            result.differingPixelRatio === null && !packComponentTextOnlyEvidenceV1(result) ||
             result.dimensionDelta.width !== 0 || result.dimensionDelta.height !== 0) {
           throw new Error("A Pack fidelity warning does not match the saved visual policy.");
         }

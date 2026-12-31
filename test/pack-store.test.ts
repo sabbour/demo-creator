@@ -9,6 +9,7 @@ import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
+import type { ComponentScreenshotComparison } from "../src/main/component-capture-tools.js";
 import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
 import { packCoveragePageTypes, packCoveragePlanSchemaV1, packCoverageStates } from "../src/shared/pack-creator.js";
 import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
@@ -1096,6 +1097,53 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
   await service.saveDraft(makeBinding(position));
   assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.fidelity?.[0]?.status,
     "differences-found", "a strict position failure within the pixel limit is saved");
+
+  const textOnly = {
+    status: "matched" as const, threshold: 0.05, colorThreshold: 0.1, width: 1, height: 1,
+    comparedPixels: 0, differingPixels: 0, differingPixelRatio: null, maskedPixels: 0, maskedPixelRatio: 0,
+    unmaskedShare: 1, countedShare: 0, textExcludedPixels: 1, textCoversUnmaskedPixels: true,
+    dimensionDelta: { width: 0, height: 0 }, textDifferences: [], gap: null, overlayPng: null,
+  };
+  const recordText = (comparison: ComponentScreenshotComparison, binding = makeBinding(service.currentSnapshot())) =>
+    service.recordFidelityComparison(binding, {
+      evidenceId: receipt.evidenceId, componentId: "overview", profileId: "desktop-light", stateId: "default",
+      previewPng: new Uint8Array(png), comparison,
+    });
+  const textMatched = await recordText(textOnly);
+  assert.equal(textMatched.fidelity?.[0]?.status, "matched");
+  assert.equal(textMatched.fidelity?.[0]?.differingPixelRatio, null);
+  assert.equal(textMatched.fidelity?.[0]?.textCoversUnmaskedPixels, true);
+  await service.saveDraft(makeBinding(textMatched));
+  const reloaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(reloaded?.snapshot.fidelity?.[0]?.status, "matched");
+  assert.equal(reloaded?.snapshot.fidelity?.[0]?.textCoversUnmaskedPixels, true);
+  const textPath = reloaded!.snapshot.fidelity![0]!.evidencePaths.find((file) => file.endsWith("-comparison.json"))!;
+  const textArtifact = reloaded!.draftPackage!.files.find((file) => file.path === textPath)!;
+  assert.equal(JSON.parse(new TextDecoder().decode(textArtifact.bytes)).textCoversUnmaskedPixels, true);
+  const reopened = new PackCreatorService(reloaded!.snapshot, {
+    model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
+    evidenceReader: { async read() { return { bytes: new Uint8Array(png), mimeType: "image/png" }; } },
+    store,
+  }, reloaded!.draftPackage);
+  const checked = await reopened.validateCandidate(makeBinding(reopened.currentSnapshot()));
+  assert.equal(checked.fidelity?.[0]?.status, "matched");
+  const relaxed = reopened.setStrictVisual(makeBinding(checked), false);
+  assert.equal(relaxed.fidelity?.[0]?.status, "matched");
+  const strict = reopened.setStrictVisual(makeBinding(relaxed), true);
+  assert.equal(strict.fidelity?.[0]?.status, "matched");
+  const missing = await recordText({ ...textOnly, textCoversUnmaskedPixels: false }, makeBinding(textMatched));
+  assert.equal(missing.fidelity?.[0]?.status, "evidence-missing");
+  assert.match(missing.fidelity?.[0]?.reason ?? "", /current comparison/u);
+  assert.equal(missing.fidelity?.[0]?.differingPixelRatio, null);
+  const knownDifference = await recordText({
+    ...textOnly, status: "differences-found", textCoversUnmaskedPixels: false,
+    textDifferences: [{ text: "Heading", property: "missing", source: "0,0", preview: null }],
+  }, makeBinding(missing));
+  assert.equal(knownDifference.fidelity?.[0]?.status, "differences-found");
+  const knownRelaxed = service.setStrictVisual(makeBinding(knownDifference), false);
+  assert.equal(knownRelaxed.fidelity?.[0]?.status, "differences-found");
+  const knownStrict = service.setStrictVisual(makeBinding(knownRelaxed), true);
+  assert.equal(knownStrict.fidelity?.[0]?.status, "differences-found");
 });
 
 test("repeated fidelity cases retain all 15 paths through validation, save, and reopen", async () => {

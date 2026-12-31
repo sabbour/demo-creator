@@ -2321,6 +2321,8 @@ test("production page-pattern comparison opens and compares a multi-component fu
       differences: Array<{ componentId?: string }>;
     }>;
     capturedContent: Map<string, import("../src/main/capture-content.js").CapturedContent>;
+    textCheckInputs: (receipt: PackEvidenceReceiptV1, runs: import("../src/main/component-capture-tools.js").TextRun[] | undefined,
+      complete?: boolean) => { complete: boolean; differences: unknown[] } | null;
   };
   outer.options.capturePreviewAt = async () => { throw new Error("Alignment is exercised below."); };
   outer.options.capturePreviewStructure = async () => ({});
@@ -2365,11 +2367,24 @@ test("production page-pattern comparison opens and compares a multi-component fu
     texts: [{ text: "Heading", masked: false, box: { x: 0, y: 0, width: 1, height: 1 } }],
     icons: [],
   });
+  const style = { fontFamily: "Arial", fontSize: "14px", fontWeight: "400", color: "rgb(0, 0, 0)", lineHeight: "20px" };
+  const textRegion = { ...region, captureGeometry: { cssWidth: 1, cssHeight: 1, pixelRatio: 1, crop: null } };
+  assert.equal(outer.textCheckInputs(textRegion, [], true)?.complete, false, "unknown source scan cannot qualify");
+  outer.capturedContent.set(region.evidenceId, {
+    texts: [{ text: "Heading", masked: false, box: { x: 0, y: 0, width: 2, height: 1 }, style }],
+    icons: [], textScanComplete: true,
+  });
+  assert.equal(outer.textCheckInputs(textRegion, undefined, true), null, "a missing preview scan is distinct from an empty one");
+  assert.equal(outer.textCheckInputs(textRegion, [], true)?.complete, true, "an empty preview scan is a complete scan");
+  assert.equal(outer.textCheckInputs(textRegion, [], false)?.complete, false);
+  assert.deepEqual(outer.textCheckInputs(textRegion, [], false)?.differences, [], "a truncated preview cannot prove missing text");
+  assert.equal(outer.textCheckInputs(textRegion, [{ text: "Heading", box: { x: 0, y: 0, width: 1, height: 1 } }], true)?.complete, false);
+  assert.equal(outer.textCheckInputs(textRegion, [{ text: "Heading", box: { x: 0, y: 0, width: 1, height: 1 }, style }], true)?.complete, true);
   outer.alignedComparisonImages = async () => ({ source: makePng(), preview: makePng(), textRuns: [] });
   const measured = await harness.service.compareComponentScreenshots(harness.window,
     { ...componentCase, evidenceId: region.evidenceId });
   assert.equal(componentRenders, 1);
-  assert.equal(measured.differingPixelRatio, 0, measured.gap ?? undefined);
+  assert.equal(measured.differingPixelRatio, null, measured.gap ?? undefined);
   assert.equal(measured.textDifferences?.[0]?.text, "Heading");
   assert.equal(measured.textDifferences?.[0]?.property, "missing");
   assert.equal(harness.service.currentSnapshot(harness.window)?.fidelity?.[0]?.evidenceId, region.evidenceId);

@@ -178,6 +178,8 @@ export interface ComponentScreenshotComparison {
   countedShare?: number;
   /** Pixels in captured text boxes that the pixel check left out; the text check covers them. */
   textExcludedPixels?: number;
+  /** A complete text check covered every unmasked pixel; a null pixel ratio can then be a match. */
+  textCoversUnmaskedPixels?: boolean;
   /** Text runs whose text, computed style, or position differs from the source (PACK-51). */
   textDifferences?: TextRunDifference[];
   /** Pixels in the band around masks that the comparison left out. */
@@ -186,7 +188,7 @@ export interface ComponentScreenshotComparison {
   antiAliasedPixels?: number;
   dimensionDelta: { width: number | null; height: number | null };
   gap: string | null;
-  nextStep?: string;
+  nextStep?: string | undefined;
   overlayPng: Uint8Array | null;
   /** The largest areas that differ, in image pixels, when the comparison fails. */
   hotspots?: Array<{ x: number; y: number; width: number; height: number; differingPixels: number }>;
@@ -2994,16 +2996,20 @@ export function compareComponentPngs(
     };
   }
   if (!comparedPixels) {
-    // Text covers every unmasked pixel: there is no pixel score, and the text check decides.
+    const covers = textExcludedPixels === unmaskedPixels && textExcludedPixels > 0;
     return {
-      status: "matched",
+      status: "evidence-missing",
       threshold, colorThreshold,
       width, height,
       comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
       maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: unmaskedPixels / (width * height),
       countedShare: 0, textExcludedPixels, maskBandPixels: bandPixels,
+      textCoversUnmaskedPixels: false,
       dimensionDelta: { width: 0, height: 0 },
-      gap: null,
+      gap: covers
+        ? "Text covers every unmasked pixel. Capture the component again to get a complete source and preview text check."
+        : "No pixels remain to compare. Capture the component again for a complete comparison.",
+      nextStep: "Capture the component again, then compare it to get a complete text check.",
       overlayPng: null,
     };
   }
@@ -3178,11 +3184,23 @@ export function compareTextRuns(
 /** Adds the text check to a pixel comparison: a text difference fails the case (PACK-51). */
 export function withTextCheck(
   comparison: ComponentScreenshotComparison,
-  text: { differences: TextRunDifference[] } | null,
+  text: { differences: TextRunDifference[]; complete?: boolean } | null,
 ): ComponentScreenshotComparison {
   if (!text) return comparison;
   const differences = text.differences;
-  if (!differences.length || comparison.status === "evidence-missing") {
+  const textOnly = comparison.status === "evidence-missing" && comparison.comparedPixels === 0 &&
+    comparison.width !== null && comparison.height !== null && comparison.width * comparison.height > 0 &&
+    comparison.textExcludedPixels !== undefined && comparison.textExcludedPixels > 0 &&
+    comparison.textExcludedPixels === comparison.width * comparison.height - comparison.maskedPixels -
+      (comparison.maskBandPixels ?? 0) && (comparison.unmaskedShare ?? 0) > 0;
+  if (textOnly && text.complete && !differences.length) {
+    return { ...comparison, status: "matched", gap: null, nextStep: undefined,
+      textCoversUnmaskedPixels: true, textDifferences: [] };
+  }
+  if (textOnly && !differences.length) {
+    return { ...comparison, textDifferences: [], textCoversUnmaskedPixels: false };
+  }
+  if (!differences.length || (comparison.status === "evidence-missing" && !textOnly)) {
     return { ...comparison, textDifferences: differences };
   }
   const listed = differences.slice(0, 3).map(describeTextDifference).join("; ");
@@ -3191,6 +3209,8 @@ export function withTextCheck(
     ...comparison,
     status: "differences-found",
     textDifferences: differences,
+    ...(textOnly ? { nextStep: undefined } : {}),
+    ...(textOnly ? { textCoversUnmaskedPixels: text.complete === true } : {}),
     gap: (comparison.status === "differences-found"
       ? `The source and isolated preview differ beyond the ${comparison.threshold * 100}% pixel limit. ${summary}`
       : summary).slice(0, 900),

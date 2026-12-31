@@ -678,6 +678,35 @@ test("viewport screenshot capture keeps the embedded preview hidden", async () =
   await handle.close();
 });
 
+test("viewport text scans distinguish empty, capped and overlong evidence", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  const view = harness.windows[0]!;
+  view.webContents.emit("did-finish-load");
+  emitReady(view, handle.binding);
+  let runs: unknown[] = [];
+  Object.assign(view.webContents.mainFrame, { executeJavaScript: async () => runs });
+  const png = Buffer.alloc(24);
+  png.writeUInt32BE(320, 16);
+  png.writeUInt32BE(200, 20);
+  Object.assign(view.webContents, { capturePage: async () => ({ toPNG: () => png }) });
+  const capture = () => harness.host.captureAtViewport(handle.binding, {
+    cssWidth: 320, cssHeight: 200, crop: "viewport", textRuns: true,
+  });
+  const style = { fontFamily: "Arial", fontSize: "14px", fontWeight: "400", color: "rgb(0, 0, 0)", lineHeight: "20px" };
+  const run = (text: string) => ({ text, style, box: { x: 0, y: 0, width: 10, height: 10 } });
+  assert.equal((await capture()).textScanComplete, true);
+  runs = [run("Heading")];
+  assert.equal((await capture()).textScanComplete, true);
+  runs = [run("x".repeat(401))];
+  const long = await capture();
+  assert.equal(long.textScanComplete, false);
+  assert.equal(long.textRuns?.[0]?.text.length, 400);
+  runs = Array.from({ length: 400 }, () => run("Heading"));
+  assert.equal((await capture()).textScanComplete, false);
+  await handle.close();
+});
+
 test("viewport screenshot falls back to CDP when hidden native capture is empty", async () => {
   const harness = makeHarness();
   const handle = await harness.host.open(fixture());

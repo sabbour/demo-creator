@@ -3,6 +3,7 @@ import { captureIdentityTupleReason } from "./pack-capture-identity.js";
 import { packCoveragePageTypes, packCoverageStates, type PackWorkspaceSnapshotV1 } from "./pack-creator.js";
 import {
   packComponentBuildingBlockTaxonomy,
+  packComponentTextOnlyEvidenceV1,
   type PackComponentBuildingBlockId,
 } from "./pack-usability.js";
 import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema,
@@ -707,7 +708,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         } else {
           componentCount++;
           usedEvidence.add(result.evidenceId);
-          if (result.status === "differences-found" || result.status === "evidence-missing") {
+          if (result.status === "matched" && result.differingPixelRatio === null &&
+              (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length)) {
+            residualGaps.push(`${component.name}: ${result.reason ?? "the text check does not cover every unmasked pixel"}`);
+          } else if (result.status === "differences-found" || result.status === "evidence-missing") {
             residualGaps.push(`${component.name}: ${result.reason ?? `the ${stateLabel(stateId)} state differs`}`);
           }
         }

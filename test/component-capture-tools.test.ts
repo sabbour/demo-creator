@@ -859,11 +859,37 @@ test("leaves captured text boxes out of the pixel count without a band and keeps
   assert.equal(besideResult.differingPixelRatio, 4 / 360);
   assert.equal(besideResult.status, "matched");
 
-  // Text that covers every unmasked pixel gives no pixel score, not a 0% difference or missing evidence.
+  // Text that covers every unmasked pixel gives no pixel score until a separate text check passes.
   const allText = compareComponentPngs(source, glyphs, { textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }] });
-  assert.equal(allText.status, "matched");
+  assert.equal(allText.status, "evidence-missing");
   assert.equal(allText.differingPixelRatio, null);
   assert.equal(allText.unmaskedShare, 1);
+  assert.equal(allText.textExcludedPixels, 400);
+  assert.equal(allText.textCoversUnmaskedPixels, false);
+  assert.match(allText.gap ?? "", /complete source and preview text check/u);
+  assert.equal(withTextCheck(allText, null).status, "evidence-missing");
+  assert.equal(withTextCheck(allText, { differences: [], complete: false }).status, "evidence-missing");
+  const checked = withTextCheck(allText, { differences: [], complete: true });
+  assert.equal(checked.status, "matched");
+  assert.equal(checked.differingPixelRatio, null);
+  assert.equal(checked.textCoversUnmaskedPixels, true);
+  const mismatch = withTextCheck(allText, {
+    differences: [{ text: "Heading", property: "missing", source: "0,0", preview: null }], complete: true,
+  });
+  assert.equal(mismatch.status, "differences-found");
+  assert.match(mismatch.gap ?? "", /text "Heading".*missing/u);
+  const masked = compareComponentPngs(source, glyphs, {
+    masks: [{ x: 0, y: 0, width: 20, height: 20 }],
+    textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }],
+  });
+  assert.equal(masked.status, "evidence-missing");
+  assert.equal(withTextCheck(masked, { differences: [], complete: true }).status, "evidence-missing");
+  const partlyMasked = compareComponentPngs(source, glyphs, {
+    masks: [{ x: 0, y: 0, width: 4, height: 4 }], maskBandPixels: 0,
+    textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }],
+  });
+  assert.equal(partlyMasked.textExcludedPixels, 384);
+  assert.equal(withTextCheck(partlyMasked, { differences: [], complete: true }).status, "matched");
 });
 
 test("checks text runs by text, computed style, and a four CSS pixel position tolerance", () => {

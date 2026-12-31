@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { componentFidelityInputKey, componentPackCoverage } from "../src/shared/pack-component-coverage.js";
-import { packFidelityPolicyV1, packVisualFidelityOutcomeV1 } from "../src/shared/pack-usability.js";
+import { packComponentTextOnlyEvidenceV1, packFidelityPolicyV1, packVisualFidelityOutcomeV1 } from "../src/shared/pack-usability.js";
 import { advanceFidelityRepair } from "../src/main/pack-creator-workspace.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 
@@ -48,6 +48,27 @@ test("a visual warning never overrides missing evidence or a separate blocker", 
   assert.equal(packVisualFidelityOutcomeV1({
     ...warning, strictVisual: true, hasPositionOrSizeDifference: true,
   }), "differences-found");
+});
+
+test("a null pixel score only passes with complete checked text covering unmasked pixels", () => {
+  const textOnly = {
+    differingPixelRatio: null, comparedPixels: 0, differingPixels: 0, maskedPixelRatio: 0,
+    unmaskedShare: 1, textExcludedPixels: 400, textCoversUnmaskedPixels: true, textDifferences: [],
+  };
+  const outcome = (input = textOnly) => packVisualFidelityOutcomeV1({
+    ...visual, differingPixelRatio: input.differingPixelRatio,
+    textOnlyEvidence: packComponentTextOnlyEvidenceV1(input),
+  });
+  assert.equal(outcome(), "matched");
+  assert.equal(outcome({ ...textOnly, textCoversUnmaskedPixels: false }), "evidence-missing");
+  assert.equal(outcome({ ...textOnly, unmaskedShare: 0 }), "evidence-missing");
+  assert.equal(outcome({ ...textOnly, maskedPixelRatio: 1 }), "evidence-missing");
+  assert.equal(outcome({ ...textOnly, textExcludedPixels: 0 }), "evidence-missing");
+  assert.equal(outcome({ ...textOnly, comparedPixels: 1 }), "evidence-missing");
+  assert.equal(outcome({ ...textOnly, differingPixels: 1 }), "evidence-missing");
+  assert.equal(packComponentTextOnlyEvidenceV1({ ...textOnly, textDifferences: undefined }), false);
+  assert.equal(packVisualFidelityOutcomeV1({ ...visual, differingPixelRatio: null, textOnlyEvidence: true,
+    hasBlockingFailure: true }), "differences-found");
 });
 
 test("warnings remain distinct from blockers and the policy belongs to the individual Pack", () => {
