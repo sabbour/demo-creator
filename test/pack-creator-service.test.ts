@@ -4,6 +4,7 @@ import * as esbuild from "esbuild";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import type { PackEvidenceReceiptV1, PackValidationInputHashesV1 } from "../src/shared/packs.js";
 import { PackCreatorService, type PackCreatorServiceDependencies } from "../src/main/pack-creator-service.js";
+import { encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { PackBuildService, type PackBuildOutcomeV1 } from "../src/main/pack-build-service.js";
 import { PackPreviewIsolationError } from "../src/main/pack-preview-host.js";
 import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
@@ -56,6 +57,7 @@ async function waitFor(
 function createService(options: {
   snapshot?: PackWorkspaceSnapshotV1;
   receipts?: PackEvidenceReceiptV1[];
+  evidence?: ReturnType<typeof makeEvidenceMap>;
   response?: unknown;
   responsePromise?: Promise<unknown>;
   store?: PackStore;
@@ -83,7 +85,7 @@ function createService(options: {
     },
     prompt: undefined as string | undefined,
   };
-  const evidence = makeEvidenceMap(snapshot.selectedEvidence);
+  const evidence = options.evidence ?? makeEvidenceMap(snapshot.selectedEvidence);
   const evidenceReader = {
     async read(receipt: PackEvidenceReceiptV1, signal?: AbortSignal) {
       reads.push(receipt.evidenceId);
@@ -131,9 +133,48 @@ function createService(options: {
   };
 }
 
-test("visual option keeps missing and stale fidelity cases blocked", async () => {
+const componentComparisonPng = encodeRgbaPng(1, 1, new Uint8Array([0, 0, 0, 255]));
+
+function makeComponentComparisonWorkspace() {
   const workspace = makeWorkspace();
-  const { service } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  const profile = workspace.brief.requestedCompatibility.renderProfiles[0]!;
+  workspace.selectedEvidence = [{
+    ...workspace.selectedEvidence[0]!,
+    representation: "screenshot",
+    filePath: "source/evidence-primary.png",
+    byteCount: componentComparisonPng.byteLength,
+    sha256: sha256(componentComparisonPng),
+    renderProfile: profile,
+    captureGeometry: {
+      cssWidth: profile.width, cssHeight: profile.height, pixelRatio: profile.dpr,
+      crop: { x: 0, y: 0, width: 1, height: 1 },
+    },
+    provenance: {
+      kind: "public-web", url: "https://example.test/", workspaceId: workspace.workspaceId,
+      workspaceRevision: workspace.revision, workspaceGeneration: 1,
+      browserId: "11111111-1111-4111-8111-111111111111", browserOwnerGeneration: 1, navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main", surfaceId: "overview", profileId: profile.profileId,
+        stateDescription: "Default overview",
+      },
+    },
+  }];
+  return workspace;
+}
+
+function createComponentComparisonService() {
+  const snapshot = makeComponentComparisonWorkspace();
+  const evidence = makeEvidenceMap(snapshot.selectedEvidence);
+  evidence.set("evidence-primary", {
+    ...evidence.get("evidence-primary")!,
+    bytes: new Uint8Array(componentComparisonPng),
+    mimeType: "image/png",
+  });
+  return createService({ snapshot, evidence, response: makeCandidate(snapshot) });
+}
+
+test("visual option keeps missing and stale fidelity cases blocked", async () => {
+  const { service, snapshot: workspace } = createComponentComparisonService();
   service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
   const generated = await waitFor(service, "completed");
   const stale = {
@@ -168,8 +209,7 @@ test("visual option keeps missing and stale fidelity cases blocked", async () =>
 });
 
 test("legacy component failures need structured text evidence before becoming warnings", async () => {
-  const workspace = makeWorkspace();
-  const { service } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  const { service, snapshot: workspace } = createComponentComparisonService();
   service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
   const generated = await waitFor(service, "completed");
   const component = generated.candidate!.output.components[0]!;
@@ -496,6 +536,7 @@ test("a deferred component build skips the consumer model and saves a later host
     ...makeReceipt(),
     representation: "screenshot" as const,
     renderProfile: makeWorkspace().brief.requestedCompatibility.renderProfiles[0]!,
+    captureGeometry: { cssWidth: 1280, cssHeight: 800, pixelRatio: 1, crop: { x: 0, y: 0, width: 1, height: 1 } },
     provenance: {
       kind: "public-web" as const,
       url: "https://example.test/overview",
@@ -1410,29 +1451,7 @@ test("restored selected evidence remains linkable before a new candidate is save
 test("fidelity reuse keeps only cases whose comparison inputs are unchanged", async () => {
   const { componentFidelityInputKey } = await import("../src/shared/pack-component-coverage.js");
   const { openFidelityCases } = await import("../src/main/pack-creator-workspace.js");
-  const base = makeWorkspace();
-  base.selectedEvidence = [{
-    ...base.selectedEvidence[0]!,
-    representation: "screenshot",
-    renderProfile: base.brief.requestedCompatibility.renderProfiles[0]!,
-    provenance: {
-      kind: "public-web",
-      url: "https://example.test/",
-      workspaceId: base.workspaceId,
-      workspaceRevision: base.revision,
-      workspaceGeneration: 1,
-      browserId: "11111111-1111-4111-8111-111111111111",
-      browserOwnerGeneration: 1,
-      navigationGeneration: 1,
-      captureContext: {
-        referenceId: "source-main",
-        surfaceId: "overview",
-        profileId: "desktop-light",
-        stateId: "default",
-        stateDescription: "Default overview",
-      },
-    },
-  }];
+  const base = makeComponentComparisonWorkspace();
   const candidate = makeCandidate(base);
   candidate.files[0]!.content =
     'import { shared } from "./shared";\nexport default function Overview() { return <main>{shared}</main>; }';
@@ -1443,11 +1462,7 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
   });
 
   test("candidate validation keeps matching passing fidelity results", async () => {
-    const workspace = makeWorkspace();
-    const { service } = createService({
-      snapshot: workspace,
-      response: makeCandidate(workspace),
-    });
+    const { service, snapshot: workspace } = createComponentComparisonService();
     service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
     const generated = await waitFor(service, "completed");
     const internals = service as unknown as {
@@ -1534,11 +1549,7 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
   });
 
   test("candidate validation keeps current comparison evidence when fidelity is rebuilt", async () => {
-    const workspace = makeWorkspace();
-    const { service, saved } = createService({
-      snapshot: workspace,
-      response: makeCandidate(workspace),
-    });
+    const { service, snapshot: workspace, saved } = createComponentComparisonService();
     service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
     const generated = await waitFor(service, "completed");
     const internals = service as unknown as {
@@ -1668,7 +1679,7 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
   });
   service.attachDraftEvidence(
     snapshot.selectedEvidence[0]!,
-    { bytes: evidenceBytes(), mimeType: "text/plain" },
+    { bytes: new Uint8Array(componentComparisonPng), mimeType: "image/png" },
     makeBinding(snapshot),
   );
   const initial = service.replaceCandidate(candidate, makeBinding(service.currentSnapshot()));
