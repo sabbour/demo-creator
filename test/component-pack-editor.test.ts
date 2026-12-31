@@ -5,6 +5,7 @@ import path from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import {
+  componentPackComparisonTarget,
   dependencyDisplay,
   evidencePreviewKind,
   coverageCompletion,
@@ -112,6 +113,28 @@ test("Component Pack editor keeps comparison failures below the pixel limit", ()
     .find((item) => item.status === "differences-found")!;
   assert.equal(pattern.differingPixelRatio! < pattern.threshold, true);
   assert.equal(pattern.structureDifferences.length, 1);
+});
+
+test("Component Pack comparison navigation resolves component and pattern cases by profile and state", () => {
+  const snapshot = componentPackEditorFixture();
+  const model = componentPackEditorModel(snapshot);
+  const component = model.components[0]!;
+  const componentResult = snapshot.fidelity!.find((item) =>
+    item.componentId === component.componentId && item.status === "differences-found")!;
+  snapshot.fidelity!.unshift({ ...componentResult, profileId: "first-profile", stateId: "first-state" });
+  assert.deepEqual(componentPackComparisonTarget(model,
+    `${component.name}: (${componentResult.profileId}, ${componentResult.stateId}) failed`), {
+    view: "components", componentId: component.componentId,
+    profileId: componentResult.profileId, stateId: componentResult.stateId,
+  });
+  const patternResult = snapshot.patternFidelity!.find((item) => item.status === "differences-found")!;
+  const pattern = model.patterns.find((item) => item.patternId === patternResult.patternId)!;
+  snapshot.patternFidelity!.unshift({ ...patternResult, profileId: "first-profile", stateId: "first-state" });
+  assert.deepEqual(componentPackComparisonTarget(model,
+    `${pattern.name}: (${patternResult.profileId}, ${patternResult.stateId}) failed`), {
+    view: "patterns", patternId: pattern.patternId,
+    profileId: patternResult.profileId, stateId: patternResult.stateId,
+  });
 });
 
 test("Component Pack editor lists planned components that the draft does not contain yet", () => {

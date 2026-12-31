@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { componentFidelityInputKey, componentPackCoverage } from "../src/shared/pack-component-coverage.js";
 import { packComponentTextOnlyEvidenceV1, packFidelityPolicyV1, packVisualFidelityOutcomeV1 } from "../src/shared/pack-usability.js";
-import { advanceFidelityRepair } from "../src/main/pack-creator-workspace.js";
+import { advanceFidelityRepair, componentPackRemainingGaps } from "../src/main/pack-creator-workspace.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 
 const visual = {
@@ -97,6 +97,58 @@ test("warnings remain distinct from blockers and the policy belongs to the indiv
   const strict = componentPackEditorFixture();
   assert.equal(strict.strictVisual, undefined);
   assert.equal(componentFidelityInputKey(strict, item), strictKey);
+});
+
+test("legacy failed comparisons derive safe numeric gaps without inventing locations", () => {
+  const snapshot = componentPackEditorFixture();
+  const result = snapshot.fidelity![0]!;
+  const component = snapshot.candidate!.output.components[0]!;
+  snapshot.candidate!.output.components = [component];
+  snapshot.coveragePlan!.components = snapshot.coveragePlan!.components.filter((item) =>
+    item.componentId === component.componentId);
+  const patterns = snapshot.candidate!.output.files.find((file) => file.path === "design/patterns.json")!;
+  patterns.content = JSON.stringify({ schemaVersion: 1, patterns: [] });
+  const item = {
+    componentId: result.componentId,
+    evidenceId: result.evidenceId,
+    profileId: result.profileId,
+    stateId: result.stateId,
+  };
+  const receipt = snapshot.selectedEvidence.find((entry) => entry.evidenceId === result.evidenceId)!;
+  receipt.captureGeometry = {
+    cssWidth: 1440, cssHeight: 900, pixelRatio: 1,
+    crop: { x: 0, y: 0, width: 100, height: 100 },
+  };
+  if (receipt.provenance?.kind === "synthetic-browser-fixture" &&
+      receipt.provenance.captureContext) {
+    receipt.provenance.captureContext.targetId = component.componentId;
+  }
+  snapshot.fidelity = [{
+    ...result,
+    status: "differences-found",
+    threshold: 0.05,
+    differingPixelRatio: 0.08,
+    differingPixels: 80,
+    comparedPixels: 1000,
+    reason: "The source and isolated preview differ beyond the 5% pixel limit.",
+    textDifferences: [],
+  }];
+  snapshot.fidelity[0]!.inputKey = componentFidelityInputKey(snapshot, item);
+  const gap = componentPackCoverage(snapshot).residualGaps.find((item) =>
+    item.includes(`(${result.profileId}, ${result.stateId})`)) ?? "";
+  assert.match(gap, new RegExp(`\\(${result.profileId}, ${result.stateId}\\) Pixel details:`, "u"));
+  assert.match(gap, /80 of 1000 counted pixels differ \(8%, threshold 5%\)/u);
+  assert.ok(!gap.includes("Largest differing image-pixel areas"));
+  snapshot.fidelity[0]!.reason = "Pixel details: 80 of 1000 counted pixels differ (8%, threshold 5%). " +
+    "Largest differing image-pixel areas: x=16, y=0, width=48, height=16, differingPixels=70.";
+  assert.ok(componentPackCoverage(snapshot).residualGaps.some((item) =>
+    item.includes("x=16, y=0, width=48, height=16, differingPixels=70")));
+  snapshot.fidelity[0]!.reason = `Private text sentinel. ${snapshot.fidelity[0]!.reason}`;
+  assert.ok(componentPackCoverage(snapshot).residualGaps.some((item) => item.includes("Private text sentinel")));
+  const modelGaps = componentPackRemainingGaps(snapshot);
+  assert.ok(modelGaps.some((item) => item.includes("80 of 1000 counted pixels differ")));
+  assert.ok(modelGaps.some((item) => item.includes("x=16, y=0")));
+  assert.ok(!JSON.stringify(modelGaps).includes("Private text sentinel"));
 });
 
 test("a warning does not start or consume a repair attempt", () => {

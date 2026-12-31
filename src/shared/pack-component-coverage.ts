@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { captureIdentityTupleReason } from "./pack-capture-identity.js";
-import { packCoveragePageTypes, packCoverageStates, type PackWorkspaceSnapshotV1 } from "./pack-creator.js";
+import {
+  packCoveragePageTypes, packCoverageStates,
+  type PackComponentFidelityResultV1, type PackWorkspaceSnapshotV1,
+} from "./pack-creator.js";
 import {
   packComponentBuildingBlockTaxonomy,
   packComponentTextOnlyEvidenceV1,
@@ -258,6 +261,86 @@ function fingerprint(value: string): string {
   }
   return `${(left >>> 0).toString(16).padStart(8, "0")}${(right >>> 0)
     .toString(16).padStart(8, "0")}`;
+}
+
+type ComponentFidelityPixelFacts = Pick<PackComponentFidelityResultV1,
+  "status" | "threshold" | "differingPixelRatio" | "differingPixels" | "comparedPixels">;
+type ComponentFidelityHotspot = {
+  x: number; y: number; width: number; height: number; differingPixels: number;
+};
+type ComponentFidelitySafeDiagnostic = {
+  status: PackComponentFidelityResultV1["status"];
+  threshold: number;
+  differingPixelRatio: number;
+  differingPixels: number;
+  comparedPixels: number;
+  hotspots: ComponentFidelityHotspot[];
+};
+
+const generatedPixelGap = /^The source and isolated preview differ beyond the [\d.]+% pixel limit\.\s*/u;
+const generatedPixelDetails =
+  /\s*Pixel details: \d+ of \d+ counted pixels differ \([\d.]+%, threshold [\d.]+%\)\.(?: Largest differing image-pixel areas: .*?)?\s*$/u;
+const savedHotspot = /x=(\d+), y=(\d+), width=(\d+), height=(\d+), differingPixels=(\d+)/gu;
+const percent = (value: number) => String(Number((value * 100).toFixed(6)));
+
+function componentFidelityPixelFacts(
+  result: ComponentFidelityPixelFacts,
+  hotspots: readonly ComponentFidelityHotspot[] = [],
+): { reason: string; diagnostic: ComponentFidelitySafeDiagnostic } | null {
+  if (result.status !== "differences-found" ||
+      result.differingPixelRatio === null ||
+      result.differingPixelRatio <= result.threshold) return null;
+  const boxes = [...hotspots].sort((left, right) =>
+    right.differingPixels - left.differingPixels).slice(0, 3).map((item) => ({
+    ...item,
+    x: Math.trunc(item.x), y: Math.trunc(item.y),
+    width: Math.trunc(item.width), height: Math.trunc(item.height),
+    differingPixels: Math.trunc(item.differingPixels),
+  }));
+  const location = boxes.length
+    ? ` Largest differing image-pixel areas: ${boxes.map((item) =>
+        `x=${item.x}, y=${item.y}, width=${item.width}, height=${item.height}, ` +
+        `differingPixels=${item.differingPixels}`).join("; ")}.`
+    : "";
+  return {
+    reason: `Pixel details: ${result.differingPixels} of ${result.comparedPixels} counted pixels differ ` +
+      `(${percent(result.differingPixelRatio)}%, threshold ${percent(result.threshold)}%).${location}`,
+    diagnostic: {
+      status: result.status,
+      threshold: result.threshold,
+      differingPixelRatio: result.differingPixelRatio,
+      differingPixels: result.differingPixels,
+      comparedPixels: result.comparedPixels,
+      hotspots: boxes,
+    },
+  };
+}
+
+function savedComponentFidelityHotspots(reason: string | null): ComponentFidelityHotspot[] {
+  const marker = "Pixel details:";
+  const start = reason?.lastIndexOf(marker) ?? -1;
+  if (start < 0) return [];
+  return [...reason!.slice(start).matchAll(savedHotspot)].map((match) => ({
+    x: Number(match[1]), y: Number(match[2]), width: Number(match[3]),
+    height: Number(match[4]), differingPixels: Number(match[5]),
+  }));
+}
+
+export function componentFidelityReason(
+  result: ComponentFidelityPixelFacts,
+  reason: string | null,
+  hotspots: readonly ComponentFidelityHotspot[] = [],
+): string | null {
+  const facts = componentFidelityPixelFacts(result, hotspots.length ? hotspots : savedComponentFidelityHotspots(reason));
+  if (!facts) return reason;
+  const explanation = reason?.replace(generatedPixelDetails, "").replace(generatedPixelGap, "").trim();
+  return [explanation, facts.reason].filter(Boolean).join(" ");
+}
+
+export function componentFidelitySafeDiagnostic(
+  result: ComponentFidelityPixelFacts & { reason: string | null },
+): ComponentFidelitySafeDiagnostic | null {
+  return componentFidelityPixelFacts(result, savedComponentFidelityHotspots(result.reason))?.diagnostic ?? null;
 }
 
 export function componentFidelityInputKey(
@@ -710,9 +793,11 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
           usedEvidence.add(result.evidenceId);
           if (result.status === "matched" && result.differingPixelRatio === null &&
               (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length)) {
-            residualGaps.push(`${component.name}: ${result.reason ?? "the text check does not cover every unmasked pixel"}`);
+            residualGaps.push(`${component.name}: (${profileId}, ${stateId}) ${result.reason ??
+              "the text check does not cover every unmasked pixel"}`);
           } else if (result.status === "differences-found" || result.status === "evidence-missing") {
-            residualGaps.push(`${component.name}: ${result.reason ?? `the ${stateLabel(stateId)} state differs`}`);
+            residualGaps.push(`${component.name}: (${profileId}, ${stateId}) ${
+              componentFidelityReason(result, result.reason) ?? `the ${stateLabel(stateId)} state differs`}`);
           }
         }
       }
@@ -747,7 +832,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       } else {
         patternCount++;
         if (result.status === "differences-found" || result.status === "evidence-missing") {
-          residualGaps.push(`${pattern.name}: ${result.reason ?? "the page differs from the reviewed screenshot"}`);
+          residualGaps.push(`${pattern.name}: (${item.profileId}, ${item.stateId}) ${
+            result.reason ?? "the page differs from the reviewed screenshot"}`);
         }
       }
     }

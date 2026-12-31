@@ -85,6 +85,28 @@ export function dependencyDisplay(
       };
 }
 
+export function componentPackComparisonTarget(model: ComponentPackEditorModel, gap: string): {
+  view: "components" | "patterns";
+  componentId?: string | undefined;
+  patternId?: string | undefined;
+  profileId?: string | undefined;
+  stateId?: string | undefined;
+} {
+  const component = model.components.find((item) => gap.startsWith(`${item.name}:`) || gap.startsWith(`${item.componentId}:`));
+  const pattern = model.patterns.find((item) => gap.startsWith(`${item.name}:`) || gap.startsWith(`${item.patternId}:`));
+  const sameCase = (item: { profileId: string; stateId: string }) =>
+    gap.includes(`: (${item.profileId}, ${item.stateId}) `);
+  const failed = (item: { status: string }) => item.status === "differences-found" || item.status === "warning";
+  if (pattern) {
+    const results = model.snapshot.patternFidelity?.filter((item) => item.patternId === pattern.patternId && failed(item));
+    const result = results?.find(sameCase) ?? results?.[0];
+    return { view: "patterns", patternId: pattern.patternId, profileId: result?.profileId, stateId: result?.stateId };
+  }
+  const results = model.snapshot.fidelity?.filter((item) => item.componentId === component?.componentId && failed(item));
+  const result = results?.find(sameCase) ?? results?.[0];
+  return { view: "components", componentId: component?.componentId, profileId: result?.profileId, stateId: result?.stateId };
+}
+
 function renderDependencies(
   host: HTMLElement,
   model: ComponentPackEditorModel,
@@ -687,25 +709,19 @@ function renderOverview(
   progress.tabIndex = -1;
   progress.dataset.componentPackFocus = "capture-next";
   const openComparison = (gap: string) => {
-    const component = model.components.find((item) => gap.startsWith(`${item.name}:`) || gap.startsWith(`${item.componentId}:`));
-    const pattern = model.patterns.find((item) => gap.startsWith(`${item.name}:`) || gap.startsWith(`${item.patternId}:`));
-    const result = pattern
-      ? model.snapshot.patternFidelity?.find((item) => item.patternId === pattern.patternId &&
-        (item.status === "differences-found" || item.status === "warning"))
-      : component ? model.snapshot.fidelity?.find((item) => item.componentId === component.componentId &&
-        (item.status === "differences-found" || item.status === "warning")) : undefined;
-    if (pattern) {
-      state.patternId = pattern.patternId;
-      if (result) {
-        state.profileId = result.profileId;
-        state.patternStateId = result.stateId;
+    const target = componentPackComparisonTarget(model, gap);
+    if (target.patternId) {
+      state.patternId = target.patternId;
+      if (target.profileId && target.stateId) {
+        state.profileId = target.profileId;
+        state.patternStateId = target.stateId;
       }
       state.view = "patterns";
     } else {
-      if (component) state.componentId = component.componentId;
-      if (result) {
-        state.profileId = result.profileId;
-        state.stateId = result.stateId;
+      if (target.componentId) state.componentId = target.componentId;
+      if (target.profileId && target.stateId) {
+        state.profileId = target.profileId;
+        state.stateId = target.stateId;
       }
       state.view = "components";
     }

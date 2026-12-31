@@ -22,6 +22,7 @@ import {
   componentCoverageMessage,
   componentFidelityCaptureAction,
   componentFidelityInputKey,
+  componentFidelityReason,
   componentPackCoverage,
   hasComponentFidelityEvidence,
   incompleteCaptureIds,
@@ -2881,6 +2882,21 @@ export class PackCreatorService {
       textCoversUnmaskedPixels: input.comparison.textCoversUnmaskedPixels,
       textDifferences: input.comparison.textDifferences,
     });
+    const resultReason = componentFidelityReason({
+      status: resultStatus,
+      threshold: input.comparison.threshold,
+      differingPixelRatio: input.comparison.differingPixelRatio,
+      differingPixels: input.comparison.differingPixels,
+      comparedPixels: input.comparison.comparedPixels,
+    }, resultStatus === "warning"
+      ? input.comparison.gap ?? "The visual comparison exceeds the strict visual limit."
+      : resultStatus === "evidence-missing" && input.comparison.status !== "evidence-missing"
+        ? "Run a current comparison for this component."
+        : input.comparison.gap ?? (resultStatus === "differences-found"
+          ? input.comparison.differingPixelRatio === null ? "The text check found differences."
+            : `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
+          : resultStatus === "evidence-missing" ? "Run a current comparison for this component." : null),
+    input.comparison.hotspots);
 
     const currentResults = (this.snapshot.fidelity ?? []).filter((entry) =>
       hasComponentFidelityEvidence(this.snapshot, entry));
@@ -2940,9 +2956,11 @@ export class PackCreatorService {
       : aggregateStatus === "differences-found" ? "failing" : "blocked";
     const reason = status === "passing"
       ? null
-      : input.comparison.gap ?? (status === "failing"
-        ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
-        : "The fidelity case is missing evidence.");
+      : status === "failing" && resultStatus === "differences-found"
+        ? resultReason
+        : input.comparison.gap ?? (status === "failing"
+          ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
+          : "The fidelity case is missing evidence.");
     const evidence: PackAcceptanceCheckEvidenceV1[] = [
       {
         label: "preview",
@@ -3030,14 +3048,7 @@ export class PackCreatorService {
       ...(input.comparison.textDifferences ? { textDifferences: input.comparison.textDifferences } : {}),
       fidelityPolicy,
       evidencePaths: ownPaths,
-      reason: resultStatus === "warning"
-        ? input.comparison.gap ?? "The visual comparison exceeds the strict visual limit."
-        : resultStatus === "evidence-missing" && input.comparison.status !== "evidence-missing"
-          ? "Run a current comparison for this component."
-          : input.comparison.gap ?? (resultStatus === "differences-found"
-            ? input.comparison.differingPixelRatio === null ? "The text check found differences."
-              : `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
-            : resultStatus === "evidence-missing" ? "Run a current comparison for this component." : null),
+      reason: resultReason,
       comparedAt: new Date().toISOString(),
       inputKey: componentFidelityInputKey(this.snapshot, input),
     };
