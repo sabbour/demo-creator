@@ -69,7 +69,7 @@ test("paired component capture keeps its image but reports stale, failed, and tr
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
-    await page.setContent(`<section id="menu">${Array.from({ length: 60 }, (_, index) =>
+    await page.setContent(`<meta name="build-id" content="fixture-1"><section id="menu">${Array.from({ length: 60 }, (_, index) =>
       `<div role="menuitem">Row ${index}</div>`).join("")}</section>`);
     const observe = (revision: () => number) => async () => ({
       snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: revision() },
@@ -104,11 +104,28 @@ test("paired component capture keeps its image but reports stale, failed, and tr
     const failed = await capturePairedComponentSnapshot({
       page,
       target: { selector: "#missing" },
-      observe: observe(() => 3),
+      observe: async () => ({ ...await observe(() => 3)(), selector: "#missing" }),
       capture: async () => ({ bytes: "image-only" }),
     });
     assert.equal(failed.capture.bytes, "image-only");
     assert.equal(failed.structure.status, "gap");
+    assert.equal(failed.structure.siteBuildId, "fixture-1");
+
+    let release!: () => void;
+    const stalledRead = new Promise<void>((resolve) => { release = resolve; });
+    const timed = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#menu" },
+      readTimeoutMs: 30,
+      observe: async () => {
+        await stalledRead;
+        return observe(() => 4)();
+      },
+      capture: async () => ({ bytes: "image-timeout" }),
+    });
+    release();
+    assert.equal(timed.capture.bytes, "image-timeout");
+    assert.match(timed.structure.gap ?? "", /timed out/u);
   } finally {
     await browser.close();
   }

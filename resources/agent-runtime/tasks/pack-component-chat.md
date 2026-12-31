@@ -25,11 +25,15 @@ the host's default build contract without asking the author to restate it.
    its evidence and element IDs while the page revision and `documentKey` stay
    current. Capture the next gap once with `pack_capture_evidence`; use its
    masked image and paired structure together to write reusable parts and
-   synthetic fixtures. Pass one region's `selector` or current `elementId` from
-   `browser_snapshot`; otherwise the tool saves the full-surface image and
-   reports that the structure is missing. Request a separate narrow snapshot
-   only when the paired structure reports a concrete gap. Do not count
-   image-only evidence as a complete same-state measurement. Do not invent a
+   synthetic fixtures. For a whole-page capture, the tool pairs the viewport
+   image with a bounded read of page structure and styles. For a smaller
+   region, pass its `selector` or current `elementId` from `browser_snapshot`.
+   If the tool returns `captureGap`, report the reason before taking more
+   evidence. For a structure size limit, select a smaller region. If the page
+   loaded before sharing and build evidence is missing, ask the author to keep
+   sharing on and open the target from another page using the address bar. Do not reload the
+   page or repeat the same capture. Do not count image-only evidence as a
+   complete same-state measurement. Do not invent a
    CSS selector from page text. For a planned page pattern or component, pass
    its exact ID as `surfaceId`; if an actual brief surface must be explicit,
    pass that ID as `targetId`. The host records the exact target for retry.
