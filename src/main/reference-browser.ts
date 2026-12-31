@@ -6,7 +6,7 @@ import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { parse as parsePublicSuffix } from "tldts";
 import type { BrowserWindow } from "electron";
-import { fitBrowserViewport } from "../renderer/reference-browser-layout.js";
+import { browserViewportGutter, fitBrowserViewport } from "../renderer/reference-browser-layout.js";
 import type {
   ProjectBrowserOwnerBindingV3,
   ProjectReferenceOwnerResolverV3
@@ -5059,7 +5059,8 @@ function toViewportLayoutBounds(
   background?: PhysicalBounds,
 ): { bounds: PhysicalBounds; zoom: number } {
   const pane = visible ? toPhysicalBounds(layout, contentWidth, contentHeight, scaleFactor) : null;
-  const available = pane && pane.width > 0 && pane.height > 0 ? pane :
+  const hasVisiblePane = Boolean(pane && pane.width > 0 && pane.height > 0);
+  const available = pane && hasVisiblePane ? pane :
     background && background.width > 0 && background.height > 0 ? background :
       { x: 0, y: 0, width: Math.round(contentWidth * scaleFactor), height: Math.round(contentHeight * scaleFactor) };
   const paneDips = {
@@ -5068,9 +5069,28 @@ function toViewportLayoutBounds(
     width: available.width / scaleFactor,
     height: available.height / scaleFactor,
   };
+  const rawScale = Math.min(
+    1,
+    Math.max(0, paneDips.width - browserViewportGutter * 2) / viewport.width,
+    Math.max(0, paneDips.height - browserViewportGutter * 2) / viewport.height,
+  );
+  if (hasVisiblePane && rawScale < 0.25) {
+    // Below native zoom, keep the pane contained rather than expand over neighboring controls.
+    const width = Math.round(viewport.width * rawScale * scaleFactor);
+    const height = Math.round(viewport.height * rawScale * scaleFactor);
+    return {
+      bounds: {
+        x: available.x + Math.round((available.width - width) / 2),
+        y: available.y + Math.round((available.height - height) / 2),
+        width,
+        height,
+      },
+      zoom: 0.25,
+    };
+  }
   const fitted = fitBrowserViewport(paneDips, viewport, scaleFactor);
-  // Keep a usable native zoom when the pane has not provided meaningful bounds yet.
-  if (fitted.scale < 0.25) return {
+  // Keep a usable native zoom when no visible pane has provided meaningful bounds.
+  if (rawScale < 0.25) return {
     bounds: { x: 0, y: 0, width: Math.round(viewport.width * scaleFactor), height: Math.round(viewport.height * scaleFactor) },
     zoom: 1,
   };

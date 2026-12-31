@@ -1206,6 +1206,34 @@ test("visible Pack viewport capture uses fitted bounds and restores pane layout"
   assert.equal(h.host.zoomFactor, 0.5);
 });
 
+test("narrow visible Pack capture stays inside the pane when the profile exceeds native zoom limits", async (t) => {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 1281, height: 801 }]) {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    h.window.getContentSize = () => [1600, 1000];
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    const pane = { x: 80, y: 60, width: 200, height: 150, zoom: 0.5 };
+    await h.controller.layout(h.window, opened.browserId, { ...pane, sequence: 1, overlayEpoch: 0 });
+    await h.controller.viewportChanged(h.window, opened.browserId, viewport);
+    assert.equal(h.host.visible, true);
+    assert.equal(h.host.zoomFactor, 0.25);
+    assert.ok(h.host.bounds.x >= pane.x && h.host.bounds.y >= pane.y);
+    assert.ok(h.host.bounds.x + h.host.bounds.width <= pane.x + pane.width);
+    assert.ok(h.host.bounds.y + h.host.bounds.height <= pane.y + pane.height);
+    assert.deepEqual(h.host.bounds, { x: 100, y: 85, width: 160, height: 100 });
+    assert.ok(Math.abs(h.host.bounds.width / h.host.bounds.height - viewport.width / viewport.height) < 0.02);
+    await h.controller.layout(h.window, opened.browserId, { ...pane, sequence: 2, overlayEpoch: 0 });
+    assert.deepEqual(h.host.bounds, { x: 100, y: 85, width: 160, height: 100 });
+    await h.controller.viewportChanged(h.window, opened.browserId);
+    assert.deepEqual(h.host.bounds, { x: 80, y: 60, width: 200, height: 150 });
+    assert.equal(h.host.zoomFactor, 0.5);
+  }
+});
+
 test("viewportChanged keeps CSS preset dimensions at 150 percent display scale", async (t) => {
   for (const visible of [true, false]) {
     const h = await makePackBrowserHarness(t, undefined, false, 43210, 1.5);
