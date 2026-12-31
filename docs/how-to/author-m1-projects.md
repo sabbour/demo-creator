@@ -4,9 +4,9 @@ Use this guide to create a project, add references, plan an edition, and edit a
 story with chat and canvases in the Demo Creator desktop app.
 
 Demo Creator 0.1.0 is the published GitHub source release that contains the M1
-and bounded M1b implementations. Version 0.1.1 is the next patch and targets a
-runnable Windows x64 ZIP. Public Windows binaries remain gated pending
-third-party distribution review, and hosted deployment is unreleased. These
+and bounded M1b implementations. Version 0.1.1 is the latest published
+Windows x64 release. Version 0.1.2 is the next patch and targets a runnable
+Windows x64 ZIP. Hosted deployment is unreleased. These
 steps cover building and running the source locally for authoring. They do not
 describe playback, Pack Builder, live capture, or publishing.
 

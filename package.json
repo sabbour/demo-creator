@@ -1,6 +1,6 @@
 {
   "name": "demo-creator",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Windows desktop authoring workspace for Demo Creator M1 and M1b",
   "main": "dist/main/index.js",
