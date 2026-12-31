@@ -1,4 +1,5 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   appAlertSettingsSchema,
@@ -9,7 +10,6 @@ import {
   customModelEndpointWithStatusSchema,
   decisionConnectionStateSchema,
   endpointIdRequestSchema,
-  modelEndpointKeyStatusSchema,
   modelDefaultsStatusSchema,
   setModelDefaultRequestSchema,
   packBrowserAllSitesSettingSchema,
@@ -22,7 +22,8 @@ import {
   testCustomModelRequestSchema,
   testDecisionConnectionRequestSchema,
   type AppAlertSettingsStatus,
-  type ConnectionTestErrorCode,
+  type DecisionConnection,
+  type SaveCustomModelEndpointRequest,
   type ConnectionTestResult,
   type CustomModelEndpoint,
   type CustomModelEntry,
@@ -32,8 +33,15 @@ import {
 import { voicePreferencesSchema } from "../shared/voice.js";
 import { appSettingsReadErrorMessage, type AppSettingsStore } from "./app-settings-store.js";
 import {
+  credentialBinding,
+  credentialSlot,
   DECISION_SECRET_KEY_ID,
-  endpointSecretKeyId,
+  parseCustomHeaders,
+  publishConnection,
+  readCredentials,
+  validateApiKey,
+  type ProviderConnection,
+  type ProviderCredentials,
   safeStorageUnavailableMessage,
   type ModelEndpointSecretStore,
 } from "./model-endpoint-secret-store.js";
@@ -41,10 +49,12 @@ import {
   createPinnedFetch,
   EndpointSecurityError,
   normalizeModelEndpointBaseUrl,
+  normalizeDecisionEndpoint,
   type PinnedFetch,
   type PinnedRequestOptions,
 } from "./model-endpoint-security.js";
 import { FoundryDecisionClient } from "./foundry-decision-client.js";
+import { CustomDecisionClient } from "./custom-decision-client.js";
 
 export interface DecisionTestClient {
   testConnection(options: {
@@ -60,122 +70,22 @@ export interface AppSettingsModelIpcOptions {
   pinnedFetch?: PinnedFetch;
   pinnedRequestOptions?: Partial<PinnedRequestOptions>;
   decisionTestClient?: DecisionTestClient;
-  onDecisionConfigChanged?: () => void;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function mapHttpStatusToError(status: number): { code: ConnectionTestErrorCode; message: string } {
-  if (status === 401 || status === 403) {
-    return { code: "auth_rejected", message: "Authentication was rejected. Check your API key or sign-in." };
-  }
-  if (status === 404) {
-    return { code: "deployment_unknown", message: "The deployment or model was not found at this endpoint." };
-  }
-  if (status === 429) {
-    return { code: "rate_limited", message: "The service is rate limited. Try again shortly." };
-  }
-  if (status >= 500) {
-    return { code: "provider_unavailable", message: "The service is unavailable. Check the endpoint and deployment." };
-  }
-  return { code: "invalid_response", message: `The service returned an unexpected status (${status}).` };
+  onDecisionConfigChanged?: (endpointId?: string) => void;
+  onChatConfigChanged?: (endpointId: string, revoke: boolean) => void;
 }
 
 function unavailableKeyStatus(): ModelEndpointKeyStatus {
   return { configured: false, available: false, error: safeStorageUnavailableMessage };
 }
 
-async function testCustomModelConnection(
-  endpoint: CustomModelEndpoint,
-  model: CustomModelEntry,
-  credential: { kind: "apiKey" | "bearer"; value: string },
-  pinnedFetch: PinnedFetch,
-  requestOptions: Partial<PinnedRequestOptions>,
-): Promise<ConnectionTestResult> {
-  let baseUrl: string;
-  try {
-    baseUrl = normalizeModelEndpointBaseUrl(
-      endpoint.baseUrl,
-      endpoint.type,
-      requestOptions.extraAllowedHosts ? { extraAllowedHosts: requestOptions.extraAllowedHosts } : {},
-    );
-  } catch (error) {
-    if (error instanceof EndpointSecurityError) {
-      return { ok: false, code: error.code, message: error.message };
-    }
-    return { ok: false, code: "endpoint_invalid", message: "Endpoint is invalid. Check the URL and route." };
-  }
+function modelIdentity({ label: _label, ...model }: CustomModelEntry) {
+  return JSON.stringify(model);
+}
 
-  let targetUrl: string;
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  let body: string;
-
-  if (endpoint.type === "anthropic") {
-    targetUrl = baseUrl.endsWith("/v1") ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
-    headers["x-api-key"] = credential.value;
-    headers["anthropic-version"] = "2023-06-01";
-    body = JSON.stringify({
-      model: model.deployment,
-      max_tokens: 16,
-      messages: [{ role: "user", content: "Reply with OK." }],
-    });
-  } else if (endpoint.wireApi === "responses") {
-    targetUrl = `${baseUrl}/responses`;
-    if (credential.kind === "bearer" || endpoint.type === "openai") {
-      headers["authorization"] = `Bearer ${credential.value}`;
-    } else {
-      headers["api-key"] = credential.value;
-    }
-    body = JSON.stringify({
-      model: model.deployment,
-      input: "Reply with OK.",
-      max_output_tokens: 16,
-      store: false,
-    });
-  } else {
-    targetUrl = `${baseUrl}/chat/completions`;
-    if (credential.kind === "bearer" || endpoint.type === "openai") {
-      headers["authorization"] = `Bearer ${credential.value}`;
-    } else {
-      headers["api-key"] = credential.value;
-    }
-    body = JSON.stringify({
-      model: model.deployment,
-      messages: [{ role: "user", content: "Reply with OK." }],
-      max_tokens: 16,
-    });
-  }
-
-  try {
-    const response = await pinnedFetch(targetUrl, {
-      ...requestOptions,
-      providerKind: endpoint.type,
-      method: "POST",
-      timeoutMs: 10_000,
-      headers,
-      body,
-    });
-    if (response.status < 200 || response.status >= 300) {
-      const mapped = mapHttpStatusToError(response.status);
-      return { ok: false, code: mapped.code, message: mapped.message };
-    }
-    try {
-      const parsed: unknown = JSON.parse(response.bodyText);
-      if (!isRecord(parsed)) {
-        return { ok: false, code: "invalid_response", message: "The service returned an unexpected response." };
-      }
-    } catch {
-      return { ok: false, code: "invalid_response", message: "The service returned invalid JSON." };
-    }
-    return { ok: true, code: "ok", message: "Model connection works." };
-  } catch (error) {
-    if (error instanceof EndpointSecurityError) {
-      return { ok: false, code: error.code, message: error.message };
-    }
-    return { ok: false, code: "provider_unavailable", message: "The service is unavailable. Check the endpoint and deployment." };
-  }
+function testError(error: unknown): ConnectionTestResult {
+  return error instanceof EndpointSecurityError
+    ? { ok: false, code: error.code, message: error.message }
+    : { ok: false, code: "store_unavailable", message: "Could not save the connection status. Check storage access." };
 }
 
 export function registerAppSettingsIpc(
@@ -201,15 +111,129 @@ export function registerAppSettingsIpc(
       pinnedRequestOptions,
     });
 
-  const getEndpointKeyStatus = async (endpointId: string): Promise<ModelEndpointKeyStatus> => {
-    if (!modelOptions.secretStore) return unavailableKeyStatus();
-    return modelOptions.secretStore.getKeyStatus(endpointSecretKeyId(endpointId));
-  };
-
-  const getDecisionKeyStatus = async (): Promise<ModelEndpointKeyStatus> => {
-    if (!modelOptions.secretStore) return unavailableKeyStatus();
-    return modelOptions.secretStore.getKeyStatus(DECISION_SECRET_KEY_ID);
-  };
+  const store = modelOptions.secretStore;
+  const hostedId = DECISION_SECRET_KEY_ID;
+  let writes = Promise.resolve();
+  function serialize<T>(work: () => Promise<T>): Promise<T> {
+    const pending = writes.then(work);
+    writes = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+  const passed = new Map<string, string>();
+  const latest = new Map<string, symbol>();
+  const salt = randomBytes(32);
+  function testIdentity(connection: ProviderConnection, credentials: ProviderCredentials, model?: CustomModelEntry) {
+    return createHmac("sha256", salt).update(JSON.stringify([
+      credentialBinding(connection), credentials, model ? modelIdentity(model) : (connection as DecisionConnection).deployment,
+    ])).digest("hex");
+  }
+  function discardDrafts(id: string) {
+    for (const key of [...latest.keys(), ...passed.keys()]) {
+      if (key.startsWith(`${id}/`)) {
+        latest.delete(key);
+        passed.delete(key);
+      }
+    }
+  }
+  async function keyStatus(connection: ProviderConnection | null): Promise<ModelEndpointKeyStatus> {
+    if (!connection || (connection.auth === "none" && "models" in connection && !connection.hasCustomHeaders)) {
+      return { configured: false, available: true, error: null };
+    }
+    if (!store) return unavailableKeyStatus();
+    if (!connection.credentialRevision) {
+      const status = await store.getKeyStatus(credentialSlot(connection));
+      return { ...status, configured: false, error: status.configured ? "Enter the API key again." : status.error };
+    }
+    try {
+      const credentials = await readCredentials(store, connection);
+      return { configured: Boolean(credentials.apiKey), available: true, error: null };
+    } catch {
+      return unavailableKeyStatus();
+    }
+  }
+  async function status(endpoint: CustomModelEndpoint) {
+    const key = await keyStatus(endpoint);
+    return customModelEndpointWithStatusSchema.parse({
+      endpoint, keyStatus: key, customHeadersSaved: Boolean(endpoint.hasCustomHeaders),
+      readyModelIds: key.available && (endpoint.auth === "none" || key.configured) ? endpoint.readyModelIds ?? [] : [],
+    });
+  }
+  type Changes = Omit<SaveCustomModelEndpointRequest, "endpoint">;
+  async function prepare<T extends ProviderConnection>(next: T, previous: T | null, changes: Changes) {
+    if (next.credentialRevision && next.credentialRevision !== previous?.credentialRevision) {
+      throw new EndpointSecurityError("endpoint_invalid", "The saved connection changed. Reopen it before editing.");
+    }
+    delete next.credentialRevision;
+    if ("models" in next) {
+      delete next.readyModelIds;
+      delete next.hasCustomHeaders;
+      next.baseUrl = normalizeModelEndpointBaseUrl(next.baseUrl, next.type, { extraAllowedHosts });
+      if (next.type !== "anthropic") next.wireApi ??= !previous && next.type === "azure" ? "responses" : "completions";
+      if (next.type === "azure" && !previous && next.wireApi === "responses" &&
+          new URL(next.baseUrl).pathname === "/") next.baseUrl += "/openai/v1";
+      if (previous && "models" in previous && (next.role ?? "chat") !== (previous.role ?? "chat")) {
+        throw new EndpointSecurityError("endpoint_invalid", "Add a separate endpoint for this role.");
+      }
+    } else {
+      delete next.ready;
+      next.endpoint = normalizeDecisionEndpoint(next.endpoint, { extraAllowedHosts });
+    }
+    const same = previous && credentialBinding(previous) === credentialBinding(next);
+    const keyAction = changes.keyAction ?? (changes.apiKey?.trim() ? "replace" : "keep");
+    const headersAction = changes.customHeadersAction ?? (changes.customHeaders ? "replace" : "keep");
+    const keepKey = keyAction === "keep" && previous?.auth === "apiKey";
+    const keepHeaders = headersAction === "keep" && previous && "models" in previous && previous.hasCustomHeaders;
+    if (!same && (keepKey || keepHeaders)) {
+      throw new EndpointSecurityError("key_required", "Replace or clear saved credentials for the new destination or API format.");
+    }
+    if (keyAction === "replace" && next.auth !== "apiKey") {
+      throw new EndpointSecurityError("key_required", "Select API key authentication to replace the key.");
+    }
+    if ((keyAction !== "replace" && changes.apiKey?.trim()) || (headersAction !== "replace" && changes.customHeaders)) {
+      throw new EndpointSecurityError("endpoint_invalid", "Select Replace before entering new credentials.");
+    }
+    const retained = (keepKey || keepHeaders) && previous?.credentialRevision
+      ? await readCredentials(store, previous) : { headers: {} };
+    const apiKey = keyAction === "replace" ? validateApiKey(changes.apiKey ?? "") : keepKey ? retained.apiKey : undefined;
+    const headers = headersAction === "replace" ? parseCustomHeaders(changes.customHeaders ?? "") : keepHeaders ? retained.headers : {};
+    if ("models" in next && Object.keys(headers).length) next.hasCustomHeaders = true;
+    if (next.auth === "apiKey" && !apiKey && Object.keys(headers).length) {
+      throw new EndpointSecurityError("key_required", "Replace or clear the API key.");
+    }
+    const unchanged = Boolean(same && keyAction === "keep" && headersAction === "keep");
+    if (unchanged && previous?.credentialRevision) next.credentialRevision = previous.credentialRevision;
+    else if (apiKey || Object.keys(headers).length || next.auth === "none") next.credentialRevision = randomUUID();
+    return { next, unchanged, credentials: { ...(apiKey ? { apiKey } : {}), headers } };
+  }
+  async function saveEndpoint(payload: SaveCustomModelEndpointRequest) {
+    const previous = await settings.getCustomModelEndpoint(payload.endpoint.id);
+    const { next, unchanged, credentials } = await prepare(payload.endpoint, previous, payload);
+    next.readyModelIds = next.models.filter(model =>
+      (unchanged && previous?.readyModelIds?.includes(model.id) &&
+        previous.models.some(item => modelIdentity(item) === modelIdentity(model))) ||
+      passed.get(`${next.id}/${model.id}`) === testIdentity(next, credentials, model)
+    ).map(model => model.id);
+    await publishConnection(store, previous, next, credentials,
+      () => settings.saveCustomModelEndpoint(next, extraAllowedHosts),
+      () => previous ? settings.saveCustomModelEndpoint(previous, extraAllowedHosts) : settings.removeCustomModelEndpoint(next.id));
+    discardDrafts(next.id);
+    const changed = !unchanged || JSON.stringify(previous?.models.map(modelIdentity)) !== JSON.stringify(next.models.map(modelIdentity));
+    if (next.role !== "decision") modelOptions.onChatConfigChanged?.(next.id, changed);
+    else if (changed) modelOptions.onDecisionConfigChanged?.(next.id);
+    return status(next);
+  }
+  async function saveHosted(connection: DecisionConnection, changes: Changes) {
+    const previous = (await settings.getDecisionConnection()).connection;
+    const { next, unchanged, credentials } = await prepare(connection, previous, changes);
+    next.ready = Boolean((unchanged && previous?.ready && previous.deployment === next.deployment) ||
+      passed.get(`${hostedId}/`) === testIdentity(next, credentials));
+    await publishConnection(store, previous, next, credentials,
+      () => settings.saveDecisionConnection(next, extraAllowedHosts),
+      () => previous ? settings.saveDecisionConnection(previous, extraAllowedHosts) : settings.removeDecisionConnection());
+    discardDrafts(hostedId);
+    modelOptions.onDecisionConfigChanged?.(hostedId);
+    return decisionConnectionStateSchema.parse({ connection: next, keyStatus: await keyStatus(next), storageError: null });
+  }
   ipc.handle(appSettingsChannels.getRequestDiagnostics, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Request diagnostics settings do not accept a payload.");
@@ -279,17 +303,21 @@ export function registerAppSettingsIpc(
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("A model default needs a role and model ID.");
     const request = setModelDefaultRequestSchema.parse(args[0]);
-    if (request.modelId !== "standard" && request.modelId !== "decision-1" &&
-        !isModelAvailable(request.modelId)) {
-      throw new Error("Choose an available model.");
-    }
-    const status = modelDefaultsStatusSchema.parse(
-      await settings.setModelDefault(request.role, request.modelId),
-    );
-    if (request.role === "browser") {
-      modelOptions.onDecisionConfigChanged?.();
-    }
-    return status;
+    return serialize(async () => {
+      const browser = request.role === "browser";
+      const builtinDriver = request.modelId === "standard" || request.modelId === "decision-1";
+      const custom = request.modelId.includes("/")
+        ? (await settings.getCustomModelEndpoints()).find(endpoint =>
+          endpoint.models.some(model => `${endpoint.id}/${model.id}` === request.modelId))
+        : undefined;
+      const allowed = browser
+        ? builtinDriver || custom?.role === "decision"
+        : !builtinDriver && custom?.role !== "decision" && isModelAvailable(request.modelId);
+      if (!allowed) throw new Error("Choose an available model.");
+      const status = modelDefaultsStatusSchema.parse(await settings.setModelDefault(request.role, request.modelId));
+      if (browser) modelOptions.onDecisionConfigChanged?.();
+      return status;
+    });
   });
   ipc.handle(appSettingsChannels.getVoicePreferences, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
@@ -325,232 +353,205 @@ export function registerAppSettingsIpc(
   ipc.handle(appSettingsChannels.listCustomModelEndpoints, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Listing custom model endpoints does not accept a payload.");
-    const endpoints = await settings.getCustomModelEndpoints();
-    const results = await Promise.all(
-      endpoints.map(async endpoint => ({
-        endpoint,
-        keyStatus: endpoint.auth === "apiKey"
-          ? await getEndpointKeyStatus(endpoint.id)
-          : { configured: false, available: true, error: null },
-      })),
-    );
-    return z.array(customModelEndpointWithStatusSchema).parse(results);
+    return serialize(async () => Promise.all((await settings.getCustomModelEndpoints()).map(status)));
   });
 
   ipc.handle(appSettingsChannels.saveCustomModelEndpoint, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Saving a custom model endpoint needs one payload.");
     const payload = saveCustomModelEndpointRequestSchema.parse(args[0]);
-    const { endpoint: saved, previousEndpoint } = await settings.saveCustomModelEndpoint(
-      payload.endpoint,
-      extraAllowedHosts,
-    );
-    const trimmedKey = payload.apiKey?.trim();
-    if (trimmedKey && saved.auth === "apiKey") {
-      if (!modelOptions.secretStore) throw new Error(safeStorageUnavailableMessage);
-      await modelOptions.secretStore.setKey(endpointSecretKeyId(saved.id), trimmedKey);
-    } else if (
-      modelOptions.secretStore &&
-      previousEndpoint &&
-      (previousEndpoint.baseUrl !== saved.baseUrl ||
-        previousEndpoint.type !== saved.type)
-    ) {
-      await modelOptions.secretStore.removeKey(endpointSecretKeyId(saved.id));
-    }
-    const keyStatus = saved.auth === "apiKey"
-      ? await getEndpointKeyStatus(saved.id)
-      : { configured: false, available: true, error: null };
-    return customModelEndpointWithStatusSchema.parse({ endpoint: saved, keyStatus });
+    return serialize(() => saveEndpoint(payload));
   });
 
   ipc.handle(appSettingsChannels.removeCustomModelEndpoint, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Removing a custom model endpoint needs an endpoint ID.");
     const { endpointId } = endpointIdRequestSchema.parse(args[0]);
-    const removed = await settings.removeCustomModelEndpoint(endpointId);
-    if (modelOptions.secretStore) {
-      await modelOptions.secretStore.removeKey(endpointSecretKeyId(endpointId));
-    }
-    return z.object({ removed: z.boolean() }).strict().parse({ removed });
+    return serialize(async () => {
+      const previous = await settings.getCustomModelEndpoint(endpointId);
+      if (!previous) return { removed: false };
+      await publishConnection(store, previous, null, { headers: {} },
+        () => settings.removeCustomModelEndpoint(endpointId),
+        () => settings.saveCustomModelEndpoint(previous, extraAllowedHosts));
+      discardDrafts(endpointId);
+      if (previous.role === "decision") modelOptions.onDecisionConfigChanged?.(endpointId);
+      else modelOptions.onChatConfigChanged?.(endpointId, true);
+      return { removed: true };
+    });
   });
 
   ipc.handle(appSettingsChannels.getCustomModelEndpointKeyStatus, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Key status needs an endpoint ID.");
     const { endpointId } = endpointIdRequestSchema.parse(args[0]);
-    return modelEndpointKeyStatusSchema.parse(await getEndpointKeyStatus(endpointId));
+    return serialize(async () => keyStatus(await settings.getCustomModelEndpoint(endpointId)));
   });
 
   ipc.handle(appSettingsChannels.setCustomModelEndpointKey, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Saving a key needs an endpoint ID and key.");
     const { endpointId, apiKey } = setModelEndpointKeyRequestSchema.parse(args[0]);
-    if (!modelOptions.secretStore) throw new Error(safeStorageUnavailableMessage);
-    await modelOptions.secretStore.setKey(endpointSecretKeyId(endpointId), apiKey);
-    return modelEndpointKeyStatusSchema.parse(await getEndpointKeyStatus(endpointId));
+    return serialize(async () => {
+      const endpoint = await settings.getCustomModelEndpoint(endpointId);
+      if (!endpoint) throw new Error("Save the endpoint first.");
+      return (await saveEndpoint({ endpoint, apiKey })).keyStatus;
+    });
   });
 
   ipc.handle(appSettingsChannels.removeCustomModelEndpointKey, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Removing a key needs an endpoint ID.");
     const { endpointId } = endpointIdRequestSchema.parse(args[0]);
-    if (modelOptions.secretStore) {
-      await modelOptions.secretStore.removeKey(endpointSecretKeyId(endpointId));
-    }
-    return modelEndpointKeyStatusSchema.parse(await getEndpointKeyStatus(endpointId));
+    return serialize(async () => {
+      const endpoint = await settings.getCustomModelEndpoint(endpointId);
+      if (!endpoint) throw new Error("Save the endpoint first.");
+      return (await saveEndpoint({ endpoint, keyAction: "clear" })).keyStatus;
+    });
   });
 
   ipc.handle(appSettingsChannels.testCustomModelEndpointModel, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Testing a custom model needs one payload.");
     const payload = testCustomModelRequestSchema.parse(args[0]);
-    const endpoint = payload.endpoint ?? (await settings.getCustomModelEndpoint(payload.endpointId));
-    if (!endpoint || endpoint.id !== payload.endpointId) {
-      return connectionTestResultSchema.parse({
-        ok: false,
-        code: "endpoint_invalid",
-        message: "The selected endpoint was not found.",
+    const id = `${payload.endpointId}/${payload.modelId}`;
+    const token = Symbol();
+    try {
+      const { next, credentials, unchanged, model } = await serialize(async () => {
+        latest.set(id, token);
+        passed.delete(id);
+        const previous = await settings.getCustomModelEndpoint(payload.endpointId);
+        const endpoint = payload.endpoint ?? structuredClone(previous);
+        if (endpoint?.id !== payload.endpointId) throw new EndpointSecurityError("endpoint_invalid", "Save the endpoint first.");
+        const model = endpoint.models.find(item => item.id === payload.modelId);
+        if (!model) throw new EndpointSecurityError("deployment_unknown", "Choose a model on this endpoint.");
+        const draft = await prepare(endpoint, previous, { ...payload, apiKey: payload.draftKey });
+        if (draft.next.auth === "apiKey" && !draft.credentials.apiKey) {
+          throw new EndpointSecurityError("key_required", "Enter the API key again.");
+        }
+        return { ...draft, model };
       });
-    }
-    const model = endpoint.models.find(item => item.id === payload.modelId);
-    if (!model) {
-      return connectionTestResultSchema.parse({
-        ok: false,
-        code: "deployment_unknown",
-        message: "The selected model was not found on this endpoint.",
+      let result: ConnectionTestResult = { ok: true, code: "ok", message: "Model connection works." };
+      try {
+        await new CustomDecisionClient(next, model, credentials, pinnedFetch).test();
+      } catch (error) {
+        result = testError(error);
+      }
+      return await serialize(async () => {
+        if (latest.get(id) !== token) return { ok: false, code: "endpoint_invalid", message: "Settings changed. Test again." };
+        latest.delete(id);
+        const saved = await settings.getCustomModelEndpoint(next.id);
+        const exact = unchanged && saved && saved.credentialRevision === next.credentialRevision &&
+          saved.models.some(item => modelIdentity(item) === modelIdentity(model));
+        if (exact) {
+          const ready = new Set(saved.readyModelIds);
+          if (result.ok) ready.add(model.id);
+          else ready.delete(model.id);
+          await settings.saveCustomModelEndpoint({ ...saved, readyModelIds: [...ready] }, extraAllowedHosts);
+          if (!result.ok && saved.role === "decision") modelOptions.onDecisionConfigChanged?.(saved.id);
+        } else if (result.ok) {
+          passed.set(id, testIdentity(next, credentials, model));
+        }
+        return connectionTestResultSchema.parse({ ...result, ready: Boolean(exact && result.ok) });
       });
+    } catch (error) {
+      if (latest.get(id) === token) latest.delete(id);
+      return testError(error);
     }
-    const draft = payload.draftKey?.trim();
-    const key = draft || (modelOptions.secretStore
-      ? await modelOptions.secretStore.getKey(endpointSecretKeyId(endpoint.id)).catch(() => null)
-      : null);
-    if (!key) {
-      return connectionTestResultSchema.parse({
-        ok: false,
-        code: "key_required",
-        message: "Enter an API key for this endpoint.",
-      });
-    }
-    const result = await testCustomModelConnection(
-      endpoint,
-      model,
-      { kind: "apiKey", value: key },
-      pinnedFetch,
-      pinnedRequestOptions,
-    );
-    return connectionTestResultSchema.parse(result);
   });
 
   ipc.handle(appSettingsChannels.getDecisionConnection, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Decision connection settings do not accept a payload.");
-    const { connection, storageError } = await settings.getDecisionConnection();
-    const keyStatus = connection?.auth === "apiKey"
-      ? await getDecisionKeyStatus()
-      : { configured: false, available: true, error: null };
-    return decisionConnectionStateSchema.parse({ connection, keyStatus, storageError });
+    return serialize(async () => {
+      const { connection, storageError } = await settings.getDecisionConnection();
+      return decisionConnectionStateSchema.parse({ connection, keyStatus: await keyStatus(connection), storageError });
+    });
   });
 
   ipc.handle(appSettingsChannels.saveDecisionConnection, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Saving the Decision connection needs one payload.");
     const payload = saveDecisionConnectionRequestSchema.parse(args[0]);
-    const { connection: saved, previousConnection } = await settings.saveDecisionConnection(
-      payload.connection,
-      extraAllowedHosts,
-    );
-    const trimmedKey = payload.apiKey?.trim();
-    if (trimmedKey && saved.auth === "apiKey") {
-      if (!modelOptions.secretStore) throw new Error(safeStorageUnavailableMessage);
-      await modelOptions.secretStore.setKey(DECISION_SECRET_KEY_ID, trimmedKey);
-    } else if (
-      modelOptions.secretStore &&
-      previousConnection &&
-      (previousConnection.endpoint !== saved.endpoint || saved.auth === "entra")
-    ) {
-      await modelOptions.secretStore.removeKey(DECISION_SECRET_KEY_ID);
-    }
-    const keyStatus = saved.auth === "apiKey"
-      ? await getDecisionKeyStatus()
-      : { configured: false, available: true, error: null };
-    modelOptions.onDecisionConfigChanged?.();
-    return decisionConnectionStateSchema.parse({
-      connection: saved,
-      keyStatus,
-      storageError: null,
-    });
+    return serialize(() => saveHosted(payload.connection, payload));
   });
 
   ipc.handle(appSettingsChannels.removeDecisionConnection, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Removing the Decision connection does not accept a payload.");
-    await settings.removeDecisionConnection();
-    if (modelOptions.secretStore) {
-      await modelOptions.secretStore.removeKey(DECISION_SECRET_KEY_ID);
-    }
-    modelOptions.onDecisionConfigChanged?.();
-    return decisionConnectionStateSchema.parse({
-      connection: null,
-      keyStatus: await getDecisionKeyStatus(),
-      storageError: null,
+    return serialize(async () => {
+      const previous = (await settings.getDecisionConnection()).connection;
+      if (previous) await publishConnection(store, previous, null, { headers: {} },
+        () => settings.removeDecisionConnection(), () => settings.saveDecisionConnection(previous, extraAllowedHosts));
+      discardDrafts(hostedId);
+      modelOptions.onDecisionConfigChanged?.(hostedId);
+      return decisionConnectionStateSchema.parse({ connection: null, keyStatus: await keyStatus(null), storageError: null });
     });
   });
 
   ipc.handle(appSettingsChannels.getDecisionConnectionKeyStatus, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Decision key status does not accept a payload.");
-    return modelEndpointKeyStatusSchema.parse(await getDecisionKeyStatus());
+    return serialize(async () => keyStatus((await settings.getDecisionConnection()).connection));
   });
 
   ipc.handle(appSettingsChannels.setDecisionConnectionKey, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Saving the Decision key needs one payload.");
     const { apiKey } = z.object({ apiKey: z.string().min(1).max(4096) }).strict().parse(args[0]);
-    if (!modelOptions.secretStore) throw new Error(safeStorageUnavailableMessage);
-    await modelOptions.secretStore.setKey(DECISION_SECRET_KEY_ID, apiKey);
-    modelOptions.onDecisionConfigChanged?.();
-    return modelEndpointKeyStatusSchema.parse(await getDecisionKeyStatus());
+    return serialize(async () => {
+      const connection = (await settings.getDecisionConnection()).connection;
+      if (!connection) throw new Error("Save the connection first.");
+      return (await saveHosted(connection, { apiKey })).keyStatus;
+    });
   });
 
   ipc.handle(appSettingsChannels.removeDecisionConnectionKey, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Removing the Decision key does not accept a payload.");
-    if (modelOptions.secretStore) {
-      await modelOptions.secretStore.removeKey(DECISION_SECRET_KEY_ID);
-    }
-    modelOptions.onDecisionConfigChanged?.();
-    return modelEndpointKeyStatusSchema.parse(await getDecisionKeyStatus());
+    return serialize(async () => {
+      const connection = (await settings.getDecisionConnection()).connection;
+      if (!connection) throw new Error("Save the connection first.");
+      return (await saveHosted(connection, { keyAction: "clear" })).keyStatus;
+    });
   });
 
   ipc.handle(appSettingsChannels.testDecisionConnection, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length > 1) throw new Error("Testing the Decision connection accepts at most one payload.");
     const payload = testDecisionConnectionRequestSchema.parse(args[0] ?? {});
-    const connection = payload.connection ?? (await settings.getDecisionConnection()).connection;
-    if (!connection) {
-      return connectionTestResultSchema.parse({
-        ok: false,
-        code: "endpoint_invalid",
-        message: "Configure a Foundry Decision-1 endpoint and deployment first.",
+    const id = `${hostedId}/`;
+    const token = Symbol();
+    try {
+      const { next, credentials, unchanged } = await serialize(async () => {
+        latest.set(id, token);
+        passed.delete(id);
+        const previous = (await settings.getDecisionConnection()).connection;
+        const connection = payload.connection ?? structuredClone(previous);
+        if (!connection) throw new EndpointSecurityError("endpoint_invalid", "Configure a Foundry Decision-1 endpoint and deployment first.");
+        return prepare(connection, previous, { apiKey: payload.draftKey });
       });
-    }
-    const draft = payload.draftKey?.trim();
-    const apiKey = draft || (modelOptions.secretStore
-      ? await modelOptions.secretStore.getKey(DECISION_SECRET_KEY_ID).catch(() => null)
-      : null);
-    if (!apiKey) {
-      return connectionTestResultSchema.parse({
-        ok: false,
-        code: "key_required",
-        message: "Enter an API key for this endpoint.",
+      if (!credentials.apiKey) throw new EndpointSecurityError("key_required", "Enter the API key again.");
+      const result = await decisionClient.testConnection({
+        endpoint: next.endpoint, deployment: next.deployment, apiKey: credentials.apiKey,
       });
+      return await serialize(async () => {
+        if (latest.get(id) !== token) return { ok: false, code: "endpoint_invalid", message: "Settings changed. Test again." };
+        latest.delete(id);
+        const saved = (await settings.getDecisionConnection()).connection;
+        const exact = unchanged && saved && saved.credentialRevision === next.credentialRevision &&
+          saved.deployment === next.deployment;
+        if (exact) {
+          await settings.saveDecisionConnection({ ...saved, ready: result.ok }, extraAllowedHosts);
+          if (!result.ok) modelOptions.onDecisionConfigChanged?.(hostedId);
+        } else if (result.ok) {
+          passed.set(id, testIdentity(next, credentials));
+        }
+        return connectionTestResultSchema.parse({ ...result, ready: Boolean(exact && result.ok) });
+      });
+    } catch (error) {
+      if (latest.get(id) === token) latest.delete(id);
+      return testError(error);
     }
-    const result = await decisionClient.testConnection({
-      endpoint: connection.endpoint,
-      deployment: connection.deployment,
-      apiKey,
-    });
-    return connectionTestResultSchema.parse(result);
   });
 
   ipc.handle(appSettingsChannels.getPackBrowserDriver, async (event, ...args: unknown[]) => {

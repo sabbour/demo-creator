@@ -5,6 +5,8 @@ import {
   copilotSettingsSearchTerms,
   mountDefaultModelsSettings,
   type DefaultModelRole,
+  type RendererCredentialDraft,
+  type RendererCustomEndpoint,
 } from "./custom-model-settings.js";
 import {
   conversationDeliveryError,
@@ -2906,23 +2908,110 @@ alertsStatus.setAttribute("role", "status");
 alertsSection.append(alertsControlHost, alertsStatus);
 const defaultModelsHost = document.createElement("div");
 defaultModelsHost.id = "settings-default-models";
+function customEndpointView(entry: Awaited<
+  ReturnType<typeof window.demoCreator.listCustomModelEndpoints>
+>[number]): RendererCustomEndpoint {
+  return {
+    id: entry.endpoint.id,
+    name: entry.endpoint.name,
+    providerType: entry.endpoint.type,
+    baseUrl: entry.endpoint.baseUrl,
+    role: entry.endpoint.role ?? "chat",
+    ...(entry.endpoint.wireApi ? { wireApi: entry.endpoint.wireApi } : {}),
+    keySaved: entry.keyStatus.configured,
+    persisted: true,
+    ...(entry.customHeadersSaved !== undefined
+      ? { customHeadersSaved: entry.customHeadersSaved }
+      : {}),
+    ...(entry.readyModelIds ? { readyModelIds: entry.readyModelIds } : {}),
+    models: entry.endpoint.models.map((model) => ({
+      id: model.id,
+      displayName: model.label,
+      wireModel: model.deployment,
+      ...(model.modelId ? { modelId: model.modelId } : {}),
+    })),
+    raw: entry.endpoint,
+  };
+}
+function customEndpointPayload(
+  endpoint: RendererCustomEndpoint,
+  credentials: RendererCredentialDraft,
+) {
+  return {
+    ...endpoint.raw,
+    role: endpoint.role ?? "chat",
+    auth: endpoint.providerType === "anthropic" ||
+        credentials.keyAction === "replace"
+      ? "apiKey" as const
+      : credentials.keyAction === "clear" ||
+          (credentials.keyAction === "keep" && endpoint.persisted !== true)
+      ? "none" as const
+      : endpoint.raw.auth,
+    ...(endpoint.wireApi ? { wireApi: endpoint.wireApi } : {}),
+  };
+}
+function customEndpointSaveRequest(
+  endpoint: RendererCustomEndpoint,
+  credentials: RendererCredentialDraft,
+) {
+  return {
+    endpoint: customEndpointPayload(endpoint, credentials),
+    keyAction: credentials.keyAction,
+    customHeadersAction: credentials.customHeadersAction,
+    ...(credentials.apiKey ? { apiKey: credentials.apiKey } : {}),
+    ...(credentials.customHeaders ? { customHeaders: credentials.customHeaders } : {}),
+  };
+}
+function customEndpointTestRequest(
+  endpoint: RendererCustomEndpoint,
+  modelId: string,
+  credentials: RendererCredentialDraft,
+) {
+  return {
+    endpointId: endpoint.id,
+    modelId,
+    endpoint: customEndpointPayload(endpoint, credentials),
+    keyAction: credentials.keyAction,
+    customHeadersAction: credentials.customHeadersAction,
+    ...(credentials.apiKey ? { draftKey: credentials.apiKey } : {}),
+    ...(credentials.customHeaders ? { customHeaders: credentials.customHeaders } : {}),
+  };
+}
+function applyDecisionModelInventory(endpoints: RendererCustomEndpoint[]): void {
+  decisionModelChoices = endpoints.flatMap(endpoint =>
+    endpoint.models.map(model => ({
+      id: `${endpoint.id}/${model.id}`,
+      name: model.displayName,
+      customVendorGroup: endpoint.name,
+      vendorGroup: "Other",
+      supportsReasoningEffort: false,
+      supportedReasoningEfforts: [],
+      ...(!endpoint.readyModelIds?.includes(model.id)
+        ? { unavailableReason: "Test this browser decision connection first." }
+        : {}),
+    })),
+  );
+  refreshDefaultModelsSettings();
+}
+async function refreshDecisionModelInventory(): Promise<void> {
+  const endpoints = (await window.demoCreator.listCustomModelEndpoints())
+    .filter(({ endpoint }) => (endpoint.role ?? "chat") === "decision")
+    .map(customEndpointView);
+  applyDecisionModelInventory(endpoints);
+}
 const customModelsPane = customModelSettings({
-  list: async () => {
-    const entries = await window.demoCreator.listCustomModelEndpoints();
-    return entries.map(({ endpoint, keyStatus }) => ({
-      id: endpoint.id,
-      name: endpoint.name,
-      providerType: endpoint.type,
-      baseUrl: endpoint.baseUrl,
-      keySaved: keyStatus.configured,
-      models: endpoint.models.map((model) => ({
-        id: model.id,
-        displayName: model.label,
-        wireModel: model.deployment,
-        ...(model.modelId ? { modelId: model.modelId } : {}),
-      })),
-      raw: endpoint,
-    }));
+  list: async () =>
+    (await window.demoCreator.listCustomModelEndpoints())
+      .filter(({ endpoint }) => (endpoint.role ?? "chat") === "chat")
+      .map(customEndpointView),
+  listEndpoints: async (role) => {
+    const endpoints = (await window.demoCreator.listCustomModelEndpoints())
+      .filter(({ endpoint }) => (endpoint.role ?? "chat") === role)
+      .map(customEndpointView);
+    if (role === "decision") {
+      applyDecisionModelInventory(endpoints);
+    }
+    return endpoints;
   },
   save: async (endpoint, draftKey) => {
     await window.demoCreator.saveCustomModelEndpoint({
@@ -2930,8 +3019,20 @@ const customModelsPane = customModelSettings({
       ...(draftKey ? { apiKey: draftKey } : {}),
     });
   },
+  saveEndpoint: async (endpoint, credentials) => {
+    await window.demoCreator.saveCustomModelEndpoint(
+      customEndpointSaveRequest(endpoint, credentials),
+    );
+    if ((endpoint.role ?? "chat") === "chat") await checkCopilot();
+    else await refreshDecisionModelInventory();
+  },
   remove: async (endpointId) => {
     await window.demoCreator.removeCustomModelEndpoint(endpointId);
+  },
+  removeEndpoint: async (endpointId, role) => {
+    await window.demoCreator.removeCustomModelEndpoint(endpointId);
+    if (role === "chat") await checkCopilot();
+    else await refreshDecisionModelInventory();
   },
   test: async (endpointId, modelId, draftKey) => {
     const result = await window.demoCreator.testCustomModelEndpointModel({
@@ -2940,6 +3041,19 @@ const customModelsPane = customModelSettings({
       ...(draftKey ? { draftKey } : {}),
     });
     return result.message;
+  },
+  testEndpoint: async (endpoint, modelId, credentials) => {
+    const result = await window.demoCreator.testCustomModelEndpointModel(
+      customEndpointTestRequest(endpoint, modelId, credentials),
+    );
+    if (result.ready && endpoint.role === "decision") {
+      await refreshDecisionModelInventory();
+    }
+    return {
+      ok: result.ok,
+      ready: result.ready ?? result.ok,
+      message: result.message,
+    };
   },
   decision: {
     load: async () => {
@@ -2955,7 +3069,8 @@ const customModelsPane = customModelSettings({
         { endpoint, deployment, auth: "apiKey" },
         draftKey,
       );
-      decisionConnectionReady = status.keyStatus.configured && status.keyStatus.available;
+      decisionConnectionReady = status.connection?.ready === true &&
+        status.keyStatus.configured && status.keyStatus.available;
       refreshDefaultModelsSettings();
       updateM1dReferenceBrowserPanel();
       return { keySaved: decisionConnectionReady };
@@ -2965,6 +3080,11 @@ const customModelsPane = customModelSettings({
         { endpoint, deployment, auth: "apiKey" },
         draftKey,
       );
+      if (result.ready === true) {
+        decisionConnectionReady = true;
+        refreshDefaultModelsSettings();
+        updateM1dReferenceBrowserPanel();
+      }
       return result.message;
     },
   },
@@ -4432,6 +4552,7 @@ let copilotUsageRequestGeneration = 0;
 let copilotUsageRefreshing = false;
 let copilotUsageRefreshError = "";
 let modelChoices: ModelChoice[] = [];
+let decisionModelChoices: ModelChoice[] = [];
 let modelDefaults: ModelDefaults = {};
 let modelDefaultsLoaded = false;
 let decisionConnectionReady = false;
@@ -4454,9 +4575,8 @@ async function loadModelDefaults(): Promise<void> {
       window.demoCreator.getPackBrowserDriver(),
     ]);
     modelDefaults = status.defaults;
-    decisionConnectionReady = Boolean(
-      decision.connection && decision.keyStatus.configured && decision.keyStatus.available
-    );
+    decisionConnectionReady = decision.connection?.ready === true &&
+      decision.keyStatus.configured && decision.keyStatus.available;
     packBrowserDriver = browserDriver.driver;
     modelDefaultsLoaded = true;
     updateM1dReferenceBrowserPanel();
@@ -4473,7 +4593,10 @@ function resolvedDefaultModels(): Record<DefaultModelRole, string> {
     ? "decision-1"
     : browserSaved === "standard" || browserSaved === "decision-1"
       ? "standard"
-      : resolveRoleDefault("browser", modelDefaults, modelChoices).modelId;
+      : decisionModelChoices.some(model =>
+          model.id === browserSaved && !model.unavailableReason)
+        ? browserSaved
+        : "standard";
   return {
     chat,
     browser,
@@ -4484,6 +4607,7 @@ function resolvedDefaultModels(): Record<DefaultModelRole, string> {
 function refreshDefaultModelsSettings(): void {
   defaultModelsControl ??= mountDefaultModelsSettings(defaultModelsHost, () => ({
     models: modelChoices,
+    decisionModels: decisionModelChoices,
     defaults: resolvedDefaultModels(),
     decisionReady: decisionConnectionReady,
     onChange: (role, modelId) => {
@@ -4492,10 +4616,10 @@ function refreshDefaultModelsSettings(): void {
           const status = await window.demoCreator.setModelDefault(role, modelId);
           modelDefaults = status.defaults;
           if (role === "browser") {
-            const driver = await window.demoCreator.setPackBrowserDriver(
-              modelId === "decision-1" ? "decision-1" : "standard",
-            );
-            packBrowserDriver = driver.driver;
+            if (modelId === "standard" || modelId === "decision-1") {
+              const driver = await window.demoCreator.setPackBrowserDriver(modelId);
+              packBrowserDriver = driver.driver;
+            }
           }
           refreshDefaultModelsSettings();
           updateM1dReferenceBrowserPanel();

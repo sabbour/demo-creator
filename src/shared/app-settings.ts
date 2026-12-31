@@ -98,7 +98,7 @@ export type CustomModelProviderType = z.infer<typeof customModelProviderTypeSche
 export const customModelWireApiSchema = z.enum(["responses", "completions"]);
 export type CustomModelWireApi = z.infer<typeof customModelWireApiSchema>;
 
-export const customModelAuthMethodSchema = z.literal("apiKey");
+export const customModelAuthMethodSchema = z.enum(["apiKey", "none"]);
 export type CustomModelAuthMethod = z.infer<typeof customModelAuthMethodSchema>;
 export const decisionAuthMethodSchema = z.enum(["apiKey", "entra"]);
 
@@ -178,11 +178,18 @@ export const customModelEndpointSchema = z.object({
   id: z.string().min(1).max(64).regex(safeIdentifierPattern, "Endpoint ID may only use letters, numbers, dots, underscores, and hyphens."),
   name: z.string().min(1).max(100),
   type: customModelProviderTypeSchema,
+  role: z.enum(["chat", "decision"]).optional(),
+  credentialRevision: z.string().uuid().optional(),
+  hasCustomHeaders: z.boolean().optional(),
+  readyModelIds: z.array(z.string()).max(64).optional(),
   wireApi: customModelWireApiSchema.optional(),
   baseUrl: z.string().min(1).max(500),
   auth: customModelAuthMethodSchema,
   models: z.array(customModelEntrySchema).min(1).max(64),
 }).strict().superRefine((endpoint, ctx) => {
+  if (endpoint.type === "anthropic" && (endpoint.role === "decision" || endpoint.auth === "none")) {
+    ctx.addIssue({ code: "custom", message: "Use Anthropic with a Chat API key." });
+  }
   const seenIds = new Set<string>();
   for (let i = 0; i < endpoint.models.length; i++) {
     const model = endpoint.models[i]!;
@@ -223,10 +230,20 @@ export type ModelEndpointKeyStatus = z.infer<typeof modelEndpointKeyStatusSchema
 export const customModelEndpointWithStatusSchema = z.object({
   endpoint: customModelEndpointSchema,
   keyStatus: modelEndpointKeyStatusSchema,
+  customHeadersSaved: z.boolean().optional(),
+  readyModelIds: z.array(z.string()).optional(),
 }).strict();
 export type CustomModelEndpointWithStatus = z.infer<typeof customModelEndpointWithStatusSchema>;
 
+const credentialAction = z.enum(["keep", "replace", "clear"]);
+const credentialChanges = {
+  keyAction: credentialAction.optional(),
+  customHeadersAction: credentialAction.optional(),
+  customHeaders: z.string().max(100_000).optional(),
+};
+
 export const saveCustomModelEndpointRequestSchema = z.object({
+  ...credentialChanges,
   endpoint: customModelEndpointSchema,
   apiKey: z.string().max(4096).optional(),
 }).strict();
@@ -243,6 +260,7 @@ export const endpointIdRequestSchema = z.object({
 }).strict();
 
 export const testCustomModelRequestSchema = z.object({
+  ...credentialChanges,
   endpointId: z.string().min(1).max(64).regex(safeIdentifierPattern),
   modelId: z.string().min(1).max(128).regex(safeIdentifierPattern),
   endpoint: customModelEndpointSchema.optional(),
@@ -268,6 +286,7 @@ export const connectionTestErrorCodeSchema = z.enum([
 export type ConnectionTestErrorCode = z.infer<typeof connectionTestErrorCodeSchema>;
 
 export const connectionTestResultSchema = z.object({
+  ready: z.boolean().optional(),
   ok: z.boolean(),
   code: connectionTestErrorCodeSchema,
   message: z.string().min(1).max(500),
@@ -275,6 +294,8 @@ export const connectionTestResultSchema = z.object({
 export type ConnectionTestResult = z.infer<typeof connectionTestResultSchema>;
 
 export const decisionConnectionSchema = z.object({
+  credentialRevision: z.string().uuid().optional(),
+  ready: z.boolean().optional(),
   endpoint: z.string().min(1).max(500),
   deployment: z.string().min(1).max(128),
   auth: decisionAuthMethodSchema,

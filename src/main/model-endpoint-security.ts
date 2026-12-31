@@ -2,7 +2,7 @@ import dns from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import type { ConnectionTestErrorCode, CustomModelProviderType } from "../shared/app-settings.js";
+import type { ConnectionTestErrorCode, CustomModelProviderType, CustomModelEndpoint } from "../shared/app-settings.js";
 
 export type EndpointValidationKind = CustomModelProviderType | "decision";
 
@@ -194,6 +194,13 @@ export function normalizeModelEndpointBaseUrl(
   return `https://${parsed.hostname.toLowerCase()}${cleanPath}`;
 }
 
+export function modelRoute(endpoint: Pick<CustomModelEndpoint, "type" | "baseUrl" | "wireApi">): string {
+  if (endpoint.type === "anthropic") {
+    return `${endpoint.baseUrl}${endpoint.baseUrl.endsWith("/v1") ? "" : "/v1"}/messages`;
+  }
+  return `${endpoint.baseUrl}/${endpoint.wireApi === "responses" ? "responses" : "chat/completions"}`;
+}
+
 export function normalizeDecisionEndpoint(
   rawUrl: string,
   options: EndpointNormalizationOptions = {},
@@ -366,6 +373,7 @@ export function createPinnedFetch(defaults: Partial<PinnedRequestOptions> = {}):
       merged.isAddressAllowed ?? isPublicIpAddress,
     );
 
+    if (merged.signal?.aborted) throw new EndpointSecurityError("timeout", "The request was cancelled.");
     const timeoutMs = merged.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxResponseBytes = merged.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     const method = merged.method ?? "POST";
@@ -511,6 +519,7 @@ export function createPinnedStreamRequest(
       merged.isAddressAllowed ?? isPublicIpAddress,
     );
 
+    if (merged.signal?.aborted) throw new EndpointSecurityError("timeout", "The request was cancelled.");
     const idleTimeoutMs = merged.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
     const method = merged.method ?? "POST";
     const isHttps = parsed.protocol === "https:" && merged.useHttpForTest !== true;

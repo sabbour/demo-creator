@@ -5,6 +5,7 @@ import zlib from "node:zlib";
 import { registerAppSettingsIpc } from "../src/main/app-settings-ipc.js";
 import { AppSettingsStore } from "../src/main/app-settings-store.js";
 import { FoundryDecisionClient } from "../src/main/foundry-decision-client.js";
+import { CustomDecisionClient } from "../src/main/custom-decision-client.js";
 import { ModelEndpointRelay } from "../src/main/model-endpoint-relay.js";
 import {
   createPinnedFetch,
@@ -14,7 +15,7 @@ import {
   normalizeDecisionEndpoint,
   normalizeModelEndpointBaseUrl,
 } from "../src/main/model-endpoint-security.js";
-import { appSettingsChannels } from "../src/shared/app-settings.js";
+import { appSettingsChannels, type CustomModelEntry } from "../src/shared/app-settings.js";
 import { makeTestDirectory } from "./helpers.js";
 
 async function startTestServer(
@@ -267,9 +268,12 @@ test("ModelEndpointRelay enforces local token, hides upstream key, and blocks DN
 
   try {
     const handle = relay.registerSession({
+      endpointId: "openai",
       baseUrl: "https://contoso.services.ai.azure.com/openai/v1",
       providerType: "openai",
-      getCredential: async () => ({ kind: "apiKey", value: "real-upstream-secret-key" }),
+      deployment: "gpt-4o",
+      wireApi: "responses",
+      getCredential: async () => ({ apiKey: "real-upstream-secret-key", headers: {} }),
     });
 
     // Missing or wrong local token is rejected
@@ -293,13 +297,20 @@ test("ModelEndpointRelay enforces local token, hides upstream key, and blocks DN
     assert.equal(upstreamHits.length, 1);
     assert.equal(upstreamHits[0]!.path, "/openai/v1/responses");
     assert.equal(upstreamHits[0]!.auth, "Bearer real-upstream-secret-key");
+    for (const [suffix, model] of [["/responses", "unselected"], ["/chat/completions", "gpt-4o"]]) {
+      const blocked = await fetch(`${handle.relayBaseUrl}${suffix}`, {
+        method: "POST", headers: { authorization: `Bearer ${handle.localToken}` }, body: JSON.stringify({ model }),
+      });
+      assert.equal(blocked.status, 400);
+    }
+    assert.equal(upstreamHits.length, 1);
 
     // DNS rebinds to private IP -> relay blocks with 403 and sends nothing upstream
     dnsIp = "127.0.0.2";
     const rebindRes = await fetch(`${handle.relayBaseUrl}/responses`, {
       method: "POST",
       headers: { authorization: `Bearer ${handle.localToken}` },
-      body: "{}",
+      body: JSON.stringify({ model: "gpt-4o" }),
     });
     assert.equal(rebindRes.status, 403);
     assert.equal(upstreamHits.length, 1);
@@ -325,7 +336,7 @@ test("per-model Test IPC uses draft key without saving and maps provider respons
     seenAuth.push(String(req.headers.authorization ?? ""));
     if (req.url?.includes("responses")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ id: "ok" }));
+      res.end(JSON.stringify({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }] }));
       return;
     }
     res.writeHead(404);
@@ -396,19 +407,84 @@ test("per-model Test IPC uses draft key without saving and maps provider respons
   }
 });
 
+test("keyless Test and custom Decision use the selected protocol, deployment and strict question IDs", async () => {
+  const hits: Array<{ url: string; body: any; auth: string | undefined }> = [];
+  let text = "OK";
+  let incomplete = false;
+  let address = "127.0.0.1";
+  const server = await startTestServer((req, res, body) => {
+    hits.push({ url: req.url!, body: JSON.parse(body), auth: req.headers.authorization });
+    res.end(JSON.stringify(req.url?.endsWith("/responses")
+      ? { status: incomplete ? "incomplete" : "completed", output: [
+          { type: "message", content: [{ type: "output_text", text }] },
+        ] }
+      : { choices: [{ finish_reason: incomplete ? "length" : "stop", message: { content: text } }] }));
+  });
+  const fetch = createPinnedFetch({
+    useHttpForTest: true, portOverrideForTest: server.port,
+    resolveHost: async () => [{ address, family: 4 }], isAddressAllowed: ip => ip === "127.0.0.1",
+  });
+  const model: CustomModelEntry = {
+    id: "stable", deployment: "on-wire", label: "Example",
+    capabilities: { structuredOutput: false, toolCalling: false, vision: { enabled: false }, reasoningEfforts: [] },
+    limits: { maxPromptTokens: 200, maxContextWindowTokens: 300, maxOutputTokens: 100 },
+  };
+  try {
+    for (const wireApi of ["completions", "responses"] as const) {
+      const endpoint = { id: "endpoint", name: "Example", auth: "none" as const, type: "openai" as const,
+        baseUrl: "https://api.openai.com/v1", wireApi, models: [model] };
+      const chat = new CustomDecisionClient(endpoint, model, { headers: {} }, fetch);
+      const decision = new CustomDecisionClient({ ...endpoint, role: "decision" }, model, { headers: {} }, fetch);
+      text = "OK";
+      await chat.test();
+      const hit = hits.at(-1)!;
+      assert.equal(hit.url, wireApi === "responses" ? "/v1/responses" : "/v1/chat/completions");
+      assert.equal(hit.body.model, "on-wire");
+      assert.equal(hit.auth, undefined);
+      assert.equal(wireApi === "responses" ? hit.body.store : hit.body.stream, false);
+      assert.equal(typeof (wireApi === "responses" ? hit.body.max_output_tokens : hit.body.max_tokens), "number");
+      incomplete = true;
+      await assert.rejects(chat.test(), /complete answer/);
+      incomplete = false;
+      text = "{}";
+      await assert.rejects(chat.test(), /complete answer/);
+      text = '{"ready":{"yes":0.9,"no":0.1}}';
+      await decision.test();
+      const questions = { ready: { type: "choice" as const, instructions: "Ready?", options: ["yes", "no"] } };
+      const result = await decision.decide("password=private-fixture", questions);
+      assert.equal(result.answers.ready?.choice, "yes");
+      const body = hits.at(-1)!.body;
+      assert.deepEqual(JSON.parse(body.input ?? body.messages[1].content).questions, questions);
+      assert.doesNotMatch(JSON.stringify(body), /private-fixture/);
+      if (wireApi === "completions") assert.equal(body.response_format.type, "json_object");
+      for (text of [
+        '{"wrong":{"yes":1,"no":0}}', '{"ready":{"yes":1}}', '{"ready":{"yes":1,"no":0,"other":0}}',
+        '{"ready":{"yes":1,"no":0},"ready":{"yes":1,"no":0}}', '{"ready":{"yes":1,"yes":1,"no":0}}',
+        '{"ready":{"yes":1,"no":1}}', '{"ready":{"yes":"1","no":0}}', '{"ready":{"yes":1e999,"no":0}}',
+        '{"ready":{"yes":1,"no":-1}}', '{"ready":{"yes":0,"no":1}}',
+      ]) await assert.rejects(decision.test(), /complete answer/);
+      const count = hits.length;
+      address = "127.0.0.2";
+      await assert.rejects(decision.decide("state", questions), /private or disallowed/);
+      assert.equal(hits.length, count);
+      address = "127.0.0.1";
+    }
+  } finally { await server.close(); }
+});
+
 test("ModelEndpointRelay streams >1 MiB responses, preserves gzip bytes, handles slow streamed chunks, and cancels on disconnect", async () => {
   let upstreamAborted = false;
   let disconnectSeen!: () => void;
   const disconnectPromise = new Promise<void>(resolve => { disconnectSeen = resolve; });
 
   const upstream = http.createServer((req, res) => {
-    if (req.url === "/openai/v1/large") {
+    if (req.url === "/openai/v1/large/chat/completions") {
       const payload = "A".repeat(1_500_000);
       res.writeHead(200, { "content-type": "text/plain" });
       res.end(payload);
       return;
     }
-    if (req.url === "/openai/v1/gzip") {
+    if (req.url === "/openai/v1/gzip/chat/completions") {
       const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ ok: true, msg: "compressed" }), "utf8"));
       res.writeHead(200, {
         "content-type": "application/json",
@@ -417,7 +493,7 @@ test("ModelEndpointRelay streams >1 MiB responses, preserves gzip bytes, handles
       res.end(gz);
       return;
     }
-    if (req.url === "/openai/v1/slow-stream") {
+    if (req.url === "/openai/v1/slow-stream/chat/completions") {
       res.writeHead(200, { "content-type": "text/event-stream" });
       let count = 0;
       const timer = setInterval(() => {
@@ -430,7 +506,7 @@ test("ModelEndpointRelay streams >1 MiB responses, preserves gzip bytes, handles
       }, 60);
       return;
     }
-    if (req.url === "/openai/v1/hang") {
+    if (req.url === "/openai/v1/hang/chat/completions") {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write("data: first\n\n");
       req.on("close", () => {
@@ -464,45 +540,41 @@ test("ModelEndpointRelay streams >1 MiB responses, preserves gzip bytes, handles
   await relay.start();
 
   try {
-    const handle = relay.registerSession({
-      baseUrl: "https://contoso.services.ai.azure.com/openai/v1",
-      providerType: "openai",
-      getCredential: async () => ({ kind: "apiKey", value: "upstream-key" }),
-    });
+    const send = (scenario: string, signal?: AbortSignal) => {
+      const handle = relay.registerSession({
+        endpointId: "stream",
+        baseUrl: `https://contoso.services.ai.azure.com/openai/v1/${scenario}`,
+        providerType: "openai", deployment: "test",
+        getCredential: async () => ({ headers: {} }),
+      });
+      return fetch(`${handle.relayBaseUrl}/chat/completions`, {
+        method: "POST", body: JSON.stringify({ model: "test" }),
+        headers: { authorization: `Bearer ${handle.localToken}`, "accept-encoding": "gzip" },
+        ...(signal ? { signal } : {}),
+      });
+    };
 
     // 1. Large (>1 MiB) response streams through without 1 MiB cap
-    const largeRes = await fetch(`${handle.relayBaseUrl}/large`, {
-      headers: { authorization: `Bearer ${handle.localToken}` },
-    });
+    const largeRes = await send("large");
     assert.equal(largeRes.status, 200);
     const largeText = await largeRes.text();
     assert.equal(largeText.length, 1_500_000);
 
     // 2. Gzip-requesting client receives uncorrupted gzip bytes
-    const gzRes = await fetch(`${handle.relayBaseUrl}/gzip`, {
-      headers: {
-        authorization: `Bearer ${handle.localToken}`,
-        "accept-encoding": "gzip",
-      },
-    });
+    const gzRes = await send("gzip");
     assert.equal(gzRes.status, 200);
     const gzJson = await gzRes.json() as { ok: boolean; msg: string };
     assert.deepEqual(gzJson, { ok: true, msg: "compressed" });
 
     // 3. Slow streamed response exceeding idleTimeoutMs in total (4 * 60ms = 240ms > 120ms) succeeds because idle timer resets per chunk
-    const slowRes = await fetch(`${handle.relayBaseUrl}/slow-stream`, {
-      headers: { authorization: `Bearer ${handle.localToken}` },
-    });
+    const slowRes = await send("slow-stream");
     assert.equal(slowRes.status, 200);
     const slowText = await slowRes.text();
     assert.equal(slowText.includes("chunk-4"), true);
 
     // 4. Client disconnect cancels upstream request
     const abortController = new AbortController();
-    const hangRes = await fetch(`${handle.relayBaseUrl}/hang`, {
-      headers: { authorization: `Bearer ${handle.localToken}` },
-      signal: abortController.signal,
-    });
+    const hangRes = await send("hang", abortController.signal);
     const reader = hangRes.body!.getReader();
     await reader.read();
     abortController.abort();

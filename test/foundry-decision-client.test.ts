@@ -247,7 +247,7 @@ test("Foundry Decision client accepts service-shaped noul answers in decide and 
   }
 });
 
-test("Foundry Decision client includes short redacted 400 details and 422 deployment/question hints", async () => {
+test("Foundry Decision client returns deployment hints without provider error bodies", async () => {
   const apiKey = "super-secret-api-key-999";
   const cases = [
     {
@@ -257,7 +257,7 @@ test("Foundry Decision client includes short redacted 400 details and 422 deploy
           message: `Invalid question shape for api-key=${apiKey} and Authorization: Bearer tok_secret_12345`,
         },
       }),
-      expectMatch: /status 400\..*Invalid question shape/u,
+      expectMatch: /status 400\.$/u,
       forbidMatch: /super-secret-api-key-999|tok_secret_12345/u,
     },
     {
@@ -265,7 +265,7 @@ test("Foundry Decision client includes short redacted 400 details and 422 deploy
       bodyText: JSON.stringify({
         detail: [{ path: ["questions", "rank", "criteria"], msg: "must have at least 2 items" }],
       }),
-      expectMatch: /questions\.rank\.criteria: must have at least 2 items/u,
+      expectMatch: /status 400\.$/u,
     },
     {
       status: 400,
@@ -275,7 +275,7 @@ test("Foundry Decision client includes short redacted 400 details and 422 deploy
     {
       status: 422,
       bodyText: JSON.stringify({ message: `Unknown deployment with ${apiKey}` }),
-      expectMatch: /status 422\. Check the deployment name and question format\. Unknown deployment/u,
+      expectMatch: /status 422\. Check the deployment name and question format\.$/u,
       forbidMatch: /super-secret-api-key-999/u,
     },
   ];

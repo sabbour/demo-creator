@@ -159,60 +159,7 @@ function parseResponse(
   return { model: value.model, answers, usage };
 }
 
-function formatDetailPath(path: unknown): string {
-  if (typeof path === "string") return path;
-  if (Array.isArray(path)) {
-    return path
-      .filter((part): part is string | number => typeof part === "string" || typeof part === "number")
-      .map(String)
-      .join(".");
-  }
-  return "";
-}
-
-function extractSafeErrorDetail(bodyText?: string, apiKey?: string): string | null {
-  if (typeof bodyText !== "string" || !bodyText.trim()) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(bodyText.slice(0, 8_192));
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed)) return null;
-
-  let rawDetail = "";
-  if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
-    rawDetail = parsed.error.message;
-  } else if (typeof parsed.message === "string") {
-    rawDetail = parsed.message;
-  } else if (typeof parsed.detail === "string") {
-    rawDetail = parsed.detail;
-  } else if (Array.isArray(parsed.detail)) {
-    const items: string[] = [];
-    for (const entry of parsed.detail.slice(0, 2)) {
-      if (!isRecord(entry) || typeof entry.msg !== "string") continue;
-      const loc = formatDetailPath(entry.path ?? entry.loc);
-      items.push(loc ? `${loc}: ${entry.msg}` : entry.msg);
-    }
-    rawDetail = items.join("; ");
-  }
-
-  let sanitized = rawDetail
-    .replace(/[\u0000-\u001f\u007f]+/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
-  if (!sanitized) return null;
-
-  if (apiKey && apiKey.length > 0) {
-    sanitized = sanitized.split(apiKey).join("[redacted]");
-  }
-  sanitized = redactDecisionState(sanitized).replace(/\s+/gu, " ").trim();
-  if (!sanitized) return null;
-
-  return sanitized.length > 200 ? `${sanitized.slice(0, 197)}...` : sanitized;
-}
-
-function responseError(status: number, bodyText?: string, apiKey?: string): FoundryDecisionClientError {
+function responseError(status: number): FoundryDecisionClientError {
   if (status === 401 || status === 403) {
     return new FoundryDecisionClientError("Authentication was rejected. Check the API key.", "auth_rejected");
   }
@@ -222,20 +169,15 @@ function responseError(status: number, bodyText?: string, apiKey?: string): Foun
   if (status === 429) {
     return new FoundryDecisionClientError("The Decision service is rate limited.", "rate_limited");
   }
-  const detail = extractSafeErrorDetail(bodyText, apiKey);
   if (status === 422) {
     const hint = "Check the deployment name and question format.";
     return new FoundryDecisionClientError(
-      detail
-        ? `The Decision service returned status 422. ${hint} ${detail}`
-        : `The Decision service returned status 422. ${hint}`,
+      `The Decision service returned status 422. ${hint}`,
       "provider_unavailable",
     );
   }
   return new FoundryDecisionClientError(
-    detail
-      ? `The Decision service returned status ${status}. ${detail}`
-      : `The Decision service returned status ${status}.`,
+    `The Decision service returned status ${status}.`,
     "provider_unavailable",
   );
 }
@@ -350,7 +292,7 @@ export class FoundryDecisionClient implements DecisionTestClient {
         if (timeout) clearTimeout(timeout);
       }
       if (response.status < 200 || response.status >= 300) {
-        throw responseError(response.status, response.bodyText, this.options.apiKey);
+        throw responseError(response.status);
       }
       return parseResponse(response.bodyText, questions);
     } catch (error) {
@@ -392,11 +334,18 @@ export class FoundryDecisionClient implements DecisionTestClient {
       } : {}),
     });
     try {
-      await client.decide(
+      const result = await client.decide(
         "Synthetic test: button 1 Continue is visible.",
         { ready: { type: "noul", instructions: "Decide whether the synthetic page is ready." } },
         input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs },
       );
+      const answer = result.answers.ready;
+      const probabilities = answer?.probabilities;
+      if (!probabilities || Object.keys(result.answers).length !== 1 || Object.keys(probabilities).length !== 2 ||
+          !((probabilities.true ?? 0) > (probabilities.false ?? 1) || (probabilities.yes ?? 0) > (probabilities.no ?? 1)) ||
+          (answer.choice !== undefined && !["yes", "true"].includes(answer.choice))) {
+        return { ok: false, code: "invalid_response", message: "The decision model did not recognize the visible button. Check the deployment." };
+      }
       return { ok: true, code: "ok", message: "Decision connection works." };
     } catch (error) {
       if (error instanceof FoundryDecisionClientError) {

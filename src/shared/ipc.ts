@@ -619,6 +619,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
     keyStatus: import("./app-settings.js").ModelEndpointKeyStatus;
     storageError: string | null;
   }>;
+  removeDecisionConnection(): Promise<import("./app-settings.js").DecisionConnectionState>;
   saveDecisionConnection(
     connection: DecisionConnection,
     apiKey?: string,

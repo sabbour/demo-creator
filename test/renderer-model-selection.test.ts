@@ -1052,3 +1052,232 @@ test("editing an older model keeps an optional base model ID absent", async () =
   assert.equal(await controller.save(), true);
   assert.equal(saved[0]!.raw.models[0]!.modelId, undefined);
 });
+
+test("new custom endpoint formats use provider defaults and saved missing formats stay completions", async () => {
+  const { api } = customEndpointApi();
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  assert.equal(controller.draft!.wireApi, "completions");
+  controller.setProviderType("azure");
+  assert.equal(controller.draft!.wireApi, "responses");
+
+  const endpoint = customEndpoint("legacy", "Legacy endpoint");
+  delete endpoint.raw.wireApi;
+  delete endpoint.wireApi;
+  controller.refresh = async () => { controller.endpoints = [endpoint]; };
+  await controller.refresh();
+  controller.edit(endpoint);
+  assert.equal(controller.draft!.wireApi, "completions");
+  fillEndpoint(controller, {
+    name: endpoint.name,
+    url: endpoint.baseUrl,
+    modelId: endpoint.models[0]!.id,
+  });
+  assert.equal(await controller.save(), true);
+});
+
+test("custom endpoint credentials keep independent actions and clear draft secrets on close", async () => {
+  const { api } = customEndpointApi();
+  let credentials: unknown;
+  api.saveEndpoint = async (_endpoint, draft) => { credentials = structuredClone(draft); };
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  fillEndpoint(controller, {
+    name: "Credentials",
+    url: "https://credentials.example.com/v1",
+    modelId: "credentials-model",
+  });
+  const draft = controller.draft!;
+  draft.keyAction = "clear";
+  draft.customHeadersAction = "replace";
+  draft.customHeaders = '{"X-Tenant":"tenant-1"}';
+  assert.equal(await controller.save(), true);
+  assert.deepEqual(credentials, {
+    keyAction: "clear",
+    customHeadersAction: "replace",
+    customHeaders: '{"X-Tenant":"tenant-1"}',
+  });
+  assert.equal(draft.customHeaders, "");
+
+  controller.add();
+  const canceled = controller.draft!;
+  canceled.apiKey = "temporary-key";
+  canceled.customHeaders = '{"X-Secret":"temporary"}';
+  controller.dispose();
+  assert.equal(canceled.apiKey, "");
+  assert.equal(canceled.customHeaders, "");
+});
+
+test("editing a keyless custom endpoint preserves auth none on Keep", async () => {
+  const endpoint = customEndpoint("keyless", "Keyless endpoint");
+  endpoint.keySaved = false;
+  endpoint.persisted = true;
+  endpoint.raw.auth = "none";
+  const { api, saved } = customEndpointApi([endpoint]);
+  const controller = new CustomEndpointSettingsController(api);
+  await controller.refresh();
+  controller.edit(controller.endpoints[0]!);
+  assert.equal(await controller.save(), true);
+  assert.equal(saved[0]!.raw.auth, "none");
+});
+
+test("failed custom endpoint save preserves every draft field and secret", async () => {
+  const { api } = customEndpointApi();
+  api.saveEndpoint = async () => { throw new Error("Storage is unavailable."); };
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  fillEndpoint(controller, {
+    name: "Draft",
+    url: "https://draft.example.com/v1",
+    modelId: "draft-model",
+  });
+  controller.draft!.keyAction = "replace";
+  controller.draft!.apiKey = "draft-key";
+  controller.draft!.customHeadersAction = "replace";
+  controller.draft!.customHeaders = '{"X-Tenant":"draft"}';
+  assert.equal(await controller.save(), false);
+  assert.equal(controller.draft!.name, "Draft");
+  assert.equal(controller.draft!.apiKey, "draft-key");
+  assert.equal(controller.draft!.customHeaders, '{"X-Tenant":"draft"}');
+  assert.equal(controller.error, "Storage is unavailable.");
+});
+
+test("draft tests return structured readiness and discard stale results after an edit", async () => {
+  const { api } = customEndpointApi();
+  let resolve!: (result: { ok: boolean; ready: boolean; message: string }) => void;
+  api.testEndpoint = async () => new Promise(result => { resolve = result; });
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  fillEndpoint(controller, {
+    name: "Test draft",
+    url: "https://test.example.com/v1",
+    modelId: "test-model",
+  });
+  const modelKey = controller.draft!.models[0]!.key;
+  const testing = controller.test(modelKey);
+  controller.draft!.baseUrl = "https://edited.example.com/v1";
+  controller.markChanged();
+  resolve({ ok: true, ready: true, message: "Connection ready." });
+  assert.equal(await testing, null);
+  assert.deepEqual(controller.draft!.testResults, {});
+});
+
+test("custom Decision models need no generation capability metadata", async () => {
+  const { api, saved } = customEndpointApi();
+  api.listEndpoints = async role => role === "decision" ? [] : structuredClone(saved);
+  api.saveEndpoint = async endpoint => {
+    saved.push(structuredClone(endpoint));
+  };
+  const controller = new CustomEndpointSettingsController(api, "decision");
+  await controller.refresh();
+  controller.add();
+  fillEndpoint(controller, {
+    name: "Browser model",
+    url: "https://browser.example.com/v1",
+    modelId: "browser-model",
+  });
+  controller.draft!.models[0]!.modelId = "";
+  assert.equal(await controller.save(), true);
+  assert.equal(saved[0]!.role, "decision");
+  assert.equal(saved[0]!.raw.models[0]!.modelId, undefined);
+  assert.equal(saved[0]!.raw.models[0]!.capabilities.structuredOutput, false);
+  assert.equal(saved[0]!.raw.models[0]!.capabilities.toolCalling, false);
+});
+
+test("renderer provider adapter preserves role, status, and credential request shape", async () => {
+  const source = await readRendererSource();
+  const context: TestContext = {};
+  const view = loadFunction(source, "customEndpointView", context);
+  const payload = loadFunction(source, "customEndpointPayload", context);
+  context.customEndpointPayload = payload;
+  const saveRequest = loadFunction(source, "customEndpointSaveRequest", context);
+  const testRequest = loadFunction(source, "customEndpointTestRequest", context);
+  const chat = customEndpoint("chat-endpoint", "Chat endpoint");
+  const decision = customEndpoint("decision-endpoint", "Decision endpoint", "decision-model");
+  decision.raw = { ...decision.raw, role: "decision", wireApi: "responses", auth: "none" };
+  decision.role = "decision";
+  decision.wireApi = "responses";
+  decision.keySaved = false;
+  const entry = {
+    endpoint: decision.raw,
+    keyStatus: { configured: false, available: true, error: null },
+    customHeadersSaved: true,
+    readyModelIds: ["decision-model"],
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(view(entry))), {
+    id: decision.id,
+    name: decision.name,
+    providerType: "openai",
+    baseUrl: decision.baseUrl,
+    role: "decision",
+    wireApi: "responses",
+    keySaved: false,
+    persisted: true,
+    customHeadersSaved: true,
+    readyModelIds: ["decision-model"],
+    models: decision.models,
+    raw: decision.raw,
+  });
+
+  const keyless = {
+    keyAction: "keep",
+    customHeadersAction: "replace",
+    customHeaders: '{"X-Tenant":"demo"}',
+  };
+  assert.equal((payload(decision, keyless) as { auth: string }).auth, "none");
+  const unavailableSaved = {
+    ...decision,
+    persisted: true,
+    raw: { ...decision.raw, auth: "apiKey" as const },
+  };
+  assert.equal(
+    (payload(unavailableSaved, {
+      keyAction: "keep",
+      customHeadersAction: "keep",
+    }) as { auth: string }).auth,
+    "apiKey",
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(saveRequest(decision, keyless))), {
+    endpoint: { ...decision.raw, role: "decision", auth: "none", wireApi: "responses" },
+    keyAction: "keep",
+    customHeadersAction: "replace",
+    customHeaders: '{"X-Tenant":"demo"}',
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(testRequest(chat, "chat-model", {
+    keyAction: "replace",
+    apiKey: "draft-key",
+    customHeadersAction: "clear",
+  }))), {
+    endpointId: chat.id,
+    modelId: "chat-model",
+    endpoint: { ...chat.raw, role: "chat", auth: "apiKey" },
+    keyAction: "replace",
+    customHeadersAction: "clear",
+    draftKey: "draft-key",
+  });
+});
+
+test("Browser defaults use only ready custom Decision models", async () => {
+  const source = await readRendererSource();
+  const context: TestContext = {
+    modelDefaults: { browser: "decision-endpoint/ready-model" },
+    modelChoices: [{ id: "chat-only", name: "Chat only" }],
+    decisionConnectionReady: false,
+    decisionModelChoices: [
+      { id: "decision-endpoint/ready-model", name: "Ready" },
+      { id: "decision-endpoint/not-ready", name: "Not ready", unavailableReason: "Test first." },
+    ],
+    packBrowserDriver: "standard",
+    resolveRoleDefault: (_role: string, _defaults: unknown, choices: ModelChoice[]) =>
+      ({ modelId: choices[0]?.id ?? "", fallback: false }),
+  };
+  const resolve = loadFunction(source, "resolvedDefaultModels", context);
+  assert.equal(
+    (resolve() as { browser: string }).browser,
+    "decision-endpoint/ready-model",
+  );
+  context.decisionModelChoices = [
+    { id: "decision-endpoint/not-ready", name: "Not ready", unavailableReason: "Test first." },
+  ];
+  assert.equal((resolve() as { browser: string }).browser, "standard");
+});

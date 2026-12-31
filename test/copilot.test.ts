@@ -543,7 +543,10 @@ test("custom model binding is additive and limited to the selected endpoint", ()
       },
     }],
   };
-  const binding = mapCustomModelBinding(endpoint, endpoint.models[0]!, "secret");
+  const relay = { baseUrl: endpoint.pinnedRelayUrl, token: "local-token", revoke() {} };
+  const binding = mapCustomModelBinding(endpoint, endpoint.models[0]!, relay);
+  const rotated = mapCustomModelBinding({ ...endpoint, credentialRevision: "revision-two" }, endpoint.models[0]!, relay);
+  assert.notEqual(rotated.fingerprint, binding.fingerprint);
   const options = sessionOptions(
     "foundry-main/vision-model", "work", "config", "instructions",
     "high", undefined, [], undefined, binding,
@@ -554,7 +557,8 @@ test("custom model binding is additive and limited to the selected endpoint", ()
   assert.equal(options.inference?.providers?.length, 1);
   assert.equal(options.inference?.models?.length, 1);
   assert.equal(options.inference?.providers?.[0]?.baseUrl, endpoint.pinnedRelayUrl);
-  assert.equal(options.inference?.providers?.[0]?.apiKey, "secret");
+  assert.equal(options.inference?.providers?.[0]?.apiKey, "local-token");
+  assert.equal(options.inference?.providers?.[0]?.wireApi, endpoint.wireApi);
   assert.equal(options.inference?.models?.[0]?.wireModel, "deployment-a");
   assert.equal(options.inference?.models?.[0]?.modelId, "gpt-5.1");
   assert.deepEqual(options.inference?.models?.[0]?.capabilities, {
@@ -605,15 +609,16 @@ test("director model options reject unavailable custom capability before relay c
     }],
   };
   service.setCustomModelSettings({
-    listEndpoints: async () => [endpoint],
-    getKey: async () => "secret",
+    listEndpoints: async () => [endpoint, { ...endpoint, id: "browser", role: "decision" }],
+    credentialsAvailable: async () => true,
     createRelay: async () => {
       relayCalls += 1;
       return { baseUrl: "http://127.0.0.1:1", token: "token", revoke() {} };
     },
   });
   try {
-    await service.check();
+    const status = await service.check();
+    assert.deepEqual(status.models.map(model => model.id), ["worker-endpoint/model"]);
     await assert.rejects(
       service.modelSessionOptions(
         "worker-endpoint/model", "work", "config", "instructions",
@@ -621,6 +626,16 @@ test("director model options reject unavailable custom capability before relay c
       /does not support the structured output.*No request was sent/u,
     );
     assert.equal(relayCalls, 0);
+    endpoint.models[0]!.capabilities.structuredOutput = true;
+    service.invalidateCustomCatalog();
+    await service.check();
+    const selected = await service.modelSessionOptions("worker-endpoint/model", "work", "config");
+    assert.equal(selected.options.inference?.models?.[0]?.wireModel, "deployment");
+    assert.equal(selected.options.inference?.providers?.[0]?.apiKey, "token");
+    selected.revoke();
+    endpoint.baseUrl = "https://other.example.test/v1";
+    await assert.rejects(service.modelSessionOptions("worker-endpoint/model", "work", "config"), /settings changed/);
+    assert.equal(relayCalls, 1);
   } finally {
     await service.stop();
     await directory.cleanup();

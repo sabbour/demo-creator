@@ -86,6 +86,33 @@ test("deadline expiry cancels late Decision replies before any action or cache u
   assert.equal(result.decisions.length, 0);
 });
 
+test("custom scores rank suggestions without bypassing approval or using native confidence", async () => {
+  for (const score of [0.2, 1]) {
+    let acted = false;
+    const result = await explorePackBrowser(baseOptions({
+      client: { custom: true, decide: async (_state, questions) => {
+        assert.equal(questions.risk, undefined);
+        if (acted) return decision("DONE");
+        return { model: "custom", usage: {}, answers: {
+          operation: { probabilities: { CLICK: score, DONE: 0.1 } },
+          risk: { choice: "low_risk", probabilities: { low_risk: 1, needs_approval: 0 } },
+        } };
+      } },
+      control: {
+        captureBrowserElementSnapshot: async () => snapshot(),
+        executeBrowserElementAction: async (_snapshot, action, _owner, options) => {
+          assert.equal(options?.riskVerdict?.verdict, "ask");
+          assert.deepEqual(action, { operation: "CLICK", targetId: "1" });
+          acted = true;
+          return "clicked";
+        },
+      },
+    }));
+    assert.equal(result.stopped, "done");
+    assert.equal(acted, true);
+  }
+});
+
 test("the ninth decision step never starts", async () => {
   let captures = 0;
   let calls = 0;

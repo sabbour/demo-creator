@@ -9,6 +9,9 @@ import { AppSettingsStore, appSettingsReadErrorMessage } from "../src/main/app-s
 import { registerAppSettingsIpc } from "../src/main/app-settings-ipc.js";
 import {
   ModelEndpointSecretStore,
+  credentialSlot,
+  readCredentials,
+  parseCustomHeaders,
   endpointSecretKeyId,
   DECISION_SECRET_KEY_ID,
   type SafeStorageLike,
@@ -468,27 +471,172 @@ test("custom endpoints keep metadata and keys separate, keep key on label edit, 
       error: null,
     });
 
-    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), secretA);
+    const original = (await store.getCustomModelEndpoint("foundry-a"))!;
+    assert.equal((await readCredentials(secretStore, original)).apiKey, secretA);
+    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), null);
 
     // Destination change deletes old key
-    await save(trusted, { endpoint: { ...endpointA, baseUrl: "https://contoso-other.services.ai.azure.com/openai/v1" } });
+    const changed = { ...endpointA, baseUrl: "https://contoso-other.services.ai.azure.com/openai/v1" };
+    await assert.rejects(save(trusted, { endpoint: changed }), /Replace or clear/);
+    await save(trusted, { endpoint: changed, keyAction: "clear" });
     assert.deepEqual(await keyStatus(trusted, { endpointId: "foundry-a" }), {
       configured: false,
       available: true,
       error: null,
     });
-    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), null);
+    assert.equal(await secretStore.getKey(credentialSlot(original)), null);
 
     // Re-save key, then remove endpoint -> key deleted
     await save(trusted, { endpoint: endpointA, apiKey: secretB });
-    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), secretB);
+    const replaced = (await store.getCustomModelEndpoint("foundry-a"))!;
+    assert.equal((await readCredentials(secretStore, replaced)).apiKey, secretB);
     await remove(trusted, { endpointId: "foundry-a" });
-    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), null);
+    assert.equal(await secretStore.getKey(credentialSlot(replaced)), null);
 
     unregister();
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("custom headers reject duplicate, unsafe and oversized fields", () => {
+  for (const raw of [
+    '{"A":"a","A":"b"}', '{"A":"a","\\u0061":"b"}', '{"Cookie":"x"}', '{"X-Forwarded-Host":"x"}',
+    '{"host":"x"}', '{"a":"x\\r\\ny"}', '{"Authorization":"x"}', '{"API-Key":"x"}', '{"Content-Length":"1"}',
+    '{"X bad":"x"}', '{"X":1}', '{"Proxy-Authorization":"x"}', '{"Sec-X":"x"}', '{"Connection":"x"}',
+    JSON.stringify({ ["a".repeat(65)]: "x" }), JSON.stringify({ valid: "x".repeat(4097) }),
+    JSON.stringify(Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`x-${i}`, "a"]))),
+    JSON.stringify(Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`x-${i}`, "a".repeat(4096)]))),
+  ]) assert.throws(() => parseCustomHeaders(raw), /custom headers/);
+  assert.equal(parseCustomHeaders('{"X-Project":"a:b"}')["x-project"], "a:b");
+});
+
+test("unbound keys require re-entry and draft tests cannot borrow credentials across bindings", async () => {
+  const directory = await fixture();
+  try {
+    const settings = new AppSettingsStore(directory);
+    let writable = true;
+    let readable = true;
+    const secrets = new ModelEndpointSecretStore(directory, async () => createFakeSafeStorage(readable),
+      async (from, to) => {
+        if (!writable) throw new Error("fixture storage failure");
+        await rename(from, to);
+      });
+    const endpoint = customModelEndpointSchema.parse({
+      id: "stable", name: "Example", type: "azure", baseUrl: "https://demo.openai.azure.com/legacy",
+      auth: "apiKey", models: [{
+        id: "m", label: "M", deployment: "prod",
+        capabilities: { structuredOutput: false, toolCalling: false, vision: { enabled: false }, reasoningEfforts: [] },
+        limits: { maxPromptTokens: 100, maxContextWindowTokens: 500, maxOutputTokens: 100 },
+      }],
+    });
+    await settings.saveCustomModelEndpoint(endpoint);
+    await settings.setModelDefault("chat", "stable/m");
+    await secrets.setKey(endpointSecretKeyId(endpoint.id), "legacy-other-destination");
+    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+    const hits: Array<{ path: string; headers?: Record<string, string> }> = [];
+    registerAppSettingsIpc({
+      handle: (name, fn) => { handlers.set(name, fn); }, removeHandler: name => { handlers.delete(name); },
+    }, () => undefined, settings, () => true, () => true, undefined, undefined, undefined, {
+      secretStore: secrets,
+      pinnedFetch: async (path, options) => {
+        hits.push({ path, ...options?.headers ? { headers: options.headers } : {} });
+        return { status: 200, headers: {}, selectedAddress: "192.0.2.1",
+          bodyText: JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "OK" } }] }) };
+      },
+    });
+    const save = handlers.get(appSettingsChannels.saveCustomModelEndpoint)!;
+    const probe = handlers.get(appSettingsChannels.testCustomModelEndpointModel)!;
+    const selection = { endpointId: endpoint.id, modelId: "m" };
+    assert.equal((await probe({}, selection)).code, "key_required");
+    assert.equal(hits.length, 0);
+    const draft = { keyAction: "replace", customHeadersAction: "replace", customHeaders: '{"X-Project":"fixture-value"}' };
+    assert.equal((await probe({}, { ...selection, endpoint, ...draft, draftKey: "new-key" })).ok, true);
+    const saved = await save({}, { endpoint, ...draft, apiKey: "new-key" });
+    assert.deepEqual(saved.readyModelIds, ["m"]);
+    assert.equal(await secrets.getKey(endpointSecretKeyId(endpoint.id)), null);
+    assert.equal((await probe({}, selection)).ready, true);
+    assert.equal(hits[1]?.path, "https://demo.openai.azure.com/legacy/chat/completions");
+    assert.equal(hits[1]?.headers?.["api-key"], "new-key");
+    assert.equal(hits[1]?.headers?.["x-project"], "fixture-value");
+    assert.doesNotMatch(JSON.stringify(saved) + await readFile(path.join(directory, "app-settings.json"), "utf8"),
+      /new-key|fixture-value|legacy-other-destination/);
+    for (const edit of [
+      { baseUrl: `${endpoint.baseUrl}/other` }, { type: "openai" }, { auth: "none" },
+      { wireApi: "responses" }, { role: "decision" }, { baseUrl: "https://other.openai.azure.com" },
+    ]) {
+      const result = await probe({}, { ...selection, endpoint: { ...endpoint, ...edit }, keyAction: "keep" });
+      assert.equal(result.ok, false);
+    }
+    assert.equal(hits.length, 2);
+    readable = false;
+    assert.equal((await probe({}, selection)).code, "store_unavailable");
+    assert.equal(hits.length, 2);
+    readable = true;
+    writable = false;
+    await assert.rejects(save({}, { endpoint, apiKey: "replacement" }), /storage/i);
+    await assert.rejects(handlers.get(appSettingsChannels.removeCustomModelEndpoint)!({}, { endpointId: endpoint.id }), /storage/i);
+    const restarted = new AppSettingsStore(directory);
+    assert.equal((await restarted.getModelDefaults()).defaults.chat, "stable/m");
+    const current = (await restarted.getCustomModelEndpoint(endpoint.id))!;
+    assert.equal(current.credentialRevision, saved.endpoint.credentialRevision);
+    assert.equal((await readCredentials(secrets, current)).apiKey, "new-key");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Browser selections persist independently, and a late Test cannot approve an edited connection", async () => {
+  const directory = await fixture();
+  try {
+    const settings = new AppSettingsStore(directory);
+    const handlers = new Map<string, (...args: any[]) => Promise<any>>();
+    let finish!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const requested = new Promise<void>(resolve => { started = resolve; });
+    let url = "";
+    registerAppSettingsIpc({
+      handle: (name, fn) => { handlers.set(name, fn); }, removeHandler: name => { handlers.delete(name); },
+    }, () => undefined, settings, () => false, () => false, undefined, undefined, undefined, {
+      pinnedFetch: async target => {
+        url = target;
+        started();
+        await pending;
+        return { status: 200, selectedAddress: "192.0.2.1", headers: {}, bodyText: JSON.stringify({
+          status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '{"ready":{"yes":1,"no":0}}' }] }],
+        }) };
+      },
+    });
+    const endpoint = customModelEndpointSchema.parse({
+      id: "browser-id", role: "decision", type: "azure", auth: "none", name: "Browser",
+      baseUrl: "https://demo.openai.azure.com", models: [{
+        id: "rank", label: "Rank", deployment: "first",
+        capabilities: { structuredOutput: false, toolCalling: false, vision: { enabled: false }, reasoningEfforts: [] },
+        limits: { maxPromptTokens: 100, maxContextWindowTokens: 200, maxOutputTokens: 100 },
+      }],
+    });
+    const save = handlers.get(appSettingsChannels.saveCustomModelEndpoint)!;
+    const probe = handlers.get(appSettingsChannels.testCustomModelEndpointModel)!;
+    const select = handlers.get(appSettingsChannels.setModelDefault)!;
+    const saved = (await save({}, { endpoint })).endpoint;
+    await settings.setModelDefault("chat", "copilot-choice");
+    await select({}, { role: "browser", modelId: "browser-id/rank" });
+    const testPayload = { endpointId: endpoint.id, modelId: "rank" };
+    const late = probe({}, testPayload);
+    await requested;
+    assert.equal(url, "https://demo.openai.azure.com/openai/v1/responses");
+    saved.models[0].deployment = "second";
+    saved.readyModelIds = ["rank"];
+    await save({}, { endpoint: saved });
+    finish();
+    assert.equal((await late).ok, false);
+    assert.deepEqual((await settings.getCustomModelEndpoint(endpoint.id))?.readyModelIds, []);
+    assert.equal((await probe({}, testPayload)).ready, true);
+    const restarted = new AppSettingsStore(directory);
+    assert.deepEqual((await restarted.getCustomModelEndpoint(endpoint.id))?.readyModelIds, ["rank"]);
+    assert.deepEqual((await restarted.getModelDefaults()).defaults, { chat: "copilot-choice", browser: "browser-id/rank" });
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
 test("settings migrate custom endpoint sign-in auth to API key auth without losing endpoint data", async () => {

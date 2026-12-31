@@ -446,6 +446,7 @@ export class AppSettingsStore {
     const validated = packBrowserDriverSchema.parse(driver);
     await this.update(document => {
       document.packBrowserDriver = validated;
+      document.modelDefaults = { ...document.modelDefaults, browser: validated };
     });
     return { driver: validated, storageError: null };
   }

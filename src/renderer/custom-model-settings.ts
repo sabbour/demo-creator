@@ -4,6 +4,7 @@ import {
   fluentField,
   fluentInput,
   fluentResourceError,
+  fluentTextarea,
 } from "./fluent.js";
 import { settingsRow, settingsSection } from "./settings-layout.js";
 import React, { type ReactElement } from "react";
@@ -25,9 +26,30 @@ export interface RendererCustomEndpoint {
   name: string;
   providerType: "openai" | "azure" | "anthropic";
   baseUrl: string;
+  role?: "chat" | "decision";
+  wireApi?: "completions" | "responses";
   keySaved: boolean;
+  customHeadersSaved?: boolean;
+  readyModelIds?: string[];
+  persisted?: boolean;
   models: RendererCustomModel[];
   raw: CustomModelEndpoint;
+}
+
+export type CustomCredentialAction = "keep" | "replace" | "clear";
+
+export interface RendererCredentialDraft {
+  keyAction: CustomCredentialAction;
+  apiKey?: string;
+  customHeadersAction: CustomCredentialAction;
+  customHeaders?: string;
+}
+
+export interface RendererProviderTestResult {
+  ok: boolean;
+  ready: boolean;
+  message: string;
+  field?: string;
 }
 
 export interface CustomModelSettingsApi {
@@ -35,6 +57,17 @@ export interface CustomModelSettingsApi {
   save(endpoint: RendererCustomEndpoint, draftKey?: string): Promise<void>;
   remove(endpointId: string): Promise<void>;
   test(endpointId: string, modelId: string, draftKey?: string): Promise<string>;
+  listEndpoints?(role: "chat" | "decision"): Promise<RendererCustomEndpoint[]>;
+  saveEndpoint?(
+    endpoint: RendererCustomEndpoint,
+    credentials: RendererCredentialDraft,
+  ): Promise<void>;
+  removeEndpoint?(endpointId: string, role: "chat" | "decision"): Promise<void>;
+  testEndpoint?(
+    endpoint: RendererCustomEndpoint,
+    modelId: string,
+    credentials: RendererCredentialDraft,
+  ): Promise<RendererProviderTestResult>;
   decision?: {
     load(): Promise<{
       endpoint: string;
@@ -65,21 +98,36 @@ export interface CustomEndpointDraft {
   name: string;
   providerType: RendererCustomEndpoint["providerType"];
   baseUrl: string;
+  wireApi: "completions" | "responses" | null;
   apiKey: string;
+  keyAction: CustomCredentialAction;
+  customHeaders: string;
+  customHeadersAction: CustomCredentialAction;
   models: CustomEndpointModelDraft[];
   original: RendererCustomEndpoint | null;
+  testResults: Record<string, RendererProviderTestResult>;
 }
 
 export interface CustomEndpointFormValues {
   name: string;
   baseUrl: string;
   apiKey: string;
+  customHeaders?: string;
+  wireApi?: "completions" | "responses" | null;
+  keyAction?: CustomCredentialAction;
+  customHeadersAction?: CustomCredentialAction;
   models: Array<Pick<CustomEndpointModelDraft,
     "key" | "id" | "label" | "deployment" | "modelId">>;
 }
 
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : "The endpoint could not be saved.";
+
+const errorField = (error: unknown): string | null =>
+  typeof error === "object" && error !== null &&
+  "field" in error && typeof error.field === "string"
+    ? error.field
+    : null;
 
 function newModelDraft(): CustomEndpointModelDraft {
   return {
@@ -92,13 +140,23 @@ function newModelDraft(): CustomEndpointModelDraft {
   };
 }
 
-function endpointDraft(endpoint: RendererCustomEndpoint | null): CustomEndpointDraft {
+function endpointDraft(
+  endpoint: RendererCustomEndpoint | null,
+  role: "chat" | "decision" = "chat",
+): CustomEndpointDraft {
+  const providerType = endpoint?.providerType ?? "openai";
   return {
     id: endpoint?.id ?? crypto.randomUUID(),
     name: endpoint?.name ?? "",
-    providerType: endpoint?.providerType ?? "openai",
+    providerType,
     baseUrl: endpoint?.baseUrl ?? "",
+    wireApi: providerType === "anthropic"
+      ? null
+      : endpoint?.wireApi ?? endpoint?.raw.wireApi ?? "completions",
     apiKey: "",
+    keyAction: "keep",
+    customHeaders: "",
+    customHeadersAction: "keep",
     models: endpoint
       ? endpoint.raw.models.map(model => ({
           key: crypto.randomUUID(),
@@ -110,22 +168,34 @@ function endpointDraft(endpoint: RendererCustomEndpoint | null): CustomEndpointD
         }))
       : [newModelDraft()],
     original: endpoint,
+    testResults: {},
   };
 }
 
-function endpointFromDraft(draft: CustomEndpointDraft): RendererCustomEndpoint {
+class EndpointFieldError extends Error {
+  constructor(message: string, readonly field: string) {
+    super(message);
+  }
+}
+
+function endpointFromDraft(
+  draft: CustomEndpointDraft,
+  role: "chat" | "decision" = "chat",
+): RendererCustomEndpoint {
   const name = draft.name.trim();
   const baseUrl = draft.baseUrl.trim();
-  if (!name) throw new Error("Enter an endpoint name.");
-  if (!baseUrl) throw new Error("Enter an endpoint URL.");
+  if (!name) throw new EndpointFieldError("Enter an endpoint name.", "name");
+  if (!baseUrl) throw new EndpointFieldError("Enter an endpoint URL.", "baseUrl");
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(baseUrl);
   } catch {
-    throw new Error("Enter a valid HTTPS endpoint URL.");
+    throw new EndpointFieldError("Enter a valid HTTPS endpoint URL.", "baseUrl");
   }
-  if (parsedUrl.protocol !== "https:") throw new Error("The endpoint URL must use HTTPS.");
-  if (draft.models.length === 0) throw new Error("Add at least one model.");
+  if (parsedUrl.protocol !== "https:") {
+    throw new EndpointFieldError("The endpoint URL must use HTTPS.", "baseUrl");
+  }
+  if (draft.models.length === 0) throw new EndpointFieldError("Add at least one model.", "models");
 
   const seenIds = new Set<string>();
   const models = draft.models.map((model, index): CustomModelEntry => {
@@ -133,15 +203,27 @@ function endpointFromDraft(draft: CustomEndpointDraft): RendererCustomEndpoint {
     const label = model.label.trim();
     const deployment = model.deployment.trim();
     const modelId = model.modelId.trim();
-    if (!id) throw new Error(`Enter an ID for model ${index + 1}.`);
-    if (!label) throw new Error(`Enter a display name for model ${index + 1}.`);
-    if (!deployment) throw new Error(`Enter a service model or deployment for model ${index + 1}.`);
-    if (seenIds.has(id)) throw new Error(`Model ID "${id}" is used more than once in this endpoint.`);
+    if (!id) throw new EndpointFieldError(`Enter an ID for model ${index + 1}.`, `model-${index}-id`);
+    if (!label) {
+      throw new EndpointFieldError(`Enter a display name for model ${index + 1}.`, `model-${index}-label`);
+    }
+    if (!deployment) {
+      throw new EndpointFieldError(
+        `Enter a service model or deployment for model ${index + 1}.`,
+        `model-${index}-deployment`,
+      );
+    }
+    if (seenIds.has(id)) {
+      throw new EndpointFieldError(
+        `Model ID "${id}" is used more than once in this endpoint.`,
+        `model-${index}-id`,
+      );
+    }
     seenIds.add(id);
     const existing = draft.original?.raw.models.find(item => item.id === model.sourceId);
     const capabilities = existing?.capabilities ?? {
-      structuredOutput: true,
-      toolCalling: true,
+      structuredOutput: role === "chat",
+      toolCalling: role === "chat",
       vision: { enabled: false },
       reasoningEfforts: [],
     };
@@ -149,7 +231,10 @@ function endpointFromDraft(draft: CustomEndpointDraft): RendererCustomEndpoint {
       capabilities.toolCalling ||
       capabilities.reasoningEfforts.length > 0;
     if (needsBaseModel && !modelId) {
-      throw new Error(`Enter a supported base model ID for model ${index + 1}.`);
+      throw new EndpointFieldError(
+        `Enter a supported base model ID for model ${index + 1}.`,
+        `model-${index}-modelId`,
+      );
     }
     if (existing) {
       const next = { ...existing, id, label, deployment };
@@ -163,8 +248,8 @@ function endpointFromDraft(draft: CustomEndpointDraft): RendererCustomEndpoint {
           deployment,
           ...(modelId ? { modelId } : {}),
           capabilities: {
-            structuredOutput: true,
-            toolCalling: true,
+            structuredOutput: role === "chat",
+            toolCalling: role === "chat",
             vision: { enabled: false },
             reasoningEfforts: [],
           },
@@ -180,13 +265,12 @@ function endpointFromDraft(draft: CustomEndpointDraft): RendererCustomEndpoint {
     id: draft.id,
     name,
     type: draft.providerType,
-    ...(draft.providerType !== "anthropic" ? {
-      wireApi: draft.original?.providerType === draft.providerType
-        ? draft.original.raw.wireApi ?? "responses"
-        : "responses",
-    } : {}),
+    role,
+    ...(draft.providerType !== "anthropic"
+      ? { wireApi: draft.wireApi ?? (draft.providerType === "azure" ? "responses" : "completions") }
+      : {}),
     baseUrl,
-    auth: "apiKey",
+    auth: draft.original?.raw.auth ?? "apiKey",
     models,
   };
   if (draft.providerType === "anthropic") delete raw.wireApi;
@@ -195,7 +279,11 @@ function endpointFromDraft(draft: CustomEndpointDraft): RendererCustomEndpoint {
     name,
     providerType: draft.providerType,
     baseUrl,
+    role,
+    ...(raw.wireApi ? { wireApi: raw.wireApi } : {}),
     keySaved: draft.original?.keySaved ?? false,
+    customHeadersSaved: draft.original?.customHeadersSaved ?? false,
+    persisted: Boolean(draft.original),
     models: models.map(model => ({
       id: model.id,
       displayName: model.label,
@@ -211,29 +299,47 @@ export class CustomEndpointSettingsController {
   draft: CustomEndpointDraft | null = null;
   pendingRemoveId: string | null = null;
   error = "";
+  fieldErrors: Record<string, string> = {};
+  testingModelKey: string | null = null;
+  private revision = 0;
 
-  constructor(private readonly api: CustomModelSettingsApi) {}
+  constructor(
+    private readonly api: CustomModelSettingsApi,
+    readonly role: "chat" | "decision" = "chat",
+  ) {}
 
   async refresh(): Promise<void> {
-    this.endpoints = await this.api.list();
+    const endpoints = this.api.listEndpoints
+      ? await this.api.listEndpoints(this.role)
+      : this.role === "chat"
+        ? await this.api.list()
+        : [];
+    this.endpoints = endpoints.map(endpoint => ({ ...endpoint, role: this.role }));
   }
 
   add(): void {
-    this.draft = endpointDraft(null);
+    this.draft = endpointDraft(null, this.role);
     this.pendingRemoveId = null;
     this.error = "";
+    this.fieldErrors = {};
+    this.invalidateTests();
   }
 
   edit(endpoint: RendererCustomEndpoint): void {
-    this.draft = endpointDraft(endpoint);
+    this.draft = endpointDraft(endpoint, this.role);
     this.pendingRemoveId = null;
     this.error = "";
+    this.fieldErrors = {};
+    this.invalidateTests();
   }
 
   cancel(): void {
     if (this.draft) this.draft.apiKey = "";
+    if (this.draft) this.draft.customHeaders = "";
     this.draft = null;
     this.error = "";
+    this.fieldErrors = {};
+    this.invalidateTests();
   }
 
   addModel(): void {
@@ -250,6 +356,11 @@ export class CustomEndpointSettingsController {
     this.draft.name = values.name;
     this.draft.baseUrl = values.baseUrl;
     this.draft.apiKey = values.apiKey;
+    this.draft.customHeaders = values.customHeaders ?? "";
+    this.draft.wireApi = values.wireApi ?? this.draft.wireApi;
+    this.draft.keyAction = values.keyAction ?? this.draft.keyAction;
+    this.draft.customHeadersAction =
+      values.customHeadersAction ?? this.draft.customHeadersAction;
     const byKey = new Map(values.models.map(model => [model.key, model]));
     for (const model of this.draft.models) {
       const captured = byKey.get(model.key);
@@ -259,6 +370,27 @@ export class CustomEndpointSettingsController {
       model.deployment = captured.deployment;
       model.modelId = captured.modelId;
     }
+    this.invalidateTests();
+  }
+
+  markChanged(): void {
+    this.error = "";
+    this.fieldErrors = {};
+    this.invalidateTests();
+  }
+
+  setProviderType(providerType: RendererCustomEndpoint["providerType"]): void {
+    if (!this.draft) return;
+    this.draft.providerType = providerType;
+    if (!this.draft.original) {
+      this.draft.wireApi = providerType === "azure" ? "responses"
+        : providerType === "openai" ? "completions" : null;
+    } else if (providerType === "anthropic") {
+      this.draft.wireApi = null;
+    } else if (!this.draft.wireApi) {
+      this.draft.wireApi = "completions";
+    }
+    this.invalidateTests();
   }
 
   requestRemove(endpointId: string): void {
@@ -270,7 +402,8 @@ export class CustomEndpointSettingsController {
   }
 
   async remove(endpointId: string): Promise<void> {
-    await this.api.remove(endpointId);
+    if (this.api.removeEndpoint) await this.api.removeEndpoint(endpointId, this.role);
+    else await this.api.remove(endpointId);
     if (this.draft?.id === endpointId) this.cancel();
     this.pendingRemoveId = null;
     await this.refresh();
@@ -279,17 +412,129 @@ export class CustomEndpointSettingsController {
   async save(): Promise<boolean> {
     if (!this.draft) return false;
     this.error = "";
+    this.fieldErrors = {};
     try {
-      const endpoint = endpointFromDraft(this.draft);
-      await this.api.save(endpoint, this.draft.apiKey || undefined);
+      if (!this.validateDraftCredentials()) return false;
+      const endpoint = endpointFromDraft(this.draft, this.role);
+      const credentials = this.credentials();
+      if (this.api.saveEndpoint) {
+        await this.api.saveEndpoint(endpoint, credentials);
+      } else {
+        if (this.role === "decision" || credentials.customHeadersAction !== "keep" ||
+            credentials.keyAction === "clear") {
+          throw new Error("This settings adapter does not support these credential changes.");
+        }
+        await this.api.save(endpoint, credentials.apiKey);
+      }
       this.draft.apiKey = "";
+      this.draft.customHeaders = "";
       this.draft = null;
       await this.refresh();
       return true;
     } catch (error) {
       this.error = errorText(error);
+      const field = error instanceof EndpointFieldError ? error.field : errorField(error);
+      if (field) this.fieldErrors[field] = this.error;
       return false;
     }
+  }
+
+  async test(modelKey: string): Promise<RendererProviderTestResult | null> {
+    if (!this.draft) return null;
+    const revision = this.revision;
+    const draft = this.draft;
+    this.testingModelKey = modelKey;
+    this.error = "";
+    this.fieldErrors = {};
+    try {
+      if (!this.validateDraftCredentials()) return { ok: false, ready: false, message: this.error };
+      const endpoint = endpointFromDraft(draft, this.role);
+      const model = draft.models.find(item => item.key === modelKey);
+      if (!model) return null;
+      const credentials = this.credentials();
+      const result = this.api.testEndpoint
+        ? await this.api.testEndpoint(endpoint, model.id, credentials)
+        : this.role === "decision" || credentials.customHeadersAction !== "keep" ||
+            credentials.keyAction === "clear"
+          ? {
+              ok: false,
+              ready: false,
+              message: "This settings adapter does not support these draft credential actions.",
+            }
+          : {
+            ok: true,
+            ready: true,
+            message: await this.api.test(endpoint.id, model.id, credentials.apiKey),
+          };
+      if (this.draft !== draft || this.revision !== revision) return null;
+      draft.testResults[modelKey] = result;
+      if (result.field && !result.ok) this.fieldErrors[result.field] = result.message;
+      return result;
+    } catch (error) {
+      if (this.draft !== draft || this.revision !== revision) return null;
+      this.error = errorText(error);
+      const field = error instanceof EndpointFieldError ? error.field : errorField(error);
+      if (field) this.fieldErrors[field] = this.error;
+      return { ok: false, ready: false, message: this.error };
+    } finally {
+      if (this.draft === draft && this.revision === revision) this.testingModelKey = null;
+    }
+  }
+
+  credentials(): RendererCredentialDraft {
+    if (!this.draft) {
+      return { keyAction: "keep", customHeadersAction: "keep" };
+    }
+    return {
+      keyAction: this.draft.keyAction,
+      ...(this.draft.keyAction === "replace" && this.draft.apiKey
+        ? { apiKey: this.draft.apiKey }
+        : {}),
+      customHeadersAction: this.draft.customHeadersAction,
+      ...(this.draft.customHeadersAction === "replace" && this.draft.customHeaders
+        ? { customHeaders: this.draft.customHeaders }
+        : {}),
+    };
+  }
+
+  validateDraftCredentials(): boolean {
+    const credentials = this.credentials();
+    this.fieldErrors = {};
+    if (this.draft?.providerType === "anthropic" &&
+        (credentials.keyAction === "clear" ||
+          (credentials.keyAction === "keep" && !this.draft.original?.keySaved))) {
+      this.error = "Anthropic endpoints require an API key.";
+      this.fieldErrors.keyAction = this.error;
+      return false;
+    }
+    if (credentials.keyAction === "replace" && !credentials.apiKey) {
+      this.error = "Enter a replacement API key.";
+      this.fieldErrors.key = this.error;
+      return false;
+    }
+    if (credentials.customHeadersAction === "replace" && !credentials.customHeaders) {
+      this.error = "Enter replacement custom headers.";
+      this.fieldErrors.customHeaders = this.error;
+      return false;
+    }
+    if (credentials.customHeadersAction === "replace") {
+      try {
+        const parsed: unknown = JSON.parse(credentials.customHeaders ?? "");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error();
+        }
+      } catch {
+        this.error = "Enter custom headers as a JSON object.";
+        this.fieldErrors.customHeaders = this.error;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private invalidateTests(): void {
+    this.revision++;
+    if (this.draft) this.draft.testResults = {};
   }
 
   dispose(): void {
@@ -300,11 +545,13 @@ export class CustomEndpointSettingsController {
 
 export function DefaultModelsSettings({
   models,
+  decisionModels = [],
   defaults,
   decisionReady,
   onChange,
 }: {
   models: ModelChoice[];
+  decisionModels?: ModelChoice[];
   defaults: Record<DefaultModelRole, string>;
   decisionReady?: boolean;
   onChange(role: DefaultModelRole, modelId: string): void;
@@ -330,7 +577,7 @@ export function DefaultModelsSettings({
       supportedReasoningEfforts: [],
       ...(!decisionReady ? { unavailableReason: "Configure and save a Decision-1 connection first." } : {}),
     },
-    ...models,
+    ...decisionModels,
   ];
   return React.createElement(
     "section",
@@ -376,103 +623,297 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   host.id = "custom-model-settings";
   host.className = "settings-results";
   host.setAttribute("aria-label", "Custom models");
-  const controller = new CustomEndpointSettingsController(api);
-  let busy = false;
+  const chat = new CustomEndpointSettingsController(api, "chat");
+  const decision = new CustomEndpointSettingsController(api, "decision");
+  const controller = chat;
+  const controllers = [chat, decision];
+  const editorOpeners = new Map<"chat" | "decision", HTMLElement>();
+  let busy = "";
   let actionError = "";
-  let status = "";
-  let decisionEndpoint = "";
-  let decisionDeployment = "";
-  let decisionKeySaved = false;
+  let actionErrorRole: "chat" | "decision" | null = null;
+  let hostedEndpoint = "";
+  let hostedDeployment = "";
+  let hostedKey = "";
+  let hostedKeySaved = false;
+  let hostedStatus = "";
 
-  const run = async (action: () => Promise<void>, errorTarget: "custom" | "decision" = "custom") => {
+  const queryInput = (element: HTMLElement) =>
+    element.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
+  const inputValue = (element: HTMLElement): string => queryInput(element)?.value.trim() ?? "";
+  const onInput = (element: HTMLElement, update: (value: string) => void) => {
+    element.addEventListener("input", () => update(queryInput(element)?.value ?? ""));
+  };
+  const focus = (id: string) => queueMicrotask(() =>
+    host.querySelector<HTMLElement>(`#${CSS.escape(id)}`)?.focus());
+  const render = () => {
+    host.replaceChildren();
+    host.setAttribute("aria-busy", String(Boolean(busy)));
+    host.append(renderChatSection(), renderDecisionSection());
+  };
+  const run = async (
+    label: string,
+    action: () => Promise<void>,
+    options: { errorTarget?: "chat" | "decision" | "hosted"; status?: () => void } = {},
+  ) => {
     if (busy) return;
-    busy = true;
+    busy = label;
+    actionError = "";
+    actionErrorRole = null;
+    if (options.errorTarget === "hosted") hostedStatus = "";
     render();
     try {
       await action();
     } catch (error) {
       const message = errorText(error);
-      if (errorTarget === "custom") actionError = message;
-      else status = message;
+      if (options.errorTarget === "hosted") hostedStatus = message;
+      else {
+        actionError = message;
+        actionErrorRole = options.errorTarget ?? "chat";
+      }
     } finally {
-      busy = false;
+      busy = "";
+      options.status?.();
       render();
     }
   };
-  const button = (
+  const actionButton = (
     label: string,
     action: () => Promise<void>,
-    options: { primary?: boolean; errorTarget?: "custom" | "decision" } = {},
-  ) => fluentButton(label, {
-    disabled: busy,
+    options: {
+      primary?: boolean;
+      target?: "chat" | "decision" | "hosted";
+      disabled?: boolean;
+    } = {},
+  ) => fluentButton(busy === label ? `${label}…` : label, {
+    disabled: Boolean(busy) || options.disabled,
     ...(options.primary ? { appearance: "primary" as const } : {}),
-    onClick: () => void run(action, options.errorTarget),
+    onClick: () => void run(
+      label,
+      action,
+      options.target ? { errorTarget: options.target } : {},
+    ),
   });
-  const inputValue = (element: HTMLElement): string =>
-    element.querySelector<HTMLInputElement>("input")?.value.trim() ?? "";
-  const onInput = (element: HTMLElement, update: (value: string) => void) => {
-    element.addEventListener("input", () => {
-      update(element.querySelector<HTMLInputElement>("input")?.value ?? "");
+
+  const fieldError = (controller: CustomEndpointSettingsController, key: string) => {
+    const message = controller.fieldErrors[key];
+    if (!message) return null;
+    const error = document.createElement("p");
+    error.id = `${controller.role}-${key}-error`;
+    error.className = "field-error-text";
+    error.textContent = message;
+    return error;
+  };
+  const markInvalid = (
+    controller: CustomEndpointSettingsController,
+    key: string,
+    control: HTMLElement,
+  ) => {
+    const message = controller.fieldErrors[key];
+    if (!message) return control;
+    queryInput(control)?.setAttribute("aria-invalid", "true");
+    queryInput(control)?.setAttribute("aria-describedby", `${controller.role}-${key}-error`);
+    return control;
+  };
+  const appendField = (
+    fields: HTMLElement,
+    controller: CustomEndpointSettingsController,
+    key: string,
+    label: string,
+    control: HTMLElement,
+    hint?: string,
+  ) => {
+    const wrapper = document.createElement("div");
+    wrapper.className = "custom-model-field";
+    wrapper.append(fluentField(label, markInvalid(controller, key, control), hint));
+    const error = fieldError(controller, key);
+    if (error) wrapper.append(error);
+    fields.append(wrapper);
+  };
+  const captureForm = (
+    controller: CustomEndpointSettingsController,
+    values: {
+      name: HTMLElement;
+      endpoint: HTMLElement;
+      api: HTMLElement;
+      key: HTMLElement;
+      headers: HTMLElement;
+      keyAction: string;
+      headersAction: string;
+      models: Array<{
+        draft: CustomEndpointModelDraft;
+        id: HTMLElement;
+        label: HTMLElement;
+        deployment: HTMLElement;
+        modelId: HTMLElement;
+      }>;
+    },
+  ) => {
+    const currentWireApi = controller.draft?.wireApi;
+    controller.captureForm({
+      name: inputValue(values.name),
+      baseUrl: inputValue(values.endpoint),
+      apiKey: inputValue(values.key),
+      customHeaders: inputValue(values.headers),
+      ...(currentWireApi ? { wireApi: currentWireApi } : {}),
+      keyAction: values.keyAction as CustomCredentialAction,
+      customHeadersAction: values.headersAction as CustomCredentialAction,
+      models: values.models.map(row => ({
+        key: row.draft.key,
+        id: inputValue(row.id),
+        label: inputValue(row.label),
+        deployment: inputValue(row.deployment),
+        modelId: inputValue(row.modelId),
+      })),
     });
   };
 
-  const renderEndpointForm = (custom: HTMLElement): void => {
+  const renderEditor = (
+    section: HTMLElement,
+    controller: CustomEndpointSettingsController,
+  ): void => {
     const draft = controller.draft;
     if (!draft) return;
     const form = document.createElement("form");
     form.className = "custom-model-endpoint-form";
     form.noValidate = true;
-    form.setAttribute("aria-label", draft.original ? `Edit ${draft.original.name}` : "Add custom endpoint");
+    form.setAttribute("aria-label", draft.original
+      ? `Edit ${draft.original.name}`
+      : `Add ${controller.role === "chat" ? "chat" : "browser decision"} endpoint`);
     const heading = document.createElement("h4");
     heading.textContent = draft.original ? "Edit endpoint" : "Add endpoint";
     form.append(heading);
 
-    const nameInput = fluentInput({
-      id: "custom-endpoint-name",
+    const name = fluentInput({
+      id: `${controller.role}-endpoint-name`,
       value: draft.name,
-      placeholder: "Production models",
-      disabled: busy,
+      placeholder: controller.role === "chat" ? "Production models" : "Production browser model",
+      disabled: Boolean(busy),
     });
-    const providerInput = createFluentDropdown([
-      { value: "openai", label: "OpenAI-compatible" },
-      { value: "azure", label: "Azure OpenAI" },
-      { value: "anthropic", label: "Anthropic" },
-    ], draft.providerType, value => {
-      draft.providerType = value as RendererCustomEndpoint["providerType"];
-    }, "Provider type");
-    providerInput.disabled = busy;
-    providerInput.id = "custom-endpoint-provider";
-    const endpointInput = fluentInput({
-      id: "custom-endpoint-url",
+    const provider = createFluentDropdown(
+      [
+        { value: "openai", label: "OpenAI-compatible" },
+        ...(controller.role === "chat" ? [
+          { value: "azure", label: "Azure OpenAI" },
+          { value: "anthropic", label: "Anthropic" },
+        ] : []),
+      ],
+      draft.providerType,
+      value => {
+        controller.setProviderType(value as RendererCustomEndpoint["providerType"]);
+        render();
+      },
+      "Provider type",
+    );
+    provider.id = `${controller.role}-endpoint-provider`;
+    provider.disabled = Boolean(busy);
+    const endpoint = fluentInput({
+      id: `${controller.role}-endpoint-url`,
       type: "url",
       value: draft.baseUrl,
       placeholder: "https://models.example.com/v1",
-      disabled: busy,
+      disabled: Boolean(busy),
     });
-    const keyInput = fluentInput({
-      id: "custom-endpoint-key",
-      type: "password",
-      placeholder: draft.original?.keySaved ? "Replace saved key" : "API key",
-      autocomplete: "new-password",
-      value: draft.apiKey,
-      disabled: busy,
-    });
-    onInput(nameInput, value => { draft.name = value; });
-    onInput(endpointInput, value => { draft.baseUrl = value; });
-    onInput(keyInput, value => { draft.apiKey = value; });
+    const api = createFluentDropdown(
+      [
+        { value: "completions", label: "Chat Completions" },
+        { value: "responses", label: "Responses" },
+      ],
+      draft.wireApi ?? "completions",
+      value => {
+        draft.wireApi = value as "completions" | "responses";
+        controller.markChanged();
+      },
+      "API format",
+    );
+    api.id = `${controller.role}-endpoint-api`;
+    api.disabled = Boolean(busy) || draft.providerType === "anthropic";
     const fields = document.createElement("div");
     fields.className = "custom-model-endpoint-fields";
-    fields.append(
-      fluentField("Name", nameInput),
-      fluentField("Provider type", providerInput),
-      fluentField("Endpoint URL", endpointInput),
-      fluentField("API key", keyInput,
-        draft.original?.keySaved ? "Leave empty to keep the saved key." : "The key is saved securely."),
-    );
+    appendField(fields, controller, "name", "Name", name);
+    appendField(fields, controller, "provider", "Provider type", provider);
+    appendField(fields, controller, "baseUrl", "Endpoint URL", endpoint);
+    if (draft.providerType !== "anthropic") {
+      appendField(fields, controller, "wireApi", "API format", api);
+    }
     form.append(fields);
 
+    const credentialFields = document.createElement("div");
+    credentialFields.className = "custom-model-endpoint-fields custom-model-credentials";
+    let keyAction = draft.keyAction;
+    const keyActionControl = createFluentDropdown(
+      [
+        { value: "keep", label: "Keep" },
+        { value: "replace", label: "Replace" },
+        { value: "clear", label: "Clear" },
+      ],
+      keyAction,
+      value => {
+        keyAction = value as CustomCredentialAction;
+        draft.keyAction = keyAction;
+        if (keyAction !== "replace") draft.apiKey = "";
+        controller.markChanged();
+        render();
+      },
+      "API key action",
+    );
+    keyActionControl.id = `${controller.role}-key-action`;
+    keyActionControl.disabled = Boolean(busy);
+    const key = fluentInput({
+      id: `${controller.role}-endpoint-key`,
+      type: "password",
+      placeholder: keyAction === "replace" ? "Enter replacement API key" : "API key is kept",
+      autocomplete: "new-password",
+      value: draft.apiKey,
+      disabled: Boolean(busy) || keyAction !== "replace",
+    });
+    let headersAction = draft.customHeadersAction;
+    const headersActionControl = createFluentDropdown(
+      [
+        { value: "keep", label: "Keep" },
+        { value: "replace", label: "Replace" },
+        { value: "clear", label: "Clear" },
+      ],
+      headersAction,
+      value => {
+        headersAction = value as CustomCredentialAction;
+        draft.customHeadersAction = headersAction;
+        if (headersAction !== "replace") draft.customHeaders = "";
+        controller.markChanged();
+        render();
+      },
+      "Custom headers action",
+    );
+    headersActionControl.id = `${controller.role}-headers-action`;
+    headersActionControl.disabled = Boolean(busy);
+    const headers = fluentTextarea({
+      id: `${controller.role}-endpoint-headers`,
+      placeholder: headersAction === "replace"
+        ? '{"X-Organization":"value"}'
+        : "Saved headers are kept",
+      resize: "vertical",
+      value: draft.customHeaders,
+      disabled: Boolean(busy) || headersAction !== "replace",
+    });
+    onInput(name, value => { draft.name = value; controller.markChanged(); });
+    onInput(endpoint, value => { draft.baseUrl = value; controller.markChanged(); });
+    onInput(key, value => { draft.apiKey = value; controller.markChanged(); });
+    onInput(headers, value => { draft.customHeaders = value; controller.markChanged(); });
+    appendField(credentialFields, controller, "key", "API key", key,
+      draft.original?.keySaved ? "A saved key is configured." : "No saved key is configured.");
+    appendField(credentialFields, controller, "keyAction", "API key action", keyActionControl);
+    appendField(credentialFields, controller, "customHeaders", "Custom headers", headers,
+      draft.original?.customHeadersSaved ? "Saved custom headers are configured." : "No saved custom headers are configured.");
+    appendField(
+      credentialFields,
+      controller,
+      "customHeadersAction",
+      "Custom headers action",
+      headersActionControl,
+    );
+    form.append(credentialFields);
+
     const modelsHeading = document.createElement("h5");
-    modelsHeading.textContent = "Models";
+    modelsHeading.textContent = controller.role === "decision" ? "Decision model" : "Models";
     form.append(modelsHeading);
     const modelRows: Array<{
       draft: CustomEndpointModelDraft;
@@ -481,151 +922,177 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       deployment: HTMLElement;
       modelId: HTMLElement;
     }> = [];
-    const captureFields = () => {
-      controller.captureForm({
-      name: inputValue(nameInput),
-      baseUrl: inputValue(endpointInput),
-      apiKey: inputValue(keyInput),
-      models: modelRows.map(row => ({
-        key: row.draft.key,
-        id: inputValue(row.id),
-        label: inputValue(row.label),
-        deployment: inputValue(row.deployment),
-        modelId: inputValue(row.modelId),
-      })),
-      });
-    };
-    for (const model of draft.models) {
+    for (const [index, model] of draft.models.entries()) {
       const row = document.createElement("div");
       row.className = "custom-model-endpoint-model-form";
-      const idInput = fluentInput({
-        value: model.id,
-        placeholder: "gpt-4.1",
-        disabled: busy,
-      });
-      const labelInput = fluentInput({
-        value: model.label,
-        placeholder: "GPT-4.1",
-        disabled: busy,
-      });
-      const deploymentInput = fluentInput({
+      const id = fluentInput({ value: model.id, placeholder: "model-id", disabled: Boolean(busy) });
+      const label = fluentInput({ value: model.label, placeholder: "Model name", disabled: Boolean(busy) });
+      const deployment = fluentInput({
         value: model.deployment,
-        placeholder: "gpt-4.1",
-        disabled: busy,
+        placeholder: "service-model",
+        disabled: Boolean(busy),
       });
-      const baseModelInput = fluentInput({
+      const modelId = fluentInput({
         value: model.modelId,
-        placeholder: "gpt-4.1",
-        disabled: busy,
+        placeholder: "base-model-id",
+        disabled: Boolean(busy) || controller.role === "decision",
       });
-      onInput(idInput, value => { model.id = value; });
-      onInput(labelInput, value => { model.label = value; });
-      onInput(deploymentInput, value => { model.deployment = value; });
-      onInput(baseModelInput, value => { model.modelId = value; });
+      id.id = `${controller.role}-model-${index}-id`;
+      label.id = `${controller.role}-model-${index}-label`;
+      deployment.id = `${controller.role}-model-${index}-deployment`;
+      modelId.id = `${controller.role}-model-${index}-modelId`;
+      onInput(id, value => { model.id = value; controller.markChanged(); });
+      onInput(label, value => { model.label = value; controller.markChanged(); });
+      onInput(deployment, value => { model.deployment = value; controller.markChanged(); });
+      onInput(modelId, value => { model.modelId = value; controller.markChanged(); });
       const modelFields = document.createElement("div");
       modelFields.className = "custom-model-endpoint-fields";
-      modelFields.append(
-        fluentField("Model ID", idInput,
-          "Demo Creator uses this ID to save the model selection."),
-        fluentField("Display name", labelInput,
-          "This name appears in the model picker."),
-        fluentField("Service model or deployment", deploymentInput,
-          "The exact model or deployment name sent to this endpoint."),
-        fluentField("Supported base model ID", baseModelInput,
-          "A compatible base model ID. Required for structured output, tools, or reasoning."),
-      );
+      appendField(modelFields, controller, `model-${index}-id`, "Model ID", id,
+        "Demo Creator uses this ID to save the selection.");
+      appendField(modelFields, controller, `model-${index}-label`, "Display name", label,
+        "This name appears in the model menu.");
+      appendField(modelFields, controller, `model-${index}-deployment`,
+        "Service model or deployment", deployment,
+        "The exact model or deployment sent to this endpoint.");
+      if (controller.role === "chat") {
+        appendField(modelFields, controller, `model-${index}-modelId`,
+          "Supported base model ID", modelId,
+          "Required for structured output, tools, or reasoning.");
+      }
       row.append(modelFields);
-      if (draft.models.length > 1) {
-        const remove = fluentButton("Remove model", {
-          disabled: busy,
+      const modelActions = document.createElement("div");
+      modelActions.className = "section-actions";
+      modelActions.append(actionButton(
+        "Test",
+        async () => {
+          captureForm(controller, {
+            name, endpoint, api, key, headers, keyAction, headersAction, models: modelRows,
+          });
+          const result = await controller.test(model.key);
+          if (result?.ok) hostedStatus = "";
+        },
+        { target: controller.role, disabled: controller.testingModelKey === model.key },
+      ));
+      if (draft.models.length > 1 && controller.role === "chat") {
+        modelActions.append(fluentButton("Remove model", {
+          disabled: Boolean(busy),
           appearance: "subtle",
           onClick: () => {
-            captureFields();
+            captureForm(controller, {
+              name, endpoint, api, key, headers, keyAction, headersAction, models: modelRows,
+            });
             controller.removeModel(model.key);
             render();
           },
-        });
-        row.append(remove);
+        }));
       }
-      modelRows.push({
-        draft: model,
-        id: idInput,
-        label: labelInput,
-        deployment: deploymentInput,
-        modelId: baseModelInput,
-      });
+      const result = draft.testResults[model.key];
+      if (result) {
+        const status = document.createElement("p");
+        status.className = "settings-status";
+        status.setAttribute("role", "status");
+        status.textContent = result.message;
+        row.append(modelActions, status);
+      } else {
+        row.append(modelActions);
+      }
+      modelRows.push({ draft: model, id, label, deployment, modelId });
       form.append(row);
     }
-    form.append(fluentButton("Add model", {
-      disabled: busy,
-      appearance: "subtle",
-      onClick: () => {
-        captureFields();
-        controller.addModel();
-        render();
-      },
-    }));
+    if (controller.role === "chat") {
+      form.append(fluentButton("Add model", {
+        disabled: Boolean(busy),
+        appearance: "subtle",
+        onClick: () => {
+          captureForm(controller, {
+            name, endpoint, api, key, headers, keyAction, headersAction, models: modelRows,
+          });
+          controller.addModel();
+          render();
+        },
+      }));
+    }
 
     const actions = document.createElement("div");
     actions.className = "section-actions";
     actions.append(
-      button("Save endpoint", async () => {
-        captureFields();
-        actionError = "";
-        await controller.save();
-      }, { primary: true }),
+      actionButton("Save endpoint", async () => {
+        captureForm(controller, {
+          name, endpoint, api, key, headers, keyAction, headersAction, models: modelRows,
+        });
+        const saved = await controller.save();
+        if (saved) {
+          focus(`${controller.role}-add-endpoint`);
+        } else {
+          const firstError = Object.keys(controller.fieldErrors)[0];
+          if (firstError) focus(`${controller.role}-${firstError.replace("model-", "model-")}`);
+        }
+      }, { primary: true, target: controller.role }),
       fluentButton("Cancel", {
-        disabled: busy,
+        disabled: Boolean(busy),
         onClick: () => {
           controller.cancel();
-          actionError = "";
           render();
+          editorOpeners.get(controller.role)?.focus();
         },
       }),
     );
     form.append(actions);
+    if (controller.error) form.append(fluentResourceError(controller.error));
     form.addEventListener("submit", event => event.preventDefault());
-    custom.append(form);
+    section.append(form);
   };
 
-  const render = () => {
-    host.replaceChildren();
-    host.setAttribute("aria-busy", String(busy));
-    const custom = settingsSection(
-      "Custom chat endpoints",
-      "Use custom OpenAI-compatible, Azure OpenAI, or Anthropic endpoints for chat. Requests send chat and shared page content to the selected endpoint; screenshots are sent when the request includes images."
-    );
-    if (controller.endpoints.length === 0 && !controller.draft) {
+  const renderCatalog = (
+    title: string,
+    description: string,
+    controller: CustomEndpointSettingsController,
+  ): HTMLElement => {
+    const section = settingsSection(title, description);
+    const layout = document.createElement("div");
+    layout.className = "custom-model-settings-layout";
+    const list = document.createElement("div");
+    list.className = "custom-model-endpoint-list";
+    if (!controller.endpoints.length && !controller.draft) {
       const empty = document.createElement("p");
       empty.className = "settings-status";
-      empty.textContent = "No custom chat endpoints saved.";
-      custom.append(empty);
+      empty.textContent = controller.role === "chat"
+        ? "No custom chat endpoints saved."
+        : "No custom browser decision endpoints saved.";
+      list.append(empty);
     }
     for (const endpoint of controller.endpoints) {
       const group = document.createElement("section");
       group.className = "custom-model-endpoint-group";
       group.setAttribute("aria-label", endpoint.name);
-      const row = settingsRow(endpoint.name, `${endpoint.providerType} · ${endpoint.baseUrl}`);
-      const keyStatus = document.createElement("p");
-      keyStatus.className = "settings-status";
-      keyStatus.textContent = endpoint.keySaved ? "API key saved." : "No API key saved.";
-      row.copy.append(keyStatus);
-      const editKey = fluentInput({
-        type: "password",
-        placeholder: endpoint.keySaved ? "Temporary key for Test" : "API key for Test",
-        autocomplete: "new-password",
-        disabled: busy,
-      });
+      const row = settingsRow(
+        endpoint.name,
+        `${endpoint.providerType}${endpoint.wireApi ? ` · ${endpoint.wireApi}` : ""} · ${endpoint.baseUrl}`,
+      );
+      const credentials = document.createElement("p");
+      credentials.className = "settings-status";
+      credentials.textContent =
+        `${endpoint.keySaved ? "API key saved." : "No API key saved."} ` +
+        `${endpoint.customHeadersSaved ? "Custom headers saved." : "No custom headers saved."}`;
+      row.copy.append(credentials);
       const controls = document.createElement("div");
       controls.className = "section-actions";
       controls.append(
-        editKey,
-        button("Edit", async () => {
-          controller.edit(endpoint);
-          actionError = "";
+        fluentButton("Edit", {
+          disabled: Boolean(busy),
+          onClick: (event: Event) => {
+            editorOpeners.set(controller.role, event.currentTarget as HTMLElement);
+            controller.edit(endpoint);
+            render();
+            focus(`${controller.role}-endpoint-name`);
+          },
         }),
-        button("Remove endpoint", async () => {
-          controller.requestRemove(endpoint.id);
+        fluentButton("Remove endpoint", {
+          disabled: Boolean(busy),
+          onClick: () => {
+            controller.requestRemove(endpoint.id);
+            render();
+          },
         }),
       );
       row.controls.append(controls);
@@ -636,15 +1103,15 @@ export function customModelSettings(api: CustomModelSettingsApi): {
         confirmation.setAttribute("role", "alert");
         const message = document.createElement("p");
         message.textContent =
-          `Remove "${endpoint.name}"? Its saved API key will also be deleted.`;
+          `Remove "${endpoint.name}" and its saved API key and custom headers for this role?`;
         const confirmationActions = document.createElement("div");
         confirmationActions.className = "section-actions";
         confirmationActions.append(
-          button("Remove endpoint", async () => {
-            await controller.remove(endpoint.id);
+          actionButton("Remove endpoint", async () => controller.remove(endpoint.id), {
+            target: controller.role,
           }),
           fluentButton("Cancel", {
-            disabled: busy,
+            disabled: Boolean(busy),
             onClick: () => {
               controller.cancelRemove();
               render();
@@ -660,100 +1127,140 @@ export function customModelSettings(api: CustomModelSettingsApi): {
           `${model.wireModel}${model.modelId ? ` · base ${model.modelId}` : ""}`,
         );
         modelRow.element.classList.add("custom-model-row");
-        const result = document.createElement("p");
-        result.className = "settings-status";
-        result.textContent = model.testStatus ?? "";
-        modelRow.copy.append(result);
-        modelRow.controls.append(button("Test", async () => {
-          result.textContent = await api.test(endpoint.id, model.id, inputValue(editKey) || undefined);
-          model.testStatus = result.textContent;
-        }));
+        const test = fluentButton("Test", {
+          disabled: Boolean(busy),
+          onClick: (event: Event) => {
+            editorOpeners.set(controller.role, event.currentTarget as HTMLElement);
+            controller.edit(endpoint);
+            void run("Test", async () => {
+              await controller.test(controller.draft!.models.find(item => item.sourceId === model.id)!.key);
+            }, { errorTarget: controller.role });
+          },
+        });
+        modelRow.controls.append(test);
         group.append(modelRow.element);
       }
-      custom.append(group);
+      list.append(group);
     }
-    if (controller.draft) renderEndpointForm(custom);
-    else custom.append(button("Add endpoint", async () => {
-      controller.add();
-      actionError = "";
-    }, { primary: true }));
-    if (controller.error || actionError) {
-      custom.append(fluentResourceError(controller.error || actionError));
+    if (!controller.draft) {
+      const add = fluentButton("Add endpoint", {
+        id: `${controller.role}-add-endpoint`,
+        disabled: Boolean(busy),
+        appearance: "primary",
+        onClick: (event: Event) => {
+          editorOpeners.set(controller.role, event.currentTarget as HTMLElement);
+          controller.add();
+          render();
+          focus(`${controller.role}-endpoint-name`);
+        },
+      });
+      list.append(add);
     }
+    layout.append(list);
+    renderEditor(layout, controller);
+    section.append(layout);
+    if (actionError && actionErrorRole === controller.role) {
+      section.append(fluentResourceError(actionError));
+    }
+    return section;
+  };
 
-    const decision = settingsSection(
-      "Foundry Decision-1 browser connection",
-      "Used only for Pack browser decisions. The browser driver sends redacted page text to Foundry. This connection is separate from custom chat endpoints."
+  function renderChatSection(): HTMLElement {
+    return renderCatalog(
+      "Chat and generation",
+      "Use custom OpenAI-compatible, Azure OpenAI, or Anthropic endpoints for chat. Requests send chat and shared page content to the selected endpoint; screenshots go when the request includes images.",
+      chat,
     );
-    const endpointInput = fluentInput({
+  }
+
+  function renderDecisionSection(): HTMLElement {
+    const outer = settingsSection(
+      "Browser decisions",
+      "The browser driver sends redacted page text to the selected Decision connection.",
+    );
+    const hosted = document.createElement("section");
+    hosted.className = "custom-decision-hosted";
+    hosted.setAttribute("aria-label", "Foundry Decision-1");
+    const heading = document.createElement("h4");
+    heading.textContent = "Foundry Decision-1";
+    const endpoint = fluentInput({
       id: "decision-model-endpoint",
-      value: decisionEndpoint,
+      value: hostedEndpoint,
       placeholder: "https://resource.services.ai.azure.com",
-      disabled: busy,
+      disabled: Boolean(busy),
     });
-    const deploymentInput = fluentInput({
+    const deployment = fluentInput({
       id: "decision-model-deployment",
-      value: decisionDeployment,
+      value: hostedDeployment,
       placeholder: "Microsoft-Decision-1.1",
-      disabled: busy,
+      disabled: Boolean(busy),
     });
-    const keyInput = fluentInput({
+    const key = fluentInput({
       id: "decision-model-key",
       type: "password",
-      placeholder: decisionKeySaved ? "Replace saved key" : "API key",
+      placeholder: hostedKeySaved ? "Replace saved key" : "API key",
       autocomplete: "new-password",
-      disabled: busy,
+      value: hostedKey,
+      disabled: Boolean(busy),
     });
-    const endpointRow = settingsRow("Endpoint URL");
-    endpointRow.controls.append(endpointInput);
-    const deploymentRow = settingsRow("Deployment or model name");
-    deploymentRow.controls.append(deploymentInput);
-    const keyRow = settingsRow("API key");
-    keyRow.controls.append(keyInput);
-    decision.append(endpointRow.element, deploymentRow.element, keyRow.element);
-    const keyStatus = document.createElement("p");
-    keyStatus.className = "settings-status";
-    keyStatus.textContent = decisionKeySaved ? "API key saved." : "No API key saved.";
-    decision.append(keyStatus);
+    onInput(endpoint, value => { hostedEndpoint = value; });
+    onInput(deployment, value => { hostedDeployment = value; });
+    onInput(key, value => { hostedKey = value; });
+    const fields = document.createElement("div");
+    fields.className = "custom-model-endpoint-fields";
+    fields.append(
+      fluentField("Endpoint URL", endpoint),
+      fluentField("Deployment name", deployment),
+      fluentField("API key", key, hostedKeySaved ? "A saved key is configured." : "No saved key is configured."),
+    );
+    hosted.append(heading, fields);
     const actions = document.createElement("div");
     actions.className = "section-actions";
     actions.append(
-      button("Save connection", async () => {
-        const endpoint = inputValue(endpointInput);
-        const deployment = inputValue(deploymentInput);
-        const key = inputValue(keyInput);
-        if (!endpoint || !deployment) throw new Error("Enter an endpoint URL and deployment name.");
-        const saved = await api.decision?.save(endpoint, deployment, key || undefined);
-        decisionEndpoint = endpoint;
-        decisionDeployment = deployment;
-        decisionKeySaved = saved?.keySaved ?? decisionKeySaved;
-        status = "Decision-1 connection saved.";
-      }, { errorTarget: "decision", primary: true }),
-      button("Test connection", async () => {
-        status = await api.decision?.test(
-          inputValue(endpointInput),
-          inputValue(deploymentInput),
-          inputValue(keyInput) || undefined,
-        ) ?? "Decision-1 is not connected yet.";
-      }, { errorTarget: "decision" }),
+      actionButton("Save connection", async () => {
+        const result = await api.decision?.save(
+          inputValue(endpoint),
+          inputValue(deployment),
+          inputValue(key) || undefined,
+        );
+        hostedEndpoint = inputValue(endpoint);
+        hostedDeployment = inputValue(deployment);
+        hostedKeySaved = result?.keySaved ?? hostedKeySaved;
+        hostedKey = "";
+        hostedStatus = "Decision-1 connection saved.";
+      }, { primary: true, target: "hosted" }),
+      actionButton("Test connection", async () => {
+        hostedStatus = await api.decision?.test(
+          inputValue(endpoint),
+          inputValue(deployment),
+          inputValue(key) || undefined,
+        ) ?? "Decision-1 is not connected.";
+      }, { target: "hosted" }),
     );
-    decision.append(actions);
-    if (status) {
-      const message = document.createElement("p");
-      message.className = "settings-status";
-      message.setAttribute("role", "status");
-      message.textContent = status;
-      decision.append(message);
+    hosted.append(actions);
+    if (hostedStatus) {
+      const status = document.createElement("p");
+      status.className = "settings-status";
+      status.setAttribute("role", "status");
+      status.textContent = hostedStatus;
+      hosted.append(status);
     }
-    host.append(custom, decision);
-  };
+    outer.append(hosted);
+    outer.append(renderCatalog(
+      "OpenAI-compatible connections",
+      "Add Decision models with an HTTPS endpoint, API format, and optional API key and custom headers.",
+      decision,
+    ));
+    return outer;
+  }
+
   const refresh = async () => {
-    await controller.refresh();
+    await Promise.all(controllers.map(controller => controller.refresh()));
     const connection = await api.decision?.load();
     if (connection) {
-      decisionEndpoint = connection.endpoint;
-      decisionDeployment = connection.deployment;
-      decisionKeySaved = connection.keySaved;
+      hostedEndpoint = connection.endpoint;
+      hostedDeployment = connection.deployment;
+      hostedKeySaved = connection.keySaved;
     }
     render();
   };
@@ -763,7 +1270,14 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     refresh,
     dispose: () => {
       controller.dispose();
+      decision.dispose();
+      hostedEndpoint = "";
+      hostedDeployment = "";
+      hostedKey = "";
+      hostedKeySaved = false;
+      hostedStatus = "";
       actionError = "";
+      actionErrorRole = null;
       render();
     },
   };

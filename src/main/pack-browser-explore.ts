@@ -101,7 +101,7 @@ export interface PackBrowserExploreSummary {
 }
 
 export interface PackBrowserExploreMetrics {
-  driver: "standard" | "decision-1";
+  driver: "standard" | "decision-1" | "custom";
   modelId: string;
   stopped: PackBrowserExploreStopReason;
   steps: number;
@@ -133,13 +133,13 @@ export interface PackBrowserExploreOptions {
       },
     ) => Promise<string>;
   };
-  client: Pick<FoundryDecisionClient, "decide">;
+  client: Pick<FoundryDecisionClient, "decide"> & { custom?: boolean };
   generateText(goal: string, snapshot: BrowserElementSnapshot, signal: AbortSignal): Promise<string>;
   signal?: AbortSignal;
   mode?: "shadow" | "active";
   now?: () => number;
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
-  scroll?: (direction: "up" | "down", signal: AbortSignal) => Promise<void>;
+  scroll?: (direction: "up" | "down", signal: AbortSignal, approval?: { start(): void; end(): void }) => Promise<void>;
   quickChecks?: {
     expectedSite?: string;
     pageReady?: boolean;
@@ -385,9 +385,12 @@ export async function explorePackBrowser(
       }
       const decisionBudget = Math.min(packBrowserExploreLimits.decisionMs, remaining(deadline, now));
       const beforeDecision = now();
+      const questions = stepQuestions(snapshot);
+      const custom = options.client.custom === true;
+      if (custom) delete questions.risk;
       const decision = await options.client.decide(
         snapshotState(options.goal, snapshot, history),
-        stepQuestions(snapshot),
+        questions,
         { signal: signals, timeoutMs: decisionBudget },
       );
       if (signals.aborted || now() - beforeDecision >= decisionBudget ||
@@ -397,7 +400,7 @@ export async function explorePackBrowser(
       }
       decisions.push(decision);
       const operation = choice(decision.answers.operation);
-      if (!operation || operation.confidence < packBrowserExploreLimits.minimumConfidence ||
+      if (!operation || (!custom && operation.confidence < packBrowserExploreLimits.minimumConfidence) ||
           !packBrowserOperations.includes(operation.value as PackBrowserOperation)) {
         return stop(observations, decisions, step + 1, acted, "low-confidence", "Decision confidence was too low; the main model resumes.");
       }
@@ -430,7 +433,7 @@ export async function explorePackBrowser(
         if (!options.scroll) {
           return stop(observations, decisions, step + 1, acted, "error", "Scrolling is unavailable; the main model resumes.");
         }
-        await options.scroll(operation.value === "SCROLL_UP" ? "up" : "down", signals);
+        await options.scroll(operation.value === "SCROLL_UP" ? "up" : "down", signals, custom ? onApprovalWait : undefined);
         history.push({
           step: step + 1,
           operation: operation.value,
@@ -455,7 +458,7 @@ export async function explorePackBrowser(
       const target = targetIds.length === 1
         ? { value: targetIds[0]!, confidence: 1 }
         : choice(decision.answers[questionName]);
-      if (!target || target.confidence < packBrowserExploreLimits.minimumConfidence ||
+      if (!target || (!custom && target.confidence < packBrowserExploreLimits.minimumConfidence) ||
           target.value === "NONE") {
         return stop(observations, decisions, step + 1, acted, "low-confidence", "The selected target was uncertain; the main model resumes.");
       }
@@ -511,7 +514,9 @@ export async function explorePackBrowser(
         );
       }
       let actionOutcome: string;
-      const riskVerdict = validatePackActionRiskResponse(decision);
+      const riskVerdict: PackBrowserActionRiskVerdict = custom
+        ? { verdict: "ask", reason: "The custom Browser model suggested this action.", diagnosticReason: "custom-driver" }
+        : validatePackActionRiskResponse(decision);
       try {
         actionOutcome = await options.control.executeBrowserElementAction(
           snapshot,
@@ -643,9 +648,10 @@ export function extractGoalText(goal: string): string | null {
 
 export function buildBrowserExploreTool(
   options: Omit<PackBrowserExploreOptions, "goal" | "signal" | "client"> & {
-    client?: Pick<FoundryDecisionClient, "decide">;
+    client?: PackBrowserExploreOptions["client"];
     resolveClient?: () => Promise<{
-      client: Pick<FoundryDecisionClient, "decide">;
+      client: PackBrowserExploreOptions["client"];
+      signal?: AbortSignal;
       modelId: string;
       mode?: "shadow" | "active";
     } | null>;
@@ -702,12 +708,11 @@ export function buildBrowserExploreTool(
         return { textResultForLlm: detail, resultType: "success" };
       }
       const requestSignal = options.signal?.();
-      const signal = invocation?.signal && requestSignal
-        ? AbortSignal.any([invocation.signal, requestSignal])
-        : invocation?.signal ?? requestSignal;
       const resolved = options.resolveClient ? await options.resolveClient() : null;
+      const signals = [invocation?.signal, requestSignal, resolved?.signal].filter((item): item is AbortSignal => !!item);
+      const signal = signals.length ? AbortSignal.any(signals) : undefined;
       const client = resolved?.client ?? options.client ?? null;
-      const driver = client && resolved ? "decision-1" as const : "standard" as const;
+      const driver = client?.custom ? "custom" : client && resolved ? "decision-1" : "standard";
       const modelId = resolved?.modelId ?? "standard";
       if (!client) {
         const snapshot = await options.control.captureBrowserElementSnapshot();
@@ -812,7 +817,7 @@ function cacheExploreEvidence(
 function exploreMetrics(
   result: PackBrowserExploreResult,
   output: string,
-  driver: "standard" | "decision-1",
+  driver: PackBrowserExploreMetrics["driver"],
   modelId: string,
   toolCallId: string | null,
 ): PackBrowserExploreMetrics {
