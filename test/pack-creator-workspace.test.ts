@@ -14994,11 +14994,13 @@ test("real Pack Chat capture handler persists exact second-tab evidence and dist
   assert.equal(unobserved.nextStep, captureIdentityReasonMessage("page-already-loaded"));
   const unobservedDisk = (await disk.loadWorkspace(created.workspaceId))!.snapshot.captureSession!;
   assert.equal(unobservedDisk.tuples.find((item) => item.groupId === unobserved.evidenceId)?.reason, "page-already-loaded");
+  assert.deepEqual(requiredCaptureReviewEvidenceIds(service.currentSnapshot(harness.window)!), []);
   await secondPage.goto(otherOrigin);
   await secondPage.goto(`${origin}/target`);
   const success = await call("turn-two");
   assert.equal(success.captureReason, undefined, JSON.stringify(reads));
   assert.equal(success.captureGap, undefined);
+  assert.deepEqual(requiredCaptureReviewEvidenceIds(service.currentSnapshot(harness.window)!), [success.evidenceId]);
   const saved = (await disk.loadWorkspace(created.workspaceId))!.snapshot.captureSession!;
   const tuple = saved.tuples.find((item) => item.groupId === success.evidenceId)!;
   assert.equal(tuple.documentHash, createHash("sha256").update(html).digest("hex"));

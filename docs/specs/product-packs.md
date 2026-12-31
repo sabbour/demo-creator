@@ -912,9 +912,11 @@ data into the ID. An HTTP entity tag (ETag) or HTML hash for one page is page
 provenance, not a release ID.
 
 If the site supplies no build or deployment ID, use a session fingerprint.
-A capture session is one Main-owned evidence collection run, with a unique
-ID and one sanitized origin. Store the session ID, inventory, and freeze state
-with the draft in local evidence. Restore them when the app reopens the draft.
+A capture session is one evidence collection run that Main manages. The
+selected groups must share one origin. An unused attempt does not set that
+origin. Store the session ID, inventory, and freeze state with the local
+draft. When an older draft has a fingerprint for the entire session, reopen
+it and require validation of the selection before reuse.
 
 Main records one tuple per capture group: the group ID, sanitized document URL,
 SHA-256 hash of the navigation response body, and a list of the script and
@@ -943,8 +945,14 @@ or resource body. Main reports safe, stable reasons for unavailable observation,
 an already-loaded page, a document or route that changes during capture, and
 an owner or tab that changes during capture. It reports a missing document
 body only when it observed a committed navigation but could not read its body.
-It reports a missing resource body separately and retains the document and
-other readable resource hashes. An HTTP redirect belongs to the same
+For the session fingerprint, observe scripts and stylesheets requested by
+the main frame within the existing byte access permissions. A script host
+does not gain page access. Skip unrelated child frames, denied assets, and
+requests that fail or are cancelled before a response arrives. Wait up to
+five seconds for permitted requests and body reads. If work is still pending,
+report it separately so a later capture can use the completed observation.
+An unreadable required response still blocks that group. Keep the document
+and other readable hashes. An HTTP redirect belongs to the same
 navigation: use the final committed document and its response body, and retain
 responses for scripts and styles from that navigation. Do not include URLs,
 query strings, bodies, browser details, or raw errors in the gap.
@@ -969,8 +977,8 @@ load. For a page loaded before observation, preserve the gap when safe
 recovery is unavailable. For a route change, capture again after the page
 is stable. For an owner or tab change, capture the current tab again. For
 a missing document body, capture again after a new page load.
-For a missing script or stylesheet body, resolve the page load error before
-capturing again. If the target changes during a paired capture, return the
+For a missing script or stylesheet body, capture after a new approved load.
+If the target changes during a paired capture, return the
 diagnostic as a failure and do not attach new evidence. Keep a real save
 failure or capture timeout as an error; do not replace it with a
 capture-identity gap.
@@ -999,22 +1007,37 @@ attaching evidence.
 Also exercise the packaged Windows browser with two tabs. Keep the local
 browser fixture and packaged browser results distinct.
 
-Before validation, Main explicitly freezes the inventory and closes it to
-further captures. Sort the tuples by their JSON text in ordinal order.
+Before validation, Main freezes the groups the candidate uses. Each group
+needs a reviewed screenshot, page structure, and styles from one observation.
+Keep all attempts in the draft. An unused attempt contributes no evidence and
+does not block a complete selection. For a fingerprint, require exactly one
+active tuple for each selected group. Sort those tuples by their JSON text
+in ordinal order.
 Compute SHA-256 over the UTF-8 compact JSON array `[origin, tuples]`.
 Bind the digest and session ID to each selected group from that session.
-A missing document or resource response body prevents a fingerprint. So do
-different document hashes or resource lists for the same sanitized document
-URL, or different resource hashes for the same sanitized resource URL
-anywhere in the session. Require one session ID and digest for all selected
+A missing required body prevents a fingerprint. Scripts and stylesheets
+can load at different times. Keep each group's actual list, even when the
+lists differ. Compare the hashes for every repeated sanitized document URL
+and every repeated sanitized resource URL across the selection, including
+repeats within a group. A different hash for the same URL blocks validation.
+Require one session ID and digest for all selected
 groups. Do not mix release IDs with fingerprints or combine sessions.
 Keep a rejected group's tuple in the draft as obsolete. Exclude it from
 conflict checks and from the fingerprint. Rejecting a group after the freeze
 reopens collection and clears results tied to the old fingerprint.
 
+When Autopilot finds an incomplete capture, use the saved reference,
+surface, target, state, and render profile to request that capture again.
+Prefer an existing complete match. Wait for the normal review of the new
+group, not a decision on a failed attempt. Keep the original records and
+their review decisions. Never copy a hash, infer a target, or transfer a
+comparison result. Reconcile saved drafts on reopen and before validation.
+If no exact match exists, keep the affected work open. Use the existing
+approval, masking, Stop, and retry limits. Capture grants no Send permission.
+
 Adding a capture after the freeze reopens collection under the same session
-ID and adds a tuple. The new group ID changes the inventory even if the
-response bytes match. Invalidate the fingerprint and every result bound to
+ID and adds a tuple. Selecting a new group changes the fingerprint even if
+the response bytes match. Invalidate the fingerprint and every result bound to
 it, including validation and smoke results. Show **Capture evidence changed.
 Validate candidate again.** The next validation freezes the new inventory.
 Require a new smoke result for the resulting saved package.
@@ -3598,6 +3621,8 @@ late result after Stop, owner replacement, or window close.
 | Validation preserves current fidelity and is safe to retry. | Validate with passing component and pattern comparisons. Check that matching reports, artifacts, and cases survive. Retry with unchanged inputs and check the package bytes, hash, and revision. Change a case input and verify that the affected comparison must run again. | Planned |
 | Capture groups require one complete, reviewed observation. | Capture an element and use full-page and manual capture for bounded regions. Check the three receipt IDs, hashes, and shared observation fields. Change the page during the read, truncate a read, and leave one text payload unreviewed. Verify that none of those attempts yields a passing group. Select a leaf with more than seven external ancestors; check its style, a root with filtered descendants, and empty or unusable evidence. Verify saved parent indexes and screenshot-only recovery. | Planned |
 | Selected groups share one build identity. | Use a stable site build ID across two pages. Change the ID between captures and verify a gap. Remove the ID and verify the **Fingerprint** label. Keep the HTML and URLs unchanged but change the script bytes between captures in one session, then repeat with stylesheet bytes. Verify a gap in both cases. Mix sessions and verify a gap. With neither identity, verify **Build not recorded**. | Planned |
+| Late files and failed attempts do not block a valid selection. | Capture the same document with different script lists. Verify the fingerprint includes each original list. Change a shared hash and verify validation stops. Reopen a draft with two incomplete attempts. Verify Autopilot targets the missing state and profile, waits for review of a matching replacement, and compares the new linked image. Check that both old attempts remain local. | Planned |
+| Capture waits for required responses. | Load a child frame, a denied script, and a cancelled request. Verify none contributes bytes or a gap. Delay a permitted stylesheet past the deadline, then finish it. Verify the first capture reports pending work and the next contains the stylesheet hash. Make the response unreadable and verify it blocks the fingerprint. | Planned |
 | Pack capture preserves redirect evidence and precise gaps. | In the packaged Windows app and its embedded WebView2 browser, share a local page, navigate from another page through a 302 redirect to a 200 document with a script and stylesheet, and capture through the app. Verify the saved group contains the final 200 document hash and each applicable resource hash, matching distinct fixture response bodies, without a site build ID. Repeat with an already-loaded page, a changed route, a different owner or tab, and missing response bodies. Verify each returns a concrete safe reason and that a large capture result keeps valid JSON with the gap and next action before structure. | Planned |
 | A capture session persists and a new capture invalidates its frozen results. | Capture in a draft with no site build ID. Restart the app and verify the session and inventory persist. Freeze through validation and save a passing smoke result. Restart and verify the freeze persists. Add a capture with the same response bytes. Verify the app asks for validation again, the old fingerprint and its validation and smoke results cannot be reused, and a new validation and smoke run are required before acceptance. | Planned |
 | Isolation needs a native result for the tested build. | Run with MXC support and verify the build hash, actual worker result, preview ready event, and cleanup record. Repeat with unsupported MXC, non-isolated mode, failed start, and missing cleanup confirmation. Check the specific blocker and no library write in each case. | Planned |

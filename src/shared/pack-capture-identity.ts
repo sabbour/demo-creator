@@ -4,7 +4,7 @@ const packIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z][A-Za-z0-9._-]*$
 const packTextSchema = z.string().min(1).max(4096).refine((s) => s.trim().length > 0);
 const captureReasonSchema = z.enum([
   "observation-unavailable", "page-already-loaded", "route-changed", "owner-or-tab-changed",
-  "document-body-missing", "resource-body-missing",
+  "document-body-missing", "resource-body-missing", "resource-pending",
 ]);
 
 export const packCaptureIdentitySchema = z.strictObject({
@@ -44,7 +44,9 @@ const captureReasonMessages: Record<PackCaptureResponseReason, string> = {
   "document-body-missing":
     "Build evidence is missing. The committed document response body was not captured. Capture again after a new page load.",
   "resource-body-missing":
-    "A script or stylesheet response body is missing. Resolve the page load error before capturing again.",
+    "A script or stylesheet response body is missing. Capture again after a new approved page load.",
+  "resource-pending":
+    "A script or stylesheet is still loading. Capture again after it finishes.",
 };
 
 export function captureIdentityReasonMessage(reason: PackCaptureResponseReason): string {
@@ -86,7 +88,6 @@ export function captureIdentityGap(session: Pick<PackCaptureSession, "origin" | 
   const tuples = activeCaptureTuples(session);
   if (!tuples.length) return "Build not recorded.";
   const documents = new Map<string, string | null>();
-  const resourceLists = new Map<string, string>();
   const resources = new Map<string, string>();
   for (const tuple of tuples) {
     if (tuple.reason) return captureIdentityReasonMessage(tuple.reason);
@@ -100,11 +101,6 @@ export function captureIdentityGap(session: Pick<PackCaptureSession, "origin" | 
       return "Capture evidence conflicts: navigation response hashes differ.";
     }
     documents.set(tuple.documentUrl, tuple.documentHash);
-    const list = [...new Set(tuple.resources.map((item) => item.url))].join("\n");
-    if (resourceLists.has(tuple.documentUrl) && resourceLists.get(tuple.documentUrl) !== list) {
-      return "Capture evidence conflicts: navigation resource lists differ.";
-    }
-    resourceLists.set(tuple.documentUrl, list);
     for (const resource of tuple.resources) {
       if (sanitizedCaptureUrl(resource.url) !== resource.url) return "Build not recorded: resource URL is not sanitized.";
       if (resources.has(resource.url) && resources.get(resource.url) !== resource.hash) {
@@ -127,12 +123,21 @@ export function activeCaptureTuples(session: Pick<PackCaptureSession, "tuples">)
   return session.tuples.filter((tuple) => !tuple.obsolete);
 }
 
+export function captureIdentitySelection(
+  session: PackCaptureSession, groupIds: readonly string[],
+): PackCaptureSession | null {
+  const selected = new Set(groupIds);
+  const tuples = activeCaptureTuples(session).filter((tuple) => selected.has(tuple.groupId));
+  if (!selected.size || tuples.length !== selected.size ||
+      new Set(tuples.map((tuple) => tuple.groupId)).size !== selected.size) return null;
+  return { ...session, tuples };
+}
+
 export function captureIdentityGroupsMatch(
   session: PackCaptureSession, groupIds: readonly string[], sha256: (bytes: Uint8Array) => string,
 ): boolean {
-  const tuples = activeCaptureTuples(session);
-  return session.frozen && session.digest !== null && captureIdentityDigest(session, sha256) === session.digest &&
-    new Set(tuples.map((tuple) => tuple.groupId)).size === tuples.length &&
-    groupIds.every((id) => tuples.filter((tuple) => tuple.groupId === id).length === 1);
+  const selection = captureIdentitySelection(session, groupIds);
+  return session.frozen && session.digest !== null && selection !== null &&
+    captureIdentityDigest(selection, sha256) === session.digest;
 }
 

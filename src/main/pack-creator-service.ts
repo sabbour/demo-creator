@@ -17,13 +17,16 @@ import {
   type PackPatternFidelityResultV1,
 } from "../shared/pack-creator.js";
 import {
+  componentCaptureGroup,
   componentCaptureLink,
   componentCoverageMessage,
   componentFidelityCaptureAction,
   componentFidelityInputKey,
   componentPackCoverage,
   hasComponentFidelityEvidence,
+  incompleteCaptureIds,
   isComponentFidelityEvidence,
+  reviewedCaptureGroupIds,
 } from "../shared/pack-component-coverage.js";
 import { buildPackConsumerKit } from "../shared/pack-consumer.js";
 import {
@@ -119,7 +122,7 @@ import {
   type PackConsumerSmokeAdapter,
 } from "./pack-consumer-smoke-test.js";
 import { packConsumerManifestSchemaV2 } from "../shared/pack-consumer.js";
-import { activeCaptureTuples, captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, sanitizedCaptureUrl,
+import { captureIdentityDigest, captureIdentityGroupsMatch, captureIdentitySelection, sanitizedCaptureUrl,
   packCaptureIdentityMessage, type PackCaptureTuple, type PackCaptureSession, type PackCaptureResponseReason } from "../shared/pack-capture-identity.js";
 import {
   isPackPatternTextPositionDifference,
@@ -396,33 +399,30 @@ function fileRecord(path: string, role: PackFileV1["role"], mime: PackFileV1["mi
   return { path, role, mime, byteCount: bytes.byteLength, sha256: sha256(bytes) };
 }
 
+function isProductCapture(receipt: CaptureReference): boolean {
+  return receipt.provenance?.kind === "public-web" &&
+    ["screenshot", "dom", "styles"].includes(receipt.representation);
+}
+
 function productBuildFromEvidence(
-  references: ReadonlyArray<Pick<PackEvidenceReceiptV1,
-    "representation" | "review" | "provenance" | "productBuild" | "locator" | "captureIdentity" | "groupId" | "evidenceId">>,
-  session?: PackCaptureSession,
+  references: readonly CaptureReference[],
+  session: PackCaptureSession | undefined,
+  sha256: PackSha256V1,
 ): PackComponentManifest["productBuild"] {
-  const productReceipts = references.filter((receipt) =>
-    ["screenshot", "dom", "styles"].includes(receipt.representation) &&
-    isAcceptedPackEvidenceReview(receipt) &&
-    receipt.provenance?.kind === "public-web");
-  const builds = productReceipts.map((receipt) => receipt.productBuild.trim());
-  const origins = productReceipts
-    .map((receipt) => publicReceiptOrigin(receipt))
-    .filter((origin): origin is string => origin !== null);
-  const fingerprints = productReceipts.map((receipt) => receipt.captureIdentity);
+  const captures = references.filter(isProductCapture);
+  if (!captures.every(isAcceptedPackEvidenceReview)) {
+    return { status: "missing", reason: "Review the selected captures before validation." };
+  }
+  const builds = captures.map((receipt) => receipt.productBuild.trim());
+  const origins = captures.map(publicReceiptOrigin).filter((origin) => origin !== null);
+  const fingerprints = captures.map((receipt) => receipt.captureIdentity);
   if (fingerprints.some(Boolean)) {
     const identity = fingerprints[0];
-    if (session?.frozen && session.digest && identity && fingerprints.every((item) =>
-      item?.sessionId === identity.sessionId && item.digest === identity.digest) &&
-      identity.sessionId === session.sessionId && identity.digest === session.digest &&
-      !captureIdentityGap(session) &&
-      productReceipts.every((receipt) => {
-        const groupId = receipt.groupId ?? receipt.evidenceId;
-        return activeCaptureTuples(session).filter((tuple) => tuple.groupId === groupId).length === 1;
-      }) &&
-      new Set(activeCaptureTuples(session).map((tuple) => tuple.groupId)).size === activeCaptureTuples(session).length &&
+    if (session && identity && fingerprints.every((item) =>
+      item?.sessionId === session.sessionId && item.digest === session.digest) &&
+      captureIdentityGroupsMatch(session, reviewedCaptureGroupIds(captures), sha256) &&
       builds.every((build) => !build || build === "Product build not recorded.") &&
-      origins.length && origins.every((origin) => origin === session.origin)) {
+      origins.length === captures.length && origins.every((origin) => origin === session.origin)) {
       return { status: "captured", value: identity.digest, kind: "fingerprint", sessionId: identity.sessionId };
     }
     return { status: "missing", reason: "Build not recorded. Capture the selected groups under one matching identity." };
@@ -679,7 +679,7 @@ function buildDraftPackage(
     identity: output.identity,
     compatibility: output.compatibility,
     runtimeManifestHash,
-    productBuild: productBuildFromEvidence(references, session),
+    productBuild: productBuildFromEvidence(references, session, sha256),
     components,
     files: inventory,
     references,
@@ -1097,14 +1097,17 @@ type CaptureReference = PackManifestV3ComponentPack["references"][number];
 function updateCaptureReferences(
   manifest: PackComponentManifest,
   update: <T extends CaptureReference>(receipt: T) => T,
-  session?: PackCaptureSession,
+  session: PackCaptureSession | undefined,
+  sha256: PackSha256V1,
 ): PackComponentManifest {
   if (manifest.schemaVersion === 3) {
     const references = manifest.references.map((receipt) => update(receipt));
-    return { ...manifest, references, productBuild: productBuildFromEvidence(references, session) };
+    return { ...manifest, references,
+      productBuild: productBuildFromEvidence(references, session, sha256) };
   }
   const references = manifest.references.map((receipt) => update(receipt));
-  return { ...manifest, references, productBuild: productBuildFromEvidence(references, session) };
+  return { ...manifest, references,
+    productBuild: productBuildFromEvidence(references, session, sha256) };
 }
 
 export class PackCreatorService {
@@ -1178,10 +1181,8 @@ export class PackCreatorService {
         if (!hasEvidenceBytes(material, this.sha256)) this.missingEvidence.add(material.receipt.evidenceId);
       }
     }
-    if (this.snapshot.captureSession && this.snapshot.captureSession.frozen &&
-        !captureIdentityGroupsMatch(this.snapshot.captureSession,
-          this.snapshot.selectedEvidence.filter((receipt) => receipt.captureIdentity)
-            .map((receipt) => receipt.groupId ?? receipt.evidenceId), this.sha256)) {
+    if (this.snapshot.captureSession?.frozen &&
+        productBuildFromEvidence(this.candidateCaptures(), this.snapshot.captureSession, this.sha256).status !== "captured") {
       const session = { ...this.snapshot.captureSession, frozen: false, digest: null, changed: true };
       const selectedEvidence = this.snapshot.selectedEvidence.map((receipt) => {
         const { captureIdentity: _identity, ...rest } = receipt;
@@ -1200,7 +1201,7 @@ export class PackCreatorService {
       }
     } else if (this.snapshot.captureSession && initialDraftPackage) {
       const manifest = initialDraftPackage.manifest;
-      const productBuild = productBuildFromEvidence(manifest.references, this.snapshot.captureSession);
+      const productBuild = productBuildFromEvidence(manifest.references, this.snapshot.captureSession, this.sha256);
       if (JSON.stringify(productBuild) !== JSON.stringify(manifest.productBuild)) {
         this.draftPackage = finishDraftPackage({ ...manifest, productBuild }, initialDraftPackage.files, this.sha256);
       }
@@ -1278,39 +1279,41 @@ export class PackCreatorService {
     return session;
   }
 
+  private candidateCaptures(): PackEvidenceReceiptV1[] {
+    const ids = new Set(this.snapshot.candidate?.output.selectedEvidenceIds);
+    return this.snapshot.selectedEvidence.filter((item) => ids.has(item.evidenceId) && isProductCapture(item));
+  }
+
   private freezeCaptureIdentity(): void {
     const session = this.snapshot.captureSession;
     if (!session) return;
-    if (session.frozen) {
-      const groups = this.snapshot.selectedEvidence.filter((receipt) => receipt.captureIdentity)
-        .map((receipt) => receipt.groupId ?? receipt.evidenceId);
-      if (captureIdentityGroupsMatch(session, groups, this.sha256)) return;
-      this.setSnapshot({ ...this.snapshot, captureSession: { ...session, frozen: false, digest: null, changed: true },
-        consumerCheck: null, fidelity: [], patternFidelity: [] });
-    }
-    const digest = captureIdentityDigest(session, this.sha256);
-    const frozen = { ...session, frozen: true, digest, changed: false };
-    const selected = this.snapshot.selectedEvidence;
-    const siteBuilds = selected.filter((receipt) =>
-      ["screenshot", "dom", "styles"].includes(receipt.representation) &&
-      receipt.productBuild !== "Product build not recorded.");
+    const captures = this.candidateCaptures();
+    const origin = captures[0] && publicReceiptOrigin(captures[0]);
+    const selection = origin && captures.every((item) =>
+      item.productBuild === "Product build not recorded." && publicReceiptOrigin(item) === origin)
+      ? captureIdentitySelection({ ...session, origin }, reviewedCaptureGroupIds(captures))
+      : null;
+    const digest = selection && captureIdentityDigest(selection, this.sha256);
+    if (session.digest === digest && session.frozen === Boolean(digest)) return;
+    const frozen = { ...session, origin: selection?.origin ?? session.origin, frozen: Boolean(digest), digest, changed: !digest };
+    const boundIds = new Set(captures.map((receipt) => receipt.evidenceId));
     const bind = <T extends CaptureReference>(receipt: T): T => {
-      const groupId = receipt.groupId ?? receipt.evidenceId;
-      if (!digest || siteBuilds.length || !activeCaptureTuples(session).some((tuple) => tuple.groupId === groupId) ||
-          !["screenshot", "dom", "styles"].includes(receipt.representation)) return receipt;
-      const identity = { sessionId: session.sessionId, digest };
-      const prepared = this.evidenceMaterials.get(receipt.evidenceId);
-      const next = { ...receipt, captureIdentity: identity };
-      if (prepared) this.evidenceMaterials.set(receipt.evidenceId, { ...prepared, receipt: { ...prepared.receipt, captureIdentity: identity } });
+      const next = { ...receipt };
+      if (digest && boundIds.has(receipt.evidenceId)) next.captureIdentity = { sessionId: session.sessionId, digest };
+      else delete next.captureIdentity;
       return next;
     };
-    const selectedEvidence = selected.map(bind);
+    for (const item of this.evidenceMaterials.values()) item.receipt = bind(item.receipt);
+    const selectedEvidence = this.snapshot.selectedEvidence.map(bind);
     if (this.draftPackage) {
       const manifest = this.draftPackage.manifest;
-      this.draftPackage = finishDraftPackage(updateCaptureReferences(manifest, bind, frozen), this.draftPackage.files, this.sha256);
+      this.draftPackage = finishDraftPackage(
+        updateCaptureReferences(manifest, bind, frozen, this.sha256), this.draftPackage.files, this.sha256,
+      );
     }
     this.workspaceSaved = false;
-    this.setSnapshot({ ...this.snapshot, captureSession: frozen, selectedEvidence });
+    this.setSnapshot({ ...this.snapshot, captureSession: frozen, selectedEvidence,
+      ...(session.frozen ? { build: null, consumerCheck: null, fidelity: [], patternFidelity: [] } : {}) });
   }
 
   onSnapshot(listener: (snapshot: PackWorkspaceSnapshotV1) => void): () => void {
@@ -2109,21 +2112,16 @@ export class PackCreatorService {
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before selecting evidence.");
     }
-    const receipts = receiptsValue.map((receipt) => packEvidenceReceiptSchemaV1.parse(receipt));
     const session = this.snapshot.captureSession;
-    const hasSiteBuild = receipts.some((receipt) =>
-      ["screenshot", "dom", "styles"].includes(receipt.representation) &&
-      receipt.productBuild !== "Product build not recorded.");
-    if (session?.frozen && session.digest && !hasSiteBuild) {
-      for (const [index, receipt] of receipts.entries()) {
-        const groupId = receipt.groupId ?? receipt.evidenceId;
-        if (!activeCaptureTuples(session).some((tuple) => tuple.groupId === groupId) ||
-            !["screenshot", "dom", "styles"].includes(receipt.representation)) continue;
-        receipts[index] = { ...receipt, captureIdentity: { sessionId: session.sessionId, digest: session.digest } };
-        const prepared = this.evidenceMaterials.get(receipt.evidenceId);
-        if (prepared) this.evidenceMaterials.set(receipt.evidenceId, { ...prepared, receipt: receipts[index]! });
+    const receipts = receiptsValue.map((value) => {
+      const receipt = packEvidenceReceiptSchemaV1.parse(value);
+      const previous = this.snapshot.selectedEvidence.find((item) => item.evidenceId === receipt.evidenceId);
+      delete receipt.captureIdentity;
+      if (session?.frozen && previous?.captureIdentity && same(receipt, { ...previous, captureIdentity: undefined })) {
+        receipt.captureIdentity = previous.captureIdentity;
       }
-    }
+      return receipt;
+    });
     const ids = receipts.map((receipt) => receipt.evidenceId);
     if (new Set(ids).size !== ids.length ||
         receipts.some((receipt) => !this.snapshot.brief.sourceIds.includes(receipt.sourceId))) {
@@ -2173,7 +2171,9 @@ export class PackCreatorService {
           ? { ...receipt, ...(selected.captureIdentity ? { captureIdentity: selected.captureIdentity } : {}) }
           : { ...receipt, ...selected, schemaVersion: 1 } as T;
       };
-      this.draftPackage = finishDraftPackage(updateCaptureReferences(manifest, update, session), this.draftPackage.files, this.sha256);
+      this.draftPackage = finishDraftPackage(
+        updateCaptureReferences(manifest, update, session, this.sha256), this.draftPackage.files, this.sha256,
+      );
     }
     this.setSnapshot({
       ...this.snapshot,
@@ -2197,8 +2197,13 @@ export class PackCreatorService {
   reconcileCaptureLinks(): boolean {
     const candidate = this.snapshot.candidate;
     if (!candidate || candidate.output.findings.some((item) => item.severity === "error" && item.code !== "required-evidence")) return false;
+    const failed = incompleteCaptureIds(this.snapshot);
+    const selected = new Set(candidate.output.selectedEvidenceIds);
     const missing = this.snapshot.selectedEvidence.some((receipt) => {
+      if (failed.has(receipt.evidenceId)) return selected.has(receipt.evidenceId);
       if (receipt.representation !== "screenshot") return false;
+      if (selected.has(receipt.evidenceId) && receipt.provenance?.kind === "public-web" &&
+          componentCaptureGroup(this.snapshot.selectedEvidence, receipt)?.some((item) => !selected.has(item.evidenceId))) return true;
       const link = componentCaptureLink(this.snapshot, receipt.evidenceId);
       return link && link.receipts.some((item) => !link.component.evidenceIds.includes(item.evidenceId));
     });
@@ -2252,24 +2257,24 @@ export class PackCreatorService {
           };
         })()
       : value;
-    const rejectedEvidenceIds = new Set([
+    const excludedEvidenceIds = new Set([
+      ...incompleteCaptureIds(this.snapshot),
       ...this.snapshot.selectedEvidence.filter((item) => item.review === "rejected").map((item) => item.evidenceId),
       ...[...this.evidenceMaterials.values()].filter((item) => item.receipt.review === "rejected")
         .map((item) => item.receipt.evidenceId),
     ]);
     const parsed = packCandidateOutputSchemaV1.safeParse(candidateInput);
-    let output = validatePackCandidateOutput(parsed.success
-      ? stripEvidenceFromCandidateOutput(parsed.data, rejectedEvidenceIds)
+    const cleanedOutput = validatePackCandidateOutput(parsed.success
+      ? stripEvidenceFromCandidateOutput(parsed.data, excludedEvidenceIds)
       : candidateInput, {
       evidenceIds: availableEvidence,
       assetIds: availableAssets,
     });
-    const cleanedOutput = stripEvidenceFromCandidateOutput(output, rejectedEvidenceIds);
     const selectedReceipts = this.snapshot.selectedEvidence;
     const linkedComponents = cleanedOutput.components.map((component) => {
       const exact = selectedReceipts.flatMap((receipt) => {
-        if (receipt.representation !== "screenshot") return [];
-        const link = componentCaptureLink({ selectedEvidence: this.snapshot.selectedEvidence, candidate: { output: cleanedOutput } },
+        if (receipt.representation !== "screenshot" || excludedEvidenceIds.has(receipt.evidenceId)) return [];
+        const link = componentCaptureLink({ selectedEvidence: selectedReceipts, brief: this.snapshot.brief, candidate: { output: cleanedOutput } },
           receipt.evidenceId);
         return link?.component.componentId === component.componentId
           ? link.receipts.map((item) => item.evidenceId) : [];
@@ -2279,6 +2284,11 @@ export class PackCreatorService {
         : component;
     });
     const linkedEvidenceIds = new Set(linkedComponents.flatMap((component) => component.evidenceIds));
+    for (const shot of selectedReceipts) {
+      if (shot.representation !== "screenshot" || shot.provenance?.kind !== "public-web" ||
+          !cleanedOutput.selectedEvidenceIds.includes(shot.evidenceId)) continue;
+      for (const item of componentCaptureGroup(selectedReceipts, shot) ?? []) linkedEvidenceIds.add(item.evidenceId);
+    }
     const linkedAssetIds = new Set([
       ...cleanedOutput.selectedAssetIds,
       ...linkedComponents.flatMap((component) => component.assetIds.filter((id) => availableAssetSet.has(id))),
@@ -2291,7 +2301,7 @@ export class PackCreatorService {
         linkedEvidenceIds.add(item.receipt.evidenceId);
       }
     }
-    output = validatePackCandidateOutput({
+    const output = validatePackCandidateOutput({
       ...cleanedOutput,
       files: redactCandidateDesignFiles(cleanedOutput.files),
       components: linkedComponents,

@@ -124,9 +124,16 @@ observation and one product build identity. The
 [Pack format](../../specs/product-pack-format.md#component-pack-format-3-evidence--proposed)
 stores sanitized metadata. The capture payloads stay local. Use the
 [product build identity rule](../../specs/product-packs.md#product-build-identity--proposed)
-for a site ID or a session fingerprint. The fingerprint includes the observed
-document, script, and stylesheet response hashes. Main keeps the session with
-the draft and freezes its inventory before validation. A new capture
+for a site ID or a session fingerprint. Requiring identical file lists would
+reject pages that load scripts on demand. Instead, freeze the reviewed groups
+the candidate uses. Include each group's actual document, script, and
+stylesheet hashes. Reject conflicting bytes for a shared URL and missing
+required responses. This identifies the observed selection, not files the
+browser never loaded.
+
+Keep earlier attempts in the local draft so recovery does not require the
+author to delete evidence. Use the recorded target and state to find a
+replacement. Require its own review and comparison. A new capture
 invalidates the frozen fingerprint and its bound results. Do not treat a page
 hash as a release ID.
 

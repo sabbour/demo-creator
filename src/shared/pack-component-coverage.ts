@@ -1,10 +1,12 @@
 import { z } from "zod";
+import { captureIdentityTupleReason } from "./pack-capture-identity.js";
 import { packCoveragePageTypes, packCoverageStates, type PackWorkspaceSnapshotV1 } from "./pack-creator.js";
 import {
   packComponentBuildingBlockTaxonomy,
   type PackComponentBuildingBlockId,
 } from "./pack-usability.js";
-import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema, type PackEvidenceReceiptV1 } from "./packs.js";
+import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema,
+  type PackEvidenceReceiptV1, type PackFormat3Reference } from "./packs.js";
 
 export const packDesignCategories = {
   "color-neutrals": "Neutral colors",
@@ -132,9 +134,9 @@ export function isComponentFidelityEvidence(
     matchesComponentRegion(receipt, item, profile);
 }
 
-export function componentCaptureGroup(
-  receipts: readonly PackEvidenceReceiptV1[], screenshot: PackEvidenceReceiptV1,
-): PackEvidenceReceiptV1[] | null {
+export function componentCaptureGroup<T extends PackFormat3Reference>(
+  receipts: readonly T[], screenshot: T,
+): T[] | null {
   if (screenshot.representation !== "screenshot" || screenshot.review !== "reviewed" ||
       !screenshot.groupId || screenshot.groupId !== screenshot.evidenceId) return null;
   const group = receipts.filter((item) => item.groupId === screenshot.groupId);
@@ -144,10 +146,11 @@ export function componentCaptureGroup(
   if (dom.length !== 1 || styles.length !== 1) return null;
   const context = screenshot.provenance && screenshot.provenance.kind !== "accepted-pack"
     ? screenshot.provenance.captureContext : undefined;
-  const matching = (item: PackEvidenceReceiptV1) => {
+  const matching = (item: T) => {
     const other = item.provenance && item.provenance.kind !== "accepted-pack"
       ? item.provenance.captureContext : undefined;
-    return item.review === "reviewed" && item.sourceId === screenshot.sourceId &&
+    return item.review === "reviewed" && item.provenance?.kind === screenshot.provenance?.kind &&
+      item.sourceId === screenshot.sourceId &&
       item.sourceRevision === screenshot.sourceRevision && item.captureRevision === screenshot.captureRevision &&
       item.capturedAt === screenshot.capturedAt && item.locator.kind === screenshot.locator.kind &&
       item.locator.value === screenshot.locator.value && item.productBuild === screenshot.productBuild &&
@@ -165,8 +168,35 @@ export function componentCaptureGroup(
   return matching(dom[0]!) && matching(styles[0]!) ? [screenshot, dom[0]!, styles[0]!] : null;
 }
 
+export function reviewedCaptureGroupIds(captures: readonly PackFormat3Reference[]): string[] {
+  const screenshots = captures.filter((item) => item.representation === "screenshot");
+  if (captures.length !== screenshots.length * 3 ||
+      screenshots.some((item) => !componentCaptureGroup(captures, item))) return [];
+  return screenshots.map((item) => item.evidenceId);
+}
+
+export function incompleteCaptureIds({ captureSession, selectedEvidence }: PackWorkspaceSnapshotV1): Set<string> {
+  const failed = new Set<string>();
+  for (const tuple of captureSession?.tuples ?? []) {
+    const group = selectedEvidence.filter((item) => (item.groupId ?? item.evidenceId) === tuple.groupId);
+    if (tuple.obsolete || !group.some((item) => item.representation === "dom") ||
+        !group.some((item) => item.representation === "styles") ||
+        (captureIdentityTupleReason(tuple) && group.some((item) => item.productBuild === "Product build not recorded."))) {
+      for (const item of group) failed.add(item.evidenceId);
+    }
+  }
+  return failed;
+}
+
+function matchesCaptureSurface(
+  targets: string[], surfaceId: string, brief?: PackWorkspaceSnapshotV1["brief"],
+): boolean {
+  return targets.includes(surfaceId) || !brief?.surfaces.some((surface) => targets.includes(surface.surfaceId));
+}
+
 export function componentCaptureLink(
   snapshot: { selectedEvidence: readonly PackEvidenceReceiptV1[];
+    brief?: PackWorkspaceSnapshotV1["brief"];
     candidate?: { output: NonNullable<PackWorkspaceSnapshotV1["candidate"]>["output"] } | null },
   evidenceId: string,
 ): { component: NonNullable<PackWorkspaceSnapshotV1["candidate"]>["output"]["components"][number]; receipts: PackEvidenceReceiptV1[] } | null {
@@ -178,6 +208,8 @@ export function componentCaptureLink(
   const capture = screenshot.provenance && screenshot.provenance.kind !== "accepted-pack"
     ? screenshot.provenance.captureContext : undefined;
   if (!capture?.targetId) return null;
+  if (snapshot.brief && (capture.referenceId !== screenshot.sourceId ||
+      !snapshot.brief.surfaces.some((surface) => surface.surfaceId === capture.surfaceId))) return null;
   const stateId = capture.stateId ?? "default";
   if (!screenshot.groupId) {
     const component = output.components.find((item) => item.componentId === capture.targetId &&
@@ -186,6 +218,7 @@ export function componentCaptureLink(
   }
   const matches = output.components.filter((component) =>
     capture.targetId === component.componentId &&
+    matchesCaptureSurface(component.targets, capture.surfaceId, snapshot.brief) &&
     component.supportedStates.some((state) => state.stateId === stateId) &&
     isComponentFidelityEvidence(screenshot, {
       componentId: component.componentId, profileId: capture.profileId, stateId,
@@ -292,6 +325,7 @@ export function captureReviewBlocker(snapshot: PackWorkspaceSnapshotV1): string 
 }
 
 export function requiredCaptureReviewEvidenceIds(snapshot: PackWorkspaceSnapshotV1): string[] {
+  const failed = incompleteCaptureIds(snapshot);
   const plan = snapshot.coveragePlan;
   const output = snapshot.candidate?.output;
   const patterns = packPatternsSchemaV1.safeParse(
@@ -331,7 +365,7 @@ export function requiredCaptureReviewEvidenceIds(snapshot: PackWorkspaceSnapshot
     .filter((item) => item.review === "pending" && (item.representation === "dom" || item.representation === "styles"))
     .map((item) => item.groupId));
   return snapshot.selectedEvidence.filter((item) => {
-    if (item.representation !== "screenshot" || item.review === "rejected") return false;
+    if (item.representation !== "screenshot" || item.review === "rejected" || failed.has(item.evidenceId)) return false;
     const pending = item.review === "pending" ||
       pendingGroups.has(item.groupId ?? item.evidenceId);
     if (!pending) return false;
@@ -384,6 +418,35 @@ function matchingDurableCapture(
 }
 
 export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
+  const failed = incompleteCaptureIds(snapshot);
+  const attempts = snapshot.selectedEvidence.filter((item) => failed.has(item.evidenceId) &&
+    item.representation === "screenshot" && item.review !== "rejected");
+  if (failed.size) snapshot = { ...snapshot, selectedEvidence: snapshot.selectedEvidence.filter((item) => !failed.has(item.evidenceId)) };
+  function retryAction(targets: string[], state?: string, profile?: string) {
+    for (const item of attempts) {
+      const context = item.provenance?.kind === "public-web" && item.provenance.captureContext;
+      if (!context || !context.targetId || !targets.includes(context.targetId) || !item.captureGeometry ||
+          (state && state !== (context.stateId ?? "default")) || (profile && profile !== context.profileId) ||
+          context.referenceId !== item.sourceId || !snapshot.brief.sourceIds.includes(context.referenceId) ||
+          !snapshot.brief.surfaces.some((surface) => surface.surfaceId === context.surfaceId)) continue;
+      const current = snapshot.brief.requestedCompatibility.renderProfiles.find((entry) => entry.profileId === context.profileId);
+      if (!current) continue;
+      const component = components.get(context.targetId);
+      if (component && !matchesCaptureSurface(component.targets, context.surfaceId, snapshot.brief)) continue;
+      if (component && !matchesComponentRegion(item, {
+        componentId: component.componentId, stateId: context.stateId ?? "default", profileId: context.profileId,
+      }, current)) continue;
+      const tuple = snapshot.captureSession?.tuples.find((entry) => entry.groupId === item.groupId);
+      const reason = tuple && captureIdentityTupleReason(tuple);
+      const when = reason === "resource-body-missing" || reason === "document-body-missing"
+        ? "after a new approved page load" : "after the page is ready";
+      return `Use pack_capture_evidence once ${when} with referenceId ${context.referenceId}, ` +
+        `surfaceId ${context.surfaceId}, targetId ${context.targetId}, stateId ${context.stateId ?? "default"}, ` +
+        `profileId ${context.profileId}. ` + (!isFullViewportCapture(item.captureGeometry)
+          ? "Use a current region selector from browser_snapshot." : "Capture the full viewport.");
+    }
+    return undefined;
+  }
   const plan = snapshot.coveragePlan;
   const output = snapshot.candidate?.output;
   const file = (path: string) => readJson(output?.files.find((item) => item.path === path)?.content);
@@ -637,7 +700,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
           fidelityMissing.push(`${component.name}: add a current comparison for the ${stateLabel(stateId)} state.`);
           if (!component.evidenceIds.some((evidenceId) =>
             isComponentFidelityEvidence(screenshot(evidenceId, profileId, stateId), item, profile))) {
-            componentCaptureActions.set(fidelityMissing.length - 1, componentFidelityCaptureAction(item));
+            componentCaptureActions.set(fidelityMissing.length - 1,
+              retryAction([id], stateId, profileId) ?? componentFidelityCaptureAction(item));
           }
         } else {
           componentCount++;
@@ -739,7 +803,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       gap: item.gap,
       suggestedNextAction: hasDurableTarget
         ? "Review and link the existing capture before capturing again."
-        : "Add the missing page examples or record reviewed absence evidence.",
+        : retryAction(patternIds) ?? "Add the missing page examples or record reviewed absence evidence.",
     };
   });
   const plannedPageChecks = pageChecks.filter((item) =>
@@ -773,10 +837,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         gap: item.gap,
         suggestedNextAction: hasDurableTarget
           ? "Review and link the existing component capture before capturing again."
-          : stateId && firstProfile ? componentFidelityCaptureAction({
+          : retryAction([item.componentId], stateId) ?? (stateId && firstProfile ? componentFidelityCaptureAction({
             componentId: item.componentId, stateId, profileId: firstProfile.profileId,
           })
-            : "Complete the component state matrix and save its evidence.",
+            : "Complete the component state matrix and save its evidence."),
       };
     }),
   ];

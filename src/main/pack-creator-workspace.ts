@@ -13,6 +13,7 @@ import {
   type PackCaptureResponseBindingResult,
   type PackCaptureResponseRead,
   captureIdentityReasonMessage,
+  captureIdentityTupleReason,
 } from "../shared/pack-capture-identity.js";
 import {
   packDependencySearchRequestSchemaV1,
@@ -499,14 +500,7 @@ const pairedCaptureSizeGap = "The page structure and styles reached their size l
 function captureRead(value: PackCaptureResponseBindingResult | null | undefined): PackCaptureResponseRead {
   if (!value) return { tuple: null, reason: "observation-unavailable" };
   if ("tuple" in value) return value;
-  return {
-    tuple: value,
-    reason: value.reason ?? (!value.documentHash
-      ? "document-body-missing"
-      : value.missingResources
-        ? "resource-body-missing"
-        : null),
-  };
+  return { tuple: value, reason: captureIdentityTupleReason(value) };
 }
 
 function captureBuildGap(value: PackCaptureResponseBindingResult | null | undefined): string | null {
@@ -1331,6 +1325,8 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
       components: output?.components ?? [],
       dependencies: output?.dependencies ?? [],
       milestones,
+      // A new gap gets a continuation. Repeating the same failed capture is not progress.
+      captureGaps: snapshot.captureSession ? coverage.gaps.map((gap) => gap.suggestedNextAction) : [],
       states: coverage.states.count,
       design: coverage.design.map((item) => item.count),
       fidelity: (snapshot.fidelity ?? []).map((item) =>
@@ -5537,7 +5533,7 @@ export class PackCreatorWorkspaceService {
       description: "Capture masked browser evidence for one Component Pack surface and profile. " +
         "Use a real listed surface ID as surfaceId; pass a planned page-pattern or component ID as targetId. " +
         "The host reads bounded page structure and styles. Pass a selector or current elementId to capture a smaller region. " +
-        "Report any captureGap before continuing.",
+        "For a captureGap, follow nextStep and the Coverage checklist.",
       parameters: {
         type: "object",
         properties: {
