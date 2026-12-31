@@ -1,9 +1,9 @@
 # Demo Creator
 
-Demo Creator is a Windows desktop workspace for screen-first Product Pack and
-demo authoring. The intended Pack workflow starts with one representative
-working screen, then uses Pack Chat to capture, inspect, refine, and validate
-the Pack before exact-version acceptance.
+Demo Creator is a Windows desktop app for creating product demos on Windows.
+Capture website screens, add them to a storyboard, play the demo, and export a
+video. A Pack is a reusable set of product screens and interactions. Start with
+one screen and build the Pack from there.
 
 ## Start
 
@@ -16,22 +16,20 @@ the Pack before exact-version acceptance.
 
 ## Status
 
-The current M1 and bounded M1b implementation provides local projects,
-references, editions, planned stories, consented chat editing, and persistent
-canvases. The wider screen-first Pack workflow, narrated playback, hosted
-deployment, films, and presenter assets remain proposals. M1 and M1b do not
-include playback or later pipeline stages.
+You can capture a screen, build and reuse a Pack, arrange a storyboard, play
+it, and export it as a video. Add Azure Speech narration in
+**Settings > Narration**. Hosted deployment is planned.
 
 ## Pack examples
 
 The accepted Azure Icons Pack keeps the icon filter and grid in view.
 
-![Azure Icons Pack](docs/images/icon-pack.png)
+![Azure Icons Pack showing the icon filter and grid](docs/images/icon-pack.png)
 
 The Equipment Inventory Component Pack shows reviewed captures and the next
 acceptance step.
 
-![Equipment Inventory Component Pack](docs/images/component-pack.png)
+![Equipment Inventory Component Pack showing reviewed captures and the next acceptance step](docs/images/component-pack.png)
 
 ## Documentation map
 
