@@ -276,6 +276,12 @@ Browse/Save, **Use automatic detection**, and **Check again** after a separate
 installation without restarting or typing a path. Mizan's screenshots are UX
 input, not inspected source or a code-reuse commitment.
 
+The Settings screen shows the install command
+`winget install --id Gyan.FFmpeg -e --source winget` beside the setup actions.
+The author runs it separately in PowerShell, then chooses **Check again**.
+The screen also offers automatic discovery and a labelled manual path with
+**Save**. It does not start an installation or download itself.
+
 Current Demo Creator already has a bounded local-tool service:
 `src\main\video-tools-store.ts` owns `detect`, `select`, `status` and
 `requireReady`. It detects process PATH and Gyan WinGet package candidates,

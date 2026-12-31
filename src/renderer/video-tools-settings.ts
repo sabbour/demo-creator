@@ -11,7 +11,7 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
   host.setAttribute("aria-label", "Video tools settings");
   let state: VideoToolsStatus = {
     state: "not-set-up", mode: null, configuredPath: null, discoveredPath: null, generation: 0,
-    reason: "Not checked.", files: [], candidates: [], issues: [], attemptPath: null
+    reason: "No selection.", files: [], candidates: [], issues: [], attemptPath: null
   };
   let draft = "", busy = false;
   let actionFocusId: string | null = null;
@@ -24,7 +24,7 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
     busy = true; render();
     try { await handler(); }
     catch {
-      state = { ...state, state: "failed", reason: "Video tools could not be checked. Try again or browse for a file." };
+      state = { ...state, state: "failed", reason: "Video tools failed. Try again or browse for a file." };
     } finally { busy = false; render(); actionFocusId = null; }
   }
   function render(): void {
@@ -33,13 +33,15 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
     host.setAttribute("aria-busy", String(busy));
     const section = settingsSection(
       "FFmpeg setup",
-      "App-wide. The selected FFmpeg path saves automatically and is checked when this section opens."
+      "App-wide. Find FFmpeg and FFprobe, install them separately if needed, then choose the pair to use."
     );
     const statusMessage = busy || state.state === "checking" ? "Checking…"
       : state.state === "ready" ? "Ready."
       : state.state === "failed" ? "Could not verify video tools."
       : state.state === "choice-needed" ? "Choose a video tools folder."
       : state.state === "incomplete-discovery" ? "Search incomplete. Browse for FFmpeg."
+      : state.state === "needs-check" ? "Needs check."
+      : state.state === "not-found" ? "Not found."
       : "Not set up.";
     const status = text("p", statusMessage);
     status.id = "video-tools-status";
@@ -48,9 +50,20 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
     status.setAttribute("aria-live", state.state === "failed" ? "assertive" : "polite");
     const pathRow = settingsRow("FFmpeg executable");
     pathRow.copy.append(status);
-    const wrapper = fluentInput({ value: draft, readOnly: true, disabled: busy, id: "video-tools-path",
+    const wrapper = fluentInput({ value: draft, disabled: busy, id: "video-tools-path",
       "aria-describedby": "video-tools-path-help", autoComplete: "off", spellCheck: false });
+    const field = wrapper.querySelector("input");
+    field?.addEventListener("input", () => {
+      draft = field.value;
+      const save = document.getElementById("video-tools-save") as HTMLButtonElement | null;
+      if (save) save.disabled = busy || !draft.trim() || draft === state.configuredPath;
+    });
     pathRow.controls.append(fluentField("FFmpeg executable path", wrapper));
+    if (state.state !== "failed" && (state.state === "not-found" || state.state === "incomplete-discovery" || state.state === "needs-check")) {
+      const reason = text("p", state.reason);
+      reason.id = "video-tools-reason";
+      pathRow.copy.append(reason);
+    }
     if (state.state === "failed" && state.reason) {
       const reason = text("p", state.reason);
       reason.id = "video-tools-reason";
@@ -80,14 +93,24 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
       action("Find automatically", async () => {
         state = await api.useAutomaticVideoTools({});
         if (state.configuredPath) draft = state.configuredPath;
-      }, "video-tools-automatic")
+      }, "video-tools-automatic"),
+      action("Check again", async () => {
+        state = await api.recheckVideoTools();
+        if (state.configuredPath) draft = state.configuredPath;
+      }, "video-tools-recheck")
     );
+    const save = action("Save", async () => {
+      state = await api.selectVideoTools(draft);
+      if (state.attemptPath || state.configuredPath) draft = state.attemptPath ?? state.configuredPath!;
+    }, "video-tools-save");
+    save.disabled = busy || !draft.trim() || draft === state.configuredPath;
+    actions.append(save);
     if (state.configuredPath) {
       actions.append(action("Clear", async () => {
         state = await api.selectVideoTools(""); draft = "";
       }, "video-tools-clear"));
     }
-    const actionRow = settingsRow("Setup actions", "Choose a folder or search for FFmpeg.");
+    const actionRow = settingsRow("Setup actions", "Browse for FFmpeg, enter its full path and Save, or find an installed pair automatically.");
     actionRow.controls.append(actions);
     section.append(actionRow.element);
     const hint = text("p", "Needs ffmpeg.exe and ffprobe.exe in the same folder.");
@@ -107,6 +130,12 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
     help.className = "video-tools-help";
     help.append(hint, guide);
     pathRow.copy.append(help);
+    const installation = settingsRow("Install separately", "Run this command in PowerShell, then choose Check again. It installs both tools without restarting Demo Creator.");
+    const command = document.createElement("code");
+    command.id = "video-tools-install-command";
+    command.textContent = "winget install --id Gyan.FFmpeg -e --source winget";
+    installation.controls.append(command);
+    section.append(installation.element);
     const candidateGeneration = state.generation;
     for (const candidate of state.candidates) {
       const location = text("p", candidate.discoveredPath === candidate.configuredPath

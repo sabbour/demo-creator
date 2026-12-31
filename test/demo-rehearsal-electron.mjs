@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
@@ -149,7 +149,8 @@ try {
     const output = process.env.DEMO_VIDEO_PACKAGED_PROOF;
     await mkdir(path.dirname(output), { recursive: true });
     await rm(output, { force: true });
-    const executable = process.env.DEMO_VIDEO_FFMPEG ?? "C:\\Users\\asabbour\\AppData\\Local\\Microsoft\\WinGet\\Links\\ffmpeg.exe";
+    const alias = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "Microsoft", "WinGet", "Links", "ffmpeg.exe");
+    const executable = process.env.DEMO_VIDEO_FFMPEG ?? await realpath(alias);
     await page.evaluate(async (file) => {
       const status = await window.demoCreator.selectVideoTools(file);
       if (status.state !== "ready") throw new Error(status.reason);

@@ -933,9 +933,7 @@ registerPrototypeIpc(
   (event) => requireTrustedAppWindow(event),
   prototypeWorkspace,
 );
-const demoVideoSpeech = { getStatus: async () => ({ ready: false as const, reason: "Narration is not configured. Use silent export or configure Settings > Narration." }),
-  synthesize: async () => { throw new Error("Narration is not configured."); } };
-const demoVideoExport = new DemoVideoExport(projectStore, prototypeWorkspace, videoTools, demoVideoSpeech);
+const demoVideoExport = new DemoVideoExport(projectStore, prototypeWorkspace, videoTools, speechService);
 registerDemoVideoIpc(ipcMain, requireTrustedAppWindow, demoVideoExport);
 if (app.isPackaged) {
   // The MXC SDK looks for its native library under app.asar. Windows can load it only from app.asar.unpacked.

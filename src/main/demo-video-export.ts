@@ -9,15 +9,14 @@ import type { IpcMain } from "electron";
 import type { ProjectStore } from "./project-store.js";
 import type { PrototypeWorkspace } from "./prototype-workspace.js";
 import type { VideoToolsStore } from "./video-tools-store.js";
+import type { SpeechClip, SpeechService, SpeechStatus } from "./speech-service.js";
 import { prototypeStageUrl, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import type { DemoApplied } from "../shared/demo-actions.js";
 import { validateVideoChoices, videoPreflight } from "../renderer/demo-video-export.js";
 import { demoVideoChannels, demoVideoCueSchema, demoVideoFrameSchema, demoVideoSelectionSchema, demoVideoStageSchema, demoVideoStartSchema,
   type DemoVideoClip, type DemoVideoJob, type DemoVideoSelection, type DemoVideoStart } from "../shared/demo-video-export.js";
 
-export type SpeechStatus = { ready: false; reason: string } | { ready: true; revision: string; resourceId: string; voice: string; region: string };
-export type SpeechClip = { wav: Buffer; durationMs: number; words: readonly { text: string; startMs: number; endMs: number }[] };
-export interface SpeechService { getStatus(): Promise<SpeechStatus>; synthesize(text: string, revision: string, signal: AbortSignal): Promise<SpeechClip> }
+export type { SpeechClip, SpeechService, SpeechStatus } from "./speech-service.js";
 
 type Job = { data: DemoVideoJob; edition: import("../shared/model.js").Edition; applied: DemoApplied; destination: string;
   controller: AbortController; tools?: Awaited<ReturnType<VideoToolsStore["requireReady"]>>; stage?: CaptureStage | undefined;
