@@ -9,6 +9,10 @@ import type {
   DirectorDecisionState,
 } from "../shared/director-decisions.js";
 import {
+  captureIdentityGap,
+  type PackCaptureTuple,
+} from "../shared/pack-capture-identity.js";
+import {
   packDependencySearchRequestSchemaV1,
 } from "../shared/pack-dependency.js";
 import {
@@ -477,6 +481,16 @@ interface ActivePackChoiceRequest {
 const sha256: PackSha256V1 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
 const maxPendingBrowserCaptureBytes = 32 * 1024 * 1024;
+const pairedCaptureSizeGap = "The page structure and styles reached their size limit. Select a smaller region and capture again.";
+
+function captureBuildGap(tuple: PackCaptureTuple | null | undefined): string | null {
+  if (!tuple?.documentHash) {
+    return "Build evidence is missing. Keep sharing on, open the target from another page using the address bar, then capture again.";
+  }
+  return tuple.missingResources
+    ? "A script or stylesheet response is missing. Resolve the page load error before capturing again."
+    : captureIdentityGap({ origin: new URL(tuple.documentUrl).origin, tuples: [tuple] });
+}
 const queuedIconDownloadNextStep =
   "Do not call any more tools. Return your final answer now. Demo Creator downloads and builds the icons after your response.";
 const queuedIconDownloadToolError =
@@ -1515,10 +1529,11 @@ export interface PackCreatorWorkspaceOptions {
     window: ReferenceBrowserWindow,
     target: { selector?: string; elementId?: string; frame?: string },
     operation: () => Promise<T>,
+    readTimeoutMs?: number,
   ): Promise<{ capture: T; structure: PairedComponentStructure }>;
   readSiteBuildId?(window: ReferenceBrowserWindow): Promise<string | null>;
-  captureResponseIdentity?(window: ReferenceBrowserWindow, groupId: string, url: string):
-    Promise<import("../shared/pack-capture-identity.js").PackCaptureTuple | null>;
+  bindCaptureResponseIdentity?(window: ReferenceBrowserWindow, browserId: string):
+    ((groupId: string, url: string) => Promise<PackCaptureTuple | null>) | null;
   /** Captures the isolated preview at a source capture's CSS viewport. */
   capturePreviewAt?(
     window: ReferenceBrowserWindow,
@@ -1621,7 +1636,7 @@ export interface PackCreatorWorkspaceOptions {
     toolCallId: string,
     executionContext: ChatToolExecutionContext,
   ): void;
-  onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
+  onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1, rolledBackWorkspaceId?: string): void;
   isDirectorPackBusy?(workspaceId: string): boolean;
   forgetPackSiteApprovals?(scopeKey: string): Promise<void>;
   countPackProjectUses?(packId: string): number;
@@ -2989,12 +3004,16 @@ export class PackCreatorWorkspaceService {
     this.persistedPackIntakeRevisions.delete(window);
   }
 
-  private setPackIntake(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void {
+  private setPackIntake(
+    window: ReferenceBrowserWindow,
+    state: PackIntakeStateV1,
+    rolledBackWorkspaceId?: string,
+  ): void {
     this.packIntakes.set(window, state);
     if (!this.options.browserOwners.getBinding(window)) {
       this.options.browserOwners.bindIntake(window, state.intakeId, state.revision);
     }
-    this.options.onIntakeSnapshot?.(window, structuredClone(state));
+    this.options.onIntakeSnapshot?.(window, structuredClone(state), rolledBackWorkspaceId);
   }
 
   private packIntakeReadyForWorkspace(state: PackIntakeStateV1): boolean {
@@ -3685,12 +3704,12 @@ export class PackCreatorWorkspaceService {
         return [new Error(`The Pack intake owner could not be restored: ${copilotErrorMessage(error)}`)];
       }
     }
-    this.setPackIntake(window, structuredClone(state));
     const restoredOwner = this.options.browserOwners.getBrowserBinding(window);
     if (!restoredOwner || !("intakeId" in restoredOwner) ||
         restoredOwner.ownerRequestId !== sourceOwner.ownerRequestId) {
       return [new Error("The Pack intake owner could not be restored. The current owner was preserved.")];
     }
+    this.setPackIntake(window, structuredClone(state), workspaceKind === "icons" ? workspaceId : undefined);
     return [];
   }
 
@@ -5416,7 +5435,8 @@ export class PackCreatorWorkspaceService {
       name: "pack_capture_evidence",
       description: "Capture masked browser evidence for one Component Pack surface and profile. " +
         "Use a real listed surface ID as surfaceId; pass a planned page-pattern or component ID as targetId. " +
-        "Pass selector or a current elementId to pair the image with bounded, redacted structure and measured styles.",
+        "The host reads bounded page structure and styles. Pass a selector or current elementId to capture a smaller region. " +
+        "Report any captureGap before continuing.",
       parameters: {
         type: "object",
         properties: {
@@ -5586,11 +5606,15 @@ export class PackCreatorWorkspaceService {
               assertNotStopped();
               return image;
             };
-            if ((input.selector || input.elementId) && this.options.capturePairedComponentStructure) {
+            if (this.options.capturePairedComponentStructure) {
               const paired = await this.options.capturePairedComponentStructure(
                 window,
-                target,
+                {
+                  ...target,
+                  ...(!input.selector && !input.elementId ? { selector: "body" } : {}),
+                },
                 captureOperation,
+                2_000,
               );
               capture = paired.capture;
               structure = paired.structure;
@@ -5672,7 +5696,14 @@ export class PackCreatorWorkspaceService {
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
             assertNotStopped();
-            const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry, structure);
+            const identityTuple = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityTuple;
+            const paired = structure as PairedComponentStructure | null;
+            const { evidence, hasPairedPayloads } = this.synthesizeDraftEvidence(window, capture, masking, geometry, paired);
+            const captureGap = [
+              paired?.gap ?? (paired && !hasPairedPayloads ? pairedCaptureSizeGap : null),
+              capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity &&
+                !sanitizeSiteBuildId(paired?.siteBuildId) ? captureBuildGap(identityTuple) : null,
+            ].filter(Boolean).join(" ");
             if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
             const missingReadOnlyOpenSignal = Boolean(
               input.selector &&
@@ -5704,6 +5735,7 @@ export class PackCreatorWorkspaceService {
                   evidenceId: evidence.receipt.evidenceId,
                 }),
               } : {}),
+              ...(captureGap ? { captureGap } : {}),
               ...(surfaceId !== input.surfaceId ? { surfaceId } : {}),
               review: evidence.receipt.review,
               ...(masking.autoMask.status === "masked"
@@ -6495,7 +6527,7 @@ export class PackCreatorWorkspaceService {
     masking: CaptureMasking,
     geometry?: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
     structure?: PairedComponentStructure | null,
-  ): PackEvidenceReviewItemV1 {
+  ): { evidence: PackEvidenceReviewItemV1; hasPairedPayloads: boolean } {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
     const evidenceId = `evidence-${capture.captureId.slice("capture-".length)}`;
@@ -6515,7 +6547,7 @@ export class PackCreatorWorkspaceService {
       evidenceId,
       sourceId: capture.referenceId,
       assetId: null,
-      ...(pairedPayloads || this.options.captureResponseIdentity ? { groupId: evidenceId } : {}),
+      ...(pairedPayloads || this.options.bindCaptureResponseIdentity ? { groupId: evidenceId } : {}),
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
       byteCount: bytes.byteLength,
@@ -6578,7 +6610,7 @@ export class PackCreatorWorkspaceService {
         }, workspaceBinding(workspace.service.currentSnapshot()));
       }
     }
-    if (capture.provenance.kind === "public-web" && this.options.captureResponseIdentity) {
+    if (capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity) {
       const tuple = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityTuple ?? null;
       workspace.service.recordCaptureIdentity(evidenceId, tuple, capture.provenance.url);
     }
@@ -6590,7 +6622,7 @@ export class PackCreatorWorkspaceService {
     pending?.capture.bytes.fill(0);
     this.pendingBrowserCaptures.get(window)?.delete(capture.captureId);
     capture.bytes.fill(0);
-    return selected;
+    return { evidence: selected, hasPairedPayloads: Boolean(pairedPayloads) };
   }
 
 
@@ -11225,19 +11257,25 @@ export class PackCreatorWorkspaceService {
       throw new Error("The Pack browser capture source is unavailable.");
     }
 
-    let captured: ReferenceBrowserCapture;
     let structure: PairedComponentStructure | undefined;
+    const takeImage = async () => {
+      const readIdentity = this.options.bindCaptureResponseIdentity?.(window, request.browserId);
+      const captured = await this.options.captureBrowser!(window, request.browserId);
+      return { captured, readIdentity };
+    };
+    let image: Awaited<ReturnType<typeof takeImage>>;
     if (!options?.runOwnedWrite && this.options.capturePairedComponentStructure) {
       const paired = await this.options.capturePairedComponentStructure(
         window,
         { selector: "body" },
-        () => this.options.captureBrowser!(window, request.browserId),
+        takeImage,
       );
-      captured = paired.capture;
+      image = paired.capture;
       structure = paired.structure;
     } else {
-      captured = await this.options.captureBrowser(window, request.browserId);
+      image = await takeImage();
     }
+    const { captured, readIdentity } = image;
     try {
       if (!captured.origin) throw new Error("The Pack browser capture has no source.");
       const current = this.requireWorkspace(window);
@@ -11343,10 +11381,20 @@ export class PackCreatorWorkspaceService {
       };
       const pairedPayloads = this.splitPairedStructurePayloads(structure);
       const siteBuildId = sanitizeSiteBuildId(structure?.siteBuildId);
+      const captureId = `capture-${randomUUID()}`;
+      const groupId = `evidence-${captureId.slice("capture-".length)}`;
+      const identityTuple = captured.origin.kind === "public-web" && readIdentity
+        ? await readIdentity(groupId, captured.origin.url)
+        : null;
+      const captureGap = [
+        structure?.gap ?? (structure && !pairedPayloads ? pairedCaptureSizeGap : null),
+        !options?.runOwnedWrite && captured.origin.kind === "public-web" && !siteBuildId &&
+          this.options.bindCaptureResponseIdentity ? captureBuildGap(identityTuple) : null,
+      ].filter(Boolean).join(" ");
       const capture = packBrowserCapturePreviewSchemaV1.parse({
         schemaVersion: 1,
         binding: effectiveBinding,
-        captureId: `capture-${randomUUID()}`,
+        captureId,
         referenceId: resolvedReferenceId,
         surfaceId: request.surfaceId,
         targetId,
@@ -11363,7 +11411,7 @@ export class PackCreatorWorkspaceService {
           domPreview: pairedPayloads.domText,
           stylesPreview: pairedPayloads.stylesText,
         } : {}),
-        ...(structure?.status === "gap" && structure.gap ? { captureGroupGap: structure.gap } : {}),
+        ...(captureGap ? { captureGroupGap: captureGap } : {}),
       });
       let pending = this.pendingBrowserCaptures.get(window);
       if (!pending) {
@@ -11376,12 +11424,8 @@ export class PackCreatorWorkspaceService {
         capture.bytes.fill(0);
         throw new Error("The Pack workspace has too much unreviewed browser capture data.");
       }
-      const groupId = `evidence-${capture.captureId.slice("capture-".length)}`;
-      const identityTuple = captured.origin.kind === "public-web" && this.options.captureResponseIdentity
-        ? await this.options.captureResponseIdentity(window, groupId, captured.origin.url)
-        : null;
       pending.set(capture.captureId, { binding: effectiveBinding, capture, ...(structure ? { structure } : {}),
-        ...(this.options.captureResponseIdentity ? { identityTuple } : {}) });
+        ...(this.options.bindCaptureResponseIdentity ? { identityTuple } : {}) });
       for (const [priorCaptureId, prior] of pending) {
         if (priorCaptureId !== capture.captureId &&
             prior.binding.workspaceId === effectiveBinding.workspaceId) {
@@ -11460,7 +11504,7 @@ export class PackCreatorWorkspaceService {
       evidenceId,
       sourceId: pending.capture.referenceId,
       assetId: null,
-      ...(pairedPayloads || this.options.captureResponseIdentity ? { groupId: evidenceId } : {}),
+      ...(pairedPayloads || this.options.bindCaptureResponseIdentity ? { groupId: evidenceId } : {}),
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
       byteCount: evidenceBytes.byteLength,
@@ -11520,7 +11564,7 @@ export class PackCreatorWorkspaceService {
     } finally {
       review.redactedBytes?.fill(0);
     }
-    if (provenance.kind === "public-web" && this.options.captureResponseIdentity) {
+    if (provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity) {
       workspace.service.recordCaptureIdentity(evidenceId, pending.identityTuple ?? null, provenance.url);
       void this.saveComponentWorkspaceForAgent(window, workspace).catch((error) => {
         console.error("Pack capture session persistence failed:", error);

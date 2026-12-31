@@ -48,7 +48,7 @@ function ordinal(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-export function captureIdentityGap(session: PackCaptureSession): string | null {
+export function captureIdentityGap(session: Pick<PackCaptureSession, "origin" | "tuples">): string | null {
   const tuples = activeCaptureTuples(session);
   if (!tuples.length) return "Build not recorded.";
   const documents = new Map<string, string | null>();
@@ -88,7 +88,7 @@ export function captureIdentityDigest(session: PackCaptureSession, sha256: (byte
   return sha256(new TextEncoder().encode(JSON.stringify([session.origin, tuples])));
 }
 
-export function activeCaptureTuples(session: PackCaptureSession): PackCaptureTuple[] {
+export function activeCaptureTuples(session: Pick<PackCaptureSession, "tuples">): PackCaptureTuple[] {
   return session.tuples.filter((tuple) => !tuple.obsolete);
 }
 

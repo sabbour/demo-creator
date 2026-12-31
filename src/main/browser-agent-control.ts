@@ -9641,18 +9641,30 @@ export class BrowserAgentControl {
     return readSiteBuildId(page);
   }
 
-  async captureResponseIdentity(groupId: string, url: string) {
+  bindCaptureResponseIdentity(browserId: string) {
     const owner = this.options.getOwnerToken?.() ?? null;
-    if (!owner || owner.kind !== "pack" || !this.browser || !this.browserId) return null;
-    const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId ?? undefined);
+    const browser = this.browser;
+    const generation = this.generation;
+    const tabId = this.activeTabId;
+    if (!owner || owner.kind !== "pack" || !browser || this.browserId !== browserId) return null;
+    const { page, address } = this.currentPage(generation, browserId, tabId ?? undefined);
     if (this.unapprovedOriginFor(address, owner)) return null;
-    this.captureResponses.observe(page);
-    return this.captureResponses.snapshot(page, groupId, url);
+    const read = this.captureResponses.bind(page);
+    const isCurrent = () => this.generation === generation && this.browser === browser &&
+      this.browserId === browserId && this.activeTabId === tabId && !page.isClosed() &&
+      sameBrowserOwner(owner, this.options.getOwnerToken?.() ?? null) &&
+      !this.unapprovedOriginFor(page.url(), owner);
+    return async (groupId: string, url: string) => {
+      if (!isCurrent()) return null;
+      const tuple = await read(groupId, url);
+      return isCurrent() ? tuple : null;
+    };
   }
 
   async capturePairedComponentStructure<T>(
     target: { selector?: string; elementId?: string; frame?: string },
     operation: () => Promise<T>,
+    readTimeoutMs?: number,
   ): Promise<{
     capture: T;
     structure: import("./component-capture-tools.js").PairedComponentStructure;
@@ -9666,6 +9678,7 @@ export class BrowserAgentControl {
     return capturePairedComponentSnapshot({
       page,
       target,
+      ...(readTimeoutMs === undefined ? {} : { readTimeoutMs }),
       frameOptions: {
         ...(target.frame ? { frame: target.frame } : {}),
         isFrameAllowed: (frameOrigin, topOrigin) =>
@@ -9959,7 +9972,7 @@ export class BrowserAgentControl {
     const currentUrl = typeof page.url === "function" ? page.url() : "";
     this.lastObservedUrlByPage.set(page, currentUrl);
     this.observePageDiagnostics(page);
-    this.captureResponses.observe(page);
+    if (this.options.getOwnerToken?.()?.kind === "pack") void this.captureResponses.observe(page);
     if (this.observedNavigationPages.has(page) || typeof page.on !== "function") return;
     this.observedNavigationPages.add(page);
     page.on("close", () => {

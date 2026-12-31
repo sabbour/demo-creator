@@ -119,6 +119,7 @@ test("New Pack intake mentions load accepted Pack References and show an empty p
     packMentionChoicesLoaded: false,
     packReferenceGeneration: 1,
     packChatNotice: "",
+    packNotice: "",
     visibleChatMentionOptions: [] as unknown[],
     activeChatMentionValue: "",
     mentionInsertionRange: null as null | { start: number; end: number },
@@ -812,6 +813,7 @@ before(async () => {
 
 function createMounted(options: {
   getPackIntakeState?: PackCreatorOptions["getPackIntakeState"];
+  isPackIntakeWorkspaceRolledBack?: PackCreatorOptions["isPackIntakeWorkspaceRolledBack"];
   onStartPackIntake?: PackCreatorOptions["onStartPackIntake"];
   onOpenPackIntake?: PackCreatorOptions["onOpenPackIntake"];
   onSavePackIntake?: PackCreatorOptions["onSavePackIntake"];
@@ -1132,6 +1134,8 @@ function createMounted(options: {
     api,
     ...(options.packExchange ? { packExchange: options.packExchange } : {}),
     ...(options.getPackIntakeState ? { getPackIntakeState: options.getPackIntakeState } : {}),
+    ...(options.isPackIntakeWorkspaceRolledBack
+      ? { isPackIntakeWorkspaceRolledBack: options.isPackIntakeWorkspaceRolledBack } : {}),
     ...(options.getPackChatState ? { getPackChatState: options.getPackChatState } : {}),
     ...(options.onPackChatStateChange ? { onPackChatStateChange: options.onPackChatStateChange } : {}),
     ...(options.onPackLibraryChange ? { onPackLibraryChange: options.onPackLibraryChange } : {}),
@@ -1453,6 +1457,238 @@ async function packRendererFunction(
   runInNewContext(`${code}; globalThis.result = ${name};`, context);
   return context.result as (...args: unknown[]) => unknown;
 }
+
+function packIntakeRecoveryRenderer(intake: PackIntakeStateV1) {
+  const state: Record<string, unknown> = {
+    packScreen: true,
+    packIntakeState: intake,
+    packIntakeWorkspaceId: null,
+    rolledBackPackIntakeWorkspaces: new Set<string>(),
+    packChatWorkspaceSnapshot: null,
+    packChatState: null,
+    packChatWorkspaceId: "",
+    packChatReview: null,
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
+    packSnapshot: null,
+    packOwner: null,
+    packReferences: [],
+    packReferenceGeneration: 0,
+    packChatDraftGeneration: 0,
+    packChatDraftSaveTimer: null,
+    packIntakeReview: null,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatNotice: "",
+    packChatAdmissionPending: false,
+    packChatRequestId: null,
+    packChatRequestActive: false,
+    packChatRequestBinding: null,
+    packIntakeStartPromise: null,
+    packExitGuard: null,
+    packLibraryChatLoadGeneration: 0,
+    packReturnComposer: null,
+    packView: "editor",
+    packComponentName: null,
+    packEditorPanel: null,
+    packReferencePanel: null,
+    packMentionChoices: [],
+    packChoiceResolutionInFlight: false,
+    packChoiceActiveRequestId: null,
+    packChoiceFocusId: null,
+    packLibraryChatState: null,
+    packLibraryChatReview: null,
+    packLibraryChatRequestActive: false,
+    packLibraryChatRequestId: null,
+    packLandingChatDraft: "",
+    chatMentions: [],
+    chatMessageInput: { value: "", setSelectionRange: () => {} },
+    composerValueBeforeInput: "",
+    m1dReferenceBrowserState: null,
+    m1dBrowserOpening: null,
+    m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
+    localVoiceController: null,
+    window: { clearTimeout: () => {}, setTimeout, demoCreator: {} },
+    disposePackCreator: null,
+    getPackBrowserMessageError: () => null,
+    clearAcceptedPackComposerDraft: () => false,
+    rendererErrorText: (error: unknown) => String(error),
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
+    finishPackChatActivity: () => {},
+    markPackChatMessageAccepted: () => {},
+    queueChatHistoryBottom: () => {},
+    renderChatPanel: () => {},
+    render: () => {},
+    refreshCopilotUsage: () => {},
+    refreshActivePackChatRequest: () => {},
+    flushPackChatDraft: async () => {},
+    resizeChatComposer: () => {},
+    bindPackConversationWorkspace: () => {},
+    liveAgentBrowserId: () => null,
+    cancelVoiceBeforeComposerSwitch: () => true,
+    setPackWorkspaceNotice: () => {},
+    clearPackChatActivityState: () => {},
+    packChatActivityOutcome: (requestId: string, messages: Array<{ requestId: string; status: string }>) =>
+      messages.find((message) => message.requestId === requestId && message.status === "failed") ? "error" : undefined,
+  };
+  return state;
+}
+
+test("Pack intake rollback restores the matching setup and ignores stale icon events, including a late Send result", async () => {
+  const intake = makePackIntake("intake-recovery");
+  const failed = { ...intake, revision: 2, messages: [
+    { messageId: "message-user", requestId: "review-recovery", role: "user", text: "Download icons", status: "complete" },
+    { messageId: "message-error", requestId: "review-recovery", role: "assistant", text: "Target page, context or browser has been closed", status: "failed" },
+  ] };
+  const context = packIntakeRecoveryRenderer(intake);
+  const restored: string[] = [];
+  context.disposePackCreator = { restoreIntake: (id: string) => restored.push(id), refresh: () => {} };
+  context.clearRolledBackPackIntakeWorkspace = await packRendererFunction("clearRolledBackPackIntakeWorkspace", context);
+  const receive = await packRendererFunction("receivePackIntakeState", context);
+  const send = await packRendererFunction("sendReviewedPackIntake", context);
+  const update = await packRendererFunction("updateIconPackChat", context);
+  context.packIntakeRequestActive = true;
+  const workspace = { workspaceId: "workspace-rolled-back", revision: 3 };
+  const response = deferred<unknown>();
+  let remaining: unknown = intake;
+  let reads = 0;
+  context.window = {
+    ...context.window as object,
+    demoCreator: {
+      packWorkspace: { owner: async () => ({ workspaceId: "workspace-replacement", revision: 4 }) },
+      sendPackIntake: () => response.promise,
+      getPackIntake: async () => { reads += 1; return remaining; },
+      loadPackChat: () => { throw new Error("The rolled-back chat must not load."); },
+    },
+  };
+  await update(workspace);
+  assert.equal(context.packIntakeWorkspaceId, workspace.workspaceId);
+  assert.equal(context.packIntakeState, null);
+  context.packIntakeReview = { intakeId: intake.intakeId, reviewId: "review-recovery", revision: 0, message: "Download icons" };
+  const sending = send();
+  await new Promise((resolve) => setImmediate(resolve));
+  receive(intake, workspace.workspaceId);
+  assert.equal(context.packChatWorkspaceSnapshot, null);
+  assert.equal(context.packIntakeState, intake);
+  assert.deepEqual(restored, [workspace.workspaceId]);
+  assert.equal((context.rolledBackPackIntakeWorkspaces as Set<string>).has(workspace.workspaceId), true);
+  receive({ ...failed, revision: 1 });
+  assert.equal((context.packIntakeState as PackIntakeStateV1).revision, 1);
+  remaining = failed;
+  response.resolve({ ...intake, messages: [] });
+  await sending;
+  assert.equal(context.packIntakeState, failed, `reads=${reads} remaining=${JSON.stringify(remaining)} review=${JSON.stringify(context.packIntakeReview)} notice=${context.packChatNotice}`);
+  assert.equal((context.packIntakeState as PackIntakeStateV1).messages.at(-1)?.text,
+    "Target page, context or browser has been closed");
+  assert.equal(context.packChatWorkspaceSnapshot, null);
+  assert.equal(context.packIntakeRequestActive, false);
+  remaining = { ...intake, intakeId: "intake-new-owner" };
+  context.packChatWorkspaceSnapshot = { workspaceId: "workspace-new-owner", revision: 1 };
+  receive(intake, workspace.workspaceId);
+  assert.equal(context.packIntakeState, failed);
+  assert.equal((context.packChatWorkspaceSnapshot as { workspaceId: string }).workspaceId, "workspace-new-owner");
+  context.packScreen = false;
+  context.packIntakeState = null;
+  context.packChatWorkspaceSnapshot = null;
+  receive(intake, "workspace-after-close");
+  context.packScreen = true;
+  receive(intake, "workspace-after-close");
+  assert.equal(context.packIntakeState, null);
+});
+
+test("Pack intake Send clears a stale transient snapshot from authoritative intake and closes the restored setup", async () => {
+  const intake = makePackIntake("intake-retry-close");
+  const context = packIntakeRecoveryRenderer(intake);
+  const restored: string[] = [];
+  const canceled: string[] = [];
+  context.disposePackCreator = Object.assign(() => {}, {
+    restoreIntake: (id: string) => restored.push(id),
+    refresh: () => {},
+  });
+  context.clearRolledBackPackIntakeWorkspace = await packRendererFunction("clearRolledBackPackIntakeWorkspace", context);
+  context.packIntakeWorkspaceId = "workspace-transient";
+  context.packChatWorkspaceSnapshot = { workspaceId: "workspace-transient", revision: 1 };
+  context.packIntakeReview = { intakeId: intake.intakeId, reviewId: "review-retry", revision: 0, message: "Retry" };
+  const current = { ...intake, revision: 3, messages: [{
+    messageId: "message-user", requestId: "review-retry", role: "user", text: "Retry", status: "complete",
+  }] };
+  context.window = { ...context.window as object, demoCreator: {
+    getPackIntake: async () => current,
+    sendPackIntake: async () => intake,
+    cancelPackIntake: async (id: string) => { canceled.push(id); },
+  } };
+  const send = await packRendererFunction("sendReviewedPackIntake", context);
+  await send();
+  assert.equal(context.packIntakeState, current);
+  assert.equal(context.packChatWorkspaceSnapshot, null);
+  assert.deepEqual(restored, ["workspace-transient"]);
+  assert.equal(context.packIntakeWorkspaceId, null);
+  const close = await packRendererFunction("closePackWorkspace", context);
+  assert.equal(await close(), true);
+  assert.deepEqual(canceled, [intake.intakeId]);
+  assert.equal(context.packScreen, false);
+});
+
+test("a late intake Send preserves a different current workspace owner", async () => {
+  const intake = makePackIntake("intake-old-owner");
+  const context = packIntakeRecoveryRenderer(intake);
+  context.packIntakeState = null;
+  context.packIntakeWorkspaceId = "workspace-old-owner";
+  const replacement = { workspaceId: "workspace-new-owner", revision: 1 };
+  context.packChatWorkspaceSnapshot = replacement;
+  context.packIntakeReview = { intakeId: intake.intakeId, reviewId: "review-old", revision: 0, message: "Retry" };
+  let loads = 0;
+  context.window = { ...context.window as object, demoCreator: {
+    getPackIntake: async () => null,
+    sendPackIntake: async () => intake,
+    loadPackChat: async () => { loads += 1; },
+  } };
+  const send = await packRendererFunction("sendReviewedPackIntake", context);
+  await send();
+  assert.equal(context.packChatWorkspaceSnapshot, replacement);
+  assert.equal(context.packIntakeState, null);
+  assert.equal(loads, 0);
+  context.packIntakeReview = { intakeId: intake.intakeId, reviewId: "review-old", revision: 0, message: "Retry" };
+  (context.window as { demoCreator: { getPackIntake: () => Promise<unknown> } }).demoCreator.getPackIntake =
+    async () => intake;
+  await send();
+  assert.equal(context.packChatWorkspaceSnapshot, replacement);
+  assert.equal(context.packIntakeState, null);
+  assert.equal(loads, 0);
+});
+
+test("Pack Canvas rejects late rolled-back icon snapshots and restores the setup after a transient icon workspace", async () => {
+  const intake = makePackIntake("intake-canvas-recovery");
+  intake.kind = "icons";
+  let current: PackIntakeStateV1 | null = intake;
+  const rolledBack = new Set<string>();
+  const mounted = createMounted({
+    getPackIntakeState: () => current,
+    isPackIntakeWorkspaceRolledBack: (id) => rolledBack.has(id),
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  mounted.dispose.openIntake();
+  const transient = makeIconSnapshot("workspace-transient", "Transient Icons");
+  mounted.emitIcon(transient);
+  assert.match(mounted.root.textContent, /Transient Icons/u);
+  rolledBack.add(transient.workspaceId);
+  current = { ...intake, revision: 1 };
+  mounted.dispose.restoreIntake(transient.workspaceId);
+  assert.doesNotMatch(mounted.root.textContent, /Transient Icons/u);
+  assert.match(mounted.root.textContent, /Describe the Pack in Chat/u);
+  mounted.emitIcon({ ...transient, revision: transient.revision + 1 });
+  assert.doesNotMatch(mounted.root.textContent, /Transient Icons/u);
+  mounted.dispose.openWorkspace(transient);
+  assert.doesNotMatch(mounted.root.textContent, /Transient Icons/u);
+  assert.match(mounted.root.textContent, /Describe the Pack in Chat/u);
+  const retry = makeIconSnapshot("workspace-retry", "Retry Icons");
+  mounted.emitIcon(retry);
+  assert.match(mounted.root.textContent, /Retry Icons/u);
+  mounted.dispose();
+});
 
 test("Pack workspace refresh suppresses transient owner change notices", async () => {
   const notices: string[] = [];

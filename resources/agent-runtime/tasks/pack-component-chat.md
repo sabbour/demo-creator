@@ -42,6 +42,16 @@ the host's default build contract without asking the author to restate it.
    for a current ID; do not repeat the same failed selector. After a stale ID,
    read `browser_snapshot` at the requested profile or use a stable selector
    shown there with its frame. Do not retry until the target or page changes.
+   For a whole-page capture, the tool pairs the viewport
+   image with a bounded read of page structure and styles. For a smaller
+   region, pass its `selector` or current `elementId` from `browser_snapshot`.
+   If the tool returns `captureGap`, report the reason before taking more
+   evidence. For a structure size limit, select a smaller region. If the page
+   loaded before sharing and build evidence is missing, ask the author to keep
+   sharing on and open the target from another page using the address bar. Do not reload the
+   page or repeat the same capture. Do not count image-only evidence as a
+   complete same-state measurement. Do not invent a
+   CSS selector from page text.
 4. Batch related files with `pack_workspace_write_many`, the expected revision,
    and `pack_component_write`. Build small reusable components, not one page
    component per pattern, with named props and synthetic example data. Use

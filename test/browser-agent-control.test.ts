@@ -1431,12 +1431,13 @@ test("browser component CSS protocol timeout does not invalidate healthy sharing
   });
   await control.share(browserId, true);
 
+  const setupAttempts = protocolAttempts;
   const result = await getPackTool(control, "browser_component_css")({
     selector: "#component",
   }) as string;
 
   assert.match(result, /stylesheetRulesUnavailable/u);
-  assert.equal(protocolAttempts, 2);
+  assert.equal(protocolAttempts - setupAttempts, 1);
   assert.equal(healthProbes, 0);
   assert.equal(shared.closeCount, 0);
   assert.equal(control.state().sharing, true);
@@ -1675,11 +1676,14 @@ test("cancelled Pack capture request stops browser sharing", async (t) => {
   const controller = new AbortController();
   let stopCount = 0;
   const captureStarted = deferred<void>();
+  const stopFinished = deferred<void>();
   Object.assign(page.page, {
     locator: () => ({
       count: () => {
         captureStarted.resolve();
-        return new Promise<number>(() => {});
+        return new Promise<number>((resolve) => {
+          controller.signal.addEventListener("abort", () => resolve(0), { once: true });
+        });
       },
     }),
   });
@@ -1697,6 +1701,7 @@ test("cancelled Pack capture request stops browser sharing", async (t) => {
   control.stop = async (reason) => {
     stopCount += 1;
     await originalStop(reason);
+    stopFinished.resolve();
   };
 
   const pending = getPackTool(control, "browser_component_css")({
@@ -1705,6 +1710,7 @@ test("cancelled Pack capture request stops browser sharing", async (t) => {
   await captureStarted.promise;
   controller.abort();
   const result = await pending;
+  await stopFinished.promise;
 
   assert.equal(result.resultType, "failure");
   assert.equal(control.state().sharing, false);

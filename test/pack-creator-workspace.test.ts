@@ -484,7 +484,6 @@ test("accepted Pack listing adds trusted manifest metadata without loading a pac
       }],
     },
   );
-
   const listed = await harness.service.listAcceptedPacks();
   assert.deepEqual(listed, [{
     ...record,
@@ -8504,7 +8503,7 @@ test("pack_capture_evidence keeps a run active when same-origin capture saves a 
     let captures = 0;
     const harness = createHarness(async () => null, true, async () => {
       captures++;
-      const png = encodeRgbaPng(20, 20, new Uint8Array<ArrayBuffer>(new ArrayBuffer(20 * 20 * 4)));
+      const png = Uint8Array.from(encodeRgbaPng(20, 20, Buffer.alloc(20 * 20 * 4)));
       return { ...makeBrowserCapture(browserId, png), pixelWidth: 20, pixelHeight: 20 };
     }, dir.path, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       () => browserId, {
@@ -12863,6 +12862,10 @@ async function inventoryDownloadHarness(
     acquireError?: string;
     cleanupDeleteError?: string;
     cleanupCloseError?: string;
+    cleanupDeleteGate?: {
+      started: ReturnType<typeof deferred<void>>;
+      release: ReturnType<typeof deferred<void>>;
+    };
     cleanupScope?: {
       started: ReturnType<typeof deferred<void>>;
       release: ReturnType<typeof deferred<void>>;
@@ -12878,6 +12881,14 @@ async function inventoryDownloadHarness(
   if (options.cleanupDeleteError) {
     store.delete = async () => {
       throw new Error(options.cleanupDeleteError);
+    };
+  }
+  if (options.cleanupDeleteGate) {
+    const deleteWorkspace = store.delete.bind(store);
+    store.delete = async (workspaceId) => {
+      options.cleanupDeleteGate!.started.resolve();
+      await options.cleanupDeleteGate!.release.promise;
+      return deleteWorkspace(workspaceId);
     };
   }
   const library = new PackLibraryStore(directory.path);
@@ -13036,6 +13047,7 @@ test("a setup turn that already discovered an inventory keeps running after set-
 });
 
 test("a failed queued intake download restores intake Chat and removes its incomplete workspace", async (t) => {
+  const rollbackEvents: Array<{ intakeId: string; workspaceId: string }> = [];
   const { harness, iconService, send } = await inventoryDownloadHarness(t, {
     inventoryForKey: () => true,
     acquireError: "The icon source failed.",
@@ -13049,8 +13061,15 @@ test("a failed queued intake download restores intake Chat and removes its incom
       };
     },
   });
+  const originalOnIntake = harness.service["options"].onIntakeSnapshot;
+  harness.service["options"].onIntakeSnapshot = (window, state, workspaceId) => {
+    if (workspaceId) rollbackEvents.push({ intakeId: state.intakeId, workspaceId });
+    originalOnIntake?.(window, state, workspaceId);
+  };
   const intake = await send;
   assert.equal(intake.kind, "icons");
+  assert.deepEqual(rollbackEvents, [{ intakeId: intake.intakeId, workspaceId: rollbackEvents[0]?.workspaceId }]);
+  assert.ok(rollbackEvents[0]?.workspaceId.startsWith("icon-workspace-"));
   assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intake.intakeId);
   assert.equal(
     iconService.currentSnapshot(harness.window),
@@ -13266,11 +13285,13 @@ test("a failed icon close keeps the saved incomplete workspace", async (t) => {
 
 test("a failed component close occurs before deletion", async () => {
   const stored = new Map<string, PackStoredWorkspaceV1>();
+  const rollbackEvents: Array<string | undefined> = [];
   const harness = createHarness(
     async (workspaceId) => stored.get(workspaceId) ?? null,
     true,
   );
   const intake = harness.service.startPackIntake(harness.window, "intake-component-cleanup");
+  harness.service["options"].onIntakeSnapshot = (_window, _state, workspaceId) => rollbackEvents.push(workspaceId);
   const sourceOwner = harness.browserOwners.getBrowserBinding(harness.window)!;
   if (sourceOwner.kind !== "pack-intake") throw new Error("Expected intake owner.");
   const snapshot = harness.service.create(harness.window, makeBrief());
@@ -13284,6 +13305,7 @@ test("a failed component close occurs before deletion", async () => {
     deleted = true;
     return true;
   };
+  const close = harness.service.close.bind(harness.service);
   harness.service.close = () => false;
   const failures = await harness.service["rollbackCreatedIntakeWorkspace"](
     harness.window,
@@ -13297,6 +13319,10 @@ test("a failed component close occurs before deletion", async () => {
   assert.match(failures.map((item) => item.message).join(" "), /could not be closed/u);
   assert.equal(stored.get(snapshot.workspaceId)?.snapshot.workspaceId, snapshot.workspaceId);
   assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, snapshot.workspaceId);
+  harness.service.close = close;
+  assert.deepEqual(await harness.service["rollbackCreatedIntakeWorkspace"](
+    harness.window, intake, sourceOwner, "components", snapshot.workspaceId), []);
+  assert.deepEqual(rollbackEvents, [undefined]);
   harness.destroy();
 });
 
@@ -13337,6 +13363,31 @@ test("a newer Pack owner survives a queued intake cleanup in flight", async (t) 
     harness.service.currentPackIntake(harness.window)?.messages.at(-1)?.text ?? "",
     /owner changed during scope restoration/u,
   );
+});
+
+test("an owner changed after intake restoration is preserved and does not publish an icon rollback", async (t) => {
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const { harness, send } = await inventoryDownloadHarness(t, {
+    inventoryForKey: () => true,
+    acquireError: "The icon source failed.",
+    cleanupDeleteGate: { started, release },
+    setupAgent: async (h) => {
+      await setScope(h);
+      await downloadIcons(h, "b".repeat(64));
+      return { message: "Downloading the gallery icons.", scope: { ...inventoryScope, surfaces: null }, a2uiMessages: [] };
+    },
+  });
+  const rollbackEvents: Array<string | undefined> = [];
+  harness.service["options"].onIntakeSnapshot = (_window, _state, workspaceId) => {
+    if (workspaceId) rollbackEvents.push(workspaceId);
+  };
+  await started.promise;
+  const newer = harness.browserOwners.bind(harness.window, "workspace-newer-owner", 0, realpathSync("."));
+  release.resolve();
+  await send;
+  assert.equal(harness.browserOwners.getBinding(harness.window), newer);
+  assert.deepEqual(rollbackEvents, []);
 });
 
 test("pack_download_icons in the Pack stage after a scope handoff downloads instead of queueing", async (t) => {
@@ -13616,8 +13667,9 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   const regionless = JSON.parse(regionlessRaw as string);
   assert.ok(regionless.evidenceId);
   assert.equal(regionless.structure.status, "gap");
-  assert.match(regionless.structure.gap, /selector or a current elementId/u);
+  assert.match(regionless.structure.gap, /changed/u);
   assert.equal(regionless.structure.evidenceId, regionless.evidenceId);
+  assert.ok(pairedTargets.some((target) => target.selector === "body"));
 
   // When open signal IS observed, stateId is linked and counted toward coverage.
   observedSignal = true;
@@ -13638,9 +13690,10 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
     { selector: "#search-region" },
     { selector: "#no-longer-current" },
     { selector: "#search-region" },
+    { selector: "body" },
     { selector: "#search-region" },
   ]);
-  assert.equal(pairedCaptureOperations, 4);
+  assert.equal(pairedCaptureOperations, 5);
 });
 
 test("queued workspace write keeps original request binding across Stop and a new request reusing the same toolCallId", async (t) => {
@@ -13928,22 +13981,30 @@ test("workspace reads wait for a queued candidate mutation without blocking sche
 test("workspace records Main-observed response tuples and keeps them after a capture review", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   const url = "http://127.0.0.1:55997/items/new";
-  const harness = createHarness(async () => null, true, async () => ({
-    ...makeBrowserCapture(browserId), origin: { kind: "public-web", url },
-  }), realpathSync("."), () => ({ width: 1, height: 1 }));
+  const steps: string[] = [];
+  const harness = createHarness(async () => null, true, async () => {
+    steps.push("screenshot");
+    return { ...makeBrowserCapture(browserId), origin: { kind: "public-web", url } };
+  }, realpathSync("."), () => ({ width: 1, height: 1 }));
   const seen: string[] = [];
   const service = new PackCreatorWorkspaceService({
     ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
-    captureResponseIdentity: async (_window, groupId, address) => {
-      seen.push(groupId);
-      return { groupId, documentUrl: address, documentHash: "a".repeat(64),
-        resources: [{ url: "http://127.0.0.1:55997/app.js", hash: "b".repeat(64) }] };
+    bindCaptureResponseIdentity: (_window, boundBrowserId) => {
+      assert.equal(boundBrowserId, browserId);
+      steps.push("bind");
+      return async (groupId, address) => {
+        steps.push("read");
+        seen.push(groupId);
+        return { groupId, documentUrl: address, documentHash: "a".repeat(64),
+          resources: [{ url: "http://127.0.0.1:55997/app.js", hash: "b".repeat(64) }] };
+      };
     },
   });
   const created = service.create(harness.window, makeBrief());
   const referenceId = created.brief.sourceIds[0]!;
   await harness.store.saveReference(created.workspaceId, referenceId, url);
   const preview = await service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId, referenceId));
+  assert.deepEqual(steps, ["bind", "screenshot", "read"]);
   const item = service.reviewBrowserEvidence(harness.window, {
     schemaVersion: 1, binding: makeBinding(service.currentSnapshot(harness.window)!),
     captureId: preview.captureId, sha256: preview.sha256, contentReviewed: true,
@@ -14115,7 +14176,7 @@ test("pack_capture_evidence saves a redacted capture group with site build ID an
   );
 });
 
-test("full-page pack_capture_evidence records the site build ID when the page has meta[name='build-id']", async () => {
+test("full-page pack_capture_evidence pairs the viewport and reports missing build evidence", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   let currentBuildId: string | null = "workshop-2026.12.15";
   const harness = createHarness(
@@ -14133,7 +14194,14 @@ test("full-page pack_capture_evidence records the site build ID when the page ha
   const serviceWithBuildId = new PackCreatorWorkspaceService({
     ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
     getSharedBrowserId: () => browserId,
-    readSiteBuildId: async () => currentBuildId,
+    capturePairedComponentStructure: async (_window, target, capture) => {
+      assert.deepEqual(target, { selector: "body" });
+      return { capture: await capture(), structure: {
+        status: "paired", siteBuildId: currentBuildId,
+        data: { nodes: [{ tag: "body", parentIndex: null, styleIndex: 0 }], styles: [{ color: "black" }] },
+      } };
+    },
+    bindCaptureResponseIdentity: () => async () => null,
   });
   const brief = makeBrief();
   const created = serviceWithBuildId.create(harness.window, brief);
@@ -14161,10 +14229,14 @@ test("full-page pack_capture_evidence records the site build ID when the page ha
     stateId: "default",
   }, { sessionId: "session", toolCallId: "cap-build-1", toolName: "pack_capture_evidence", arguments: {} });
   assert.equal(typeof withMetaRaw, "string", JSON.stringify(withMetaRaw));
-  const withMeta = JSON.parse(withMetaRaw as string) as { evidenceId: string };
+  const withMeta = JSON.parse(withMetaRaw as string) as { evidenceId: string; captureGap?: string };
+  assert.equal(withMeta.captureGap, undefined);
   const receiptWithMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
     .find((item) => item.evidenceId === withMeta.evidenceId)!;
   assert.equal(receiptWithMeta.productBuild, "workshop-2026.12.15");
+  assert.deepEqual(serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
+    .filter((item) => item.groupId === withMeta.evidenceId).map((item) => item.representation).sort(),
+  ["dom", "screenshot", "styles"]);
 
   currentBuildId = null;
   const withoutMetaRaw = await captureTool.handler!({
@@ -14174,7 +14246,8 @@ test("full-page pack_capture_evidence records the site build ID when the page ha
     stateId: "default",
   }, { sessionId: "session", toolCallId: "cap-build-2", toolName: "pack_capture_evidence", arguments: {} });
   assert.equal(typeof withoutMetaRaw, "string", JSON.stringify(withoutMetaRaw));
-  const withoutMeta = JSON.parse(withoutMetaRaw as string) as { evidenceId: string };
+  const withoutMeta = JSON.parse(withoutMetaRaw as string) as { evidenceId: string; captureGap?: string };
+  assert.match(withoutMeta.captureGap ?? "", /Keep sharing on/);
   const receiptWithoutMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
     .find((item) => item.evidenceId === withoutMeta.evidenceId)!;
   assert.equal(receiptWithoutMeta.productBuild, "Product build not recorded.");

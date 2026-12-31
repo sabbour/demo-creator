@@ -5,8 +5,9 @@ export function deterministicCaptureTargetFailure(error: unknown): boolean {
 export class CaptureTargetFailures {
   private readonly failures = new Map<string, { state: string; message: string }>();
 
-  async run<T>(key: string, state: () => Promise<string>, operation: () => Promise<T>): Promise<T> {
-    const current = await state();
+  async run<T>(key: string, state: () => string | Promise<string>, operation: () => Promise<T>): Promise<T> {
+    const observed = state();
+    const current = observed instanceof Promise ? await observed : observed;
     const previous = this.failures.get(key);
     if (previous?.state === current) throw new Error(previous.message);
     try {

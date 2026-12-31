@@ -4,24 +4,35 @@ import { captureIdentityTuple, sanitizedCaptureUrl } from "../shared/pack-captur
 
 type Resource = { url: string; hash: string };
 type Navigation = {
-  url: string; hash: string | null; resources: Map<string, Set<string>>; gaps: Set<string>; pendingResources: Set<Request>;
+  url: string; requestUrl: string; committed: boolean; hash: string | null;
+  resources: Map<string, Set<string>>; gaps: Set<string>; pendingResources: Set<Request>;
   pending: Set<Promise<void>>;
 };
+type PageObservation = { navigation: Navigation | null; revision: number; monitoring: boolean; ready: Promise<boolean> };
 const captureResponseTimeoutMs = 5_000;
 
 export class PackCaptureResponses {
-  private readonly pages = new WeakMap<Page, { navigation: Navigation | null }>();
+  private readonly pages = new WeakMap<Page, PageObservation>();
 
-  observe(page: Page): void {
-    if (this.pages.has(page) || typeof page.on !== "function") return;
-    const state = { navigation: null as Navigation | null };
+  observe(page: Page): Promise<boolean> {
+    const existing = this.pages.get(page);
+    if (existing) return existing.ready;
+    if (typeof page.on !== "function" || typeof page.context !== "function" ||
+        typeof page.context()?.newCDPSession !== "function") return Promise.resolve(false);
+    const state: PageObservation = {
+      navigation: null,
+      revision: 0,
+      monitoring: false,
+      ready: this.observeDocumentCommits(page, () => state),
+    };
     const requests = new WeakMap<Request, Navigation>();
     this.pages.set(page, state);
     page.on("request", (request) => {
       if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
         const url = sanitizedCaptureUrl(request.url());
         if (url) {
-          state.navigation = { url, hash: null, resources: new Map(), gaps: new Set(), pendingResources: new Set(), pending: new Set() };
+          state.navigation = { url, requestUrl: request.url(), committed: false, hash: null,
+            resources: new Map(), gaps: new Set(), pendingResources: new Set(), pending: new Set() };
           requests.set(request, state.navigation);
         }
       } else if (request.resourceType() === "script" || request.resourceType() === "stylesheet") {
@@ -77,14 +88,59 @@ export class PackCaptureResponses {
       navigation.pending.add(pending);
       void pending.finally(() => navigation.pending.delete(pending));
     });
+    return state.ready;
   }
 
-  async snapshot(page: Page, groupId: string, expectedUrl: string) {
+  private async observeDocumentCommits(page: Page, observation: () => PageObservation): Promise<boolean> {
+    try {
+      const session = await page.context().newCDPSession(page);
+      let mainFrameId: string | undefined;
+      session.on("Page.frameNavigated", ({ frame, type }) => {
+        if (frame.parentId) return;
+        mainFrameId = frame.id;
+        const state = observation();
+        state.revision++;
+        if (type === "Navigation" && state.navigation && !state.navigation.committed &&
+            frame.url.split("#", 1)[0] === state.navigation.requestUrl) {
+          state.navigation.committed = true;
+        } else {
+          state.navigation = null;
+        }
+      });
+      session.on("Page.navigatedWithinDocument", ({ frameId }) => {
+        if (frameId === mainFrameId) observation().revision++;
+      });
+      await session.send("Page.enable");
+      mainFrameId = (await session.send("Page.getFrameTree")).frameTree.frame.id;
+      observation().monitoring = true;
+      return true;
+    } catch (error) {
+      if (!page.isClosed()) {
+        console.warn("Pack navigation observation could not start.", error instanceof Error ? error.name : "Browser connection error");
+      }
+      return false;
+    }
+  }
+
+  bind(page: Page) {
     const state = this.pages.get(page);
     const navigation = state?.navigation;
+    const revision = state?.revision;
+    const address = page.url();
+    return (groupId: string, expectedUrl: string) =>
+      this.snapshot(page, navigation, revision, address, groupId, expectedUrl);
+  }
+
+  private async snapshot(
+    page: Page, navigation: Navigation | null | undefined, revision: number | undefined,
+    address: string, groupId: string, expectedUrl: string,
+  ) {
+    const state = this.pages.get(page);
     const url = sanitizedCaptureUrl(expectedUrl);
-    if (!navigation || !url || new URL(navigation.url).origin !== new URL(url).origin ||
-        sanitizedCaptureUrl(page.url()) !== url) return null;
+    if (!state?.monitoring || !navigation?.committed || state.navigation !== navigation ||
+        state.revision !== revision || !url ||
+        new URL(navigation.url).origin !== new URL(url).origin ||
+        address !== page.url() || sanitizedCaptureUrl(address) !== url) return null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([Promise.all(navigation.pending), new Promise<void>((resolve) => {
@@ -93,7 +149,7 @@ export class PackCaptureResponses {
     } finally {
       if (timer) clearTimeout(timer);
     }
-    if (state?.navigation !== navigation || sanitizedCaptureUrl(page.url()) !== url) return null;
+    if (state.navigation !== navigation || state.revision !== revision || address !== page.url()) return null;
     const tuple = captureIdentityTuple(groupId, {
       documentUrl: navigation.url, documentHash: navigation.hash,
       resources: [...navigation.resources].flatMap(([url, hashes]) =>
