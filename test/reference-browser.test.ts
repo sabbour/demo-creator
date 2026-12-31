@@ -1296,8 +1296,162 @@ test("applyLayout keeps CSS preset dimensions and latest restore layout at 150 p
     assert.equal(h.host.zoomFactor, visible ? 0.6 : 1);
     assert.deepEqual(h.host.bounds, visible
       ? { x: 120, y: 90, width: 900, height: 600 }
-      : { x: 0, y: 0, width: 1920, height: 1200 });
+      : { x: 0, y: 0, width: 1280, height: 800 });
   }
+});
+
+test("hidden Pack capture restores prior native bounds and zoom without leaking capture zoom", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210, 1.5);
+  h.window.getContentSize = () => [1600, 1000];
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  const pane = { x: 24, y: 36, width: 480, height: 300, zoom: 0.65 };
+  await h.controller.layout(h.window, opened.browserId, { ...pane, sequence: 1, overlayEpoch: 0 });
+  const prior = { ...h.host.bounds };
+  assert.deepEqual(prior, { x: 36, y: 54, width: 720, height: 450 });
+  assert.equal(h.host.zoomFactor, 0.65);
+
+  await h.controller.viewportChanged(h.window, opened.browserId, { width: 1280, height: 800 });
+  assert.equal(h.host.zoomFactor, 0.325);
+  assert.ok(Math.abs(h.host.bounds.width / (1.5 * h.host.zoomFactor) - 1280) < 1e-9);
+  assert.ok(Math.abs(h.host.bounds.height / (1.5 * h.host.zoomFactor) - 800) < 1e-9);
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, zoom: 0.9, sequence: 2, overlayEpoch: 0,
+  });
+  assert.equal(h.host.visible, false);
+  assert.deepEqual(h.host.bounds, { x: 84, y: 84, width: 624, height: 390 });
+  assert.equal(h.host.zoomFactor, 0.325);
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, zoom: 0.8, sequence: 3, overlayEpoch: 0,
+  });
+  await h.controller.viewportChanged(h.window, opened.browserId);
+  assert.equal(h.host.visible, false);
+  assert.deepEqual(h.host.bounds, prior);
+  assert.equal(h.host.zoomFactor, 0.65);
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, zoom: 1, sequence: 4, overlayEpoch: 0,
+  });
+  assert.deepEqual(h.host.bounds, prior);
+  assert.equal(h.host.zoomFactor, 0.65);
+  await h.controller.layout(h.window, opened.browserId, { ...pane, sequence: 5, overlayEpoch: 0 });
+  assert.equal(h.host.visible, true);
+  assert.deepEqual(h.host.bounds, prior);
+  assert.equal(h.host.zoomFactor, 0.65);
+
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, zoom: 1, sequence: 6, overlayEpoch: 0,
+  });
+  await h.controller.viewportChanged(h.window, opened.browserId, { width: 1024, height: 768 });
+  await h.controller.viewportChanged(h.window, opened.browserId, { width: 960, height: 640 });
+  assert.ok(Math.abs(h.host.bounds.width / (1.5 * h.host.zoomFactor) - 960) < 1e-9);
+  assert.ok(Math.abs(h.host.bounds.height / (1.5 * h.host.zoomFactor) - 640) < 1e-9);
+  assert.ok(h.host.bounds.width <= prior.width && h.host.bounds.height <= prior.height);
+  await h.controller.viewportChanged(h.window, opened.browserId);
+  assert.deepEqual(h.host.bounds, prior);
+  assert.equal(h.host.zoomFactor, 0.65);
+});
+
+test("Pack capture retains the latest real pane layout when hidden and shown again", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210, 1.5);
+  h.window.getContentSize = () => [1600, 1000];
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, zoom: 0.9, sequence: 1, overlayEpoch: 0,
+  });
+  await h.controller.viewportChanged(h.window, opened.browserId, { width: 800, height: 600 });
+  assert.deepEqual(h.host.bounds, { x: 0, y: 0, width: 1200, height: 900 });
+  assert.equal(h.host.zoomFactor, 1);
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 80, y: 60, width: 600, height: 400, zoom: 0.7, sequence: 2, overlayEpoch: 0,
+  });
+  assert.equal(h.host.visible, true);
+  assert.equal(h.host.zoomFactor, 0.6);
+  assert.ok(Math.abs(h.host.bounds.width / (1.5 * h.host.zoomFactor) - 800) < 1e-9);
+  assert.ok(Math.abs(h.host.bounds.height / (1.5 * h.host.zoomFactor) - 600) < 1e-9);
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, zoom: 0.8, sequence: 3, overlayEpoch: 0,
+  });
+  assert.equal(h.host.visible, false);
+  assert.deepEqual(h.host.bounds, { x: 210, y: 120, width: 720, height: 540 });
+  assert.equal(h.host.zoomFactor, 0.6);
+  await h.controller.viewportChanged(h.window, opened.browserId);
+  assert.deepEqual(h.host.bounds, { x: 120, y: 90, width: 900, height: 600 });
+  assert.equal(h.host.zoomFactor, 0.7);
+
+  await h.controller.viewportChanged(h.window, opened.browserId, { width: 800, height: 600 });
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 100, y: 80, width: 700, height: 500, zoom: 0.75, sequence: 4, overlayEpoch: 0,
+  });
+  assert.equal(h.host.visible, true);
+  assert.ok(Math.abs(h.host.bounds.width / (1.5 * h.host.zoomFactor) - 800) < 1e-9);
+  assert.ok(Math.abs(h.host.bounds.height / (1.5 * h.host.zoomFactor) - 600) < 1e-9);
+  await h.controller.viewportChanged(h.window, opened.browserId);
+  assert.deepEqual(h.host.bounds, { x: 150, y: 120, width: 1050, height: 750 });
+  assert.equal(h.host.zoomFactor, 0.75);
+});
+
+test("Pack capture restores native state without a renderer layout", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.viewportChanged(h.window, opened.browserId, { width: 640, height: 480 });
+  assert.deepEqual(h.host.bounds, { x: 0, y: 0, width: 640, height: 480 });
+  await h.controller.viewportChanged(h.window, opened.browserId);
+  assert.deepEqual(h.host.bounds, { x: 0, y: 0, width: 0, height: 0 });
+  assert.equal(h.host.zoomFactor, 1);
+});
+
+test("opening and selecting Pack tabs restores each tab's own native layout after capture", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210, 1.5);
+  h.window.getContentSize = () => [1600, 1000];
+  const input = {
+    kind: "pack" as const,
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  };
+  const first = await h.controller.openOwned(h.window, input);
+  if (first.kind !== "ready") throw new Error("The first Pack browser did not open.");
+  await h.controller.layout(h.window, first.browserId, {
+    x: 24, y: 36, width: 480, height: 300, zoom: 0.65, sequence: 1, overlayEpoch: 0,
+  });
+  const firstBounds = { ...h.hosts[0]!.bounds };
+  await h.controller.viewportChanged(h.window, first.browserId, { width: 1280, height: 800 });
+  assert.equal(h.hosts[0]!.zoomFactor, 0.325);
+  const second = await h.controller.openAdditionalOwned(h.window, input);
+  if (second.kind !== "ready") throw new Error("The second Pack browser did not open.");
+  assert.equal(h.hosts[0]!.visible, false);
+  await h.controller.layout(h.window, second.browserId, {
+    x: 80, y: 60, width: 600, height: 400, zoom: 0.7, sequence: 2, overlayEpoch: 0,
+  });
+  const secondBounds = { ...h.hosts[1]!.bounds };
+  await h.controller.viewportChanged(h.window, second.browserId, { width: 800, height: 600 });
+  assert.ok(Math.abs(h.hosts[1]!.bounds.width / (1.5 * h.hosts[1]!.zoomFactor) - 800) < 1e-9);
+  assert.ok(Math.abs(h.hosts[1]!.bounds.height / (1.5 * h.hosts[1]!.zoomFactor) - 600) < 1e-9);
+  await h.controller.viewportChanged(h.window, first.browserId);
+  assert.deepEqual(h.hosts[0]!.bounds, firstBounds);
+  assert.equal(h.hosts[0]!.zoomFactor, 0.65);
+  assert.equal(h.hosts[0]!.visible, false);
+  await h.controller.switchOwnedTab(h.window, first.browserId);
+  assert.equal(h.hosts[0]!.visible, true);
+  assert.equal(h.hosts[1]!.visible, false);
+  assert.deepEqual(h.hosts[0]!.bounds, firstBounds);
+  await h.controller.viewportChanged(h.window, second.browserId);
+  assert.deepEqual(h.hosts[1]!.bounds, secondBounds);
+  assert.equal(h.hosts[1]!.zoomFactor, 0.7);
+  assert.equal(h.hosts[1]!.visible, false);
 });
 
 test("Pack startup records native author sign-in options with and without agent control", async (t) => {

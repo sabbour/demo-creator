@@ -138,6 +138,19 @@ function getPackTool(control: BrowserAgentControl, name: string) {
   return tool.handler as (args: unknown, invocation?: { signal: AbortSignal }) => Promise<unknown>;
 }
 
+function mockNativeViewport(page: Page, viewport: () => { width: number; height: number }): void {
+  const evaluate = page.evaluate.bind(page);
+  page.evaluate = ((...args: unknown[]) => {
+    const callback = args[0];
+    if (typeof callback === "function" && callback.toString().includes("window.innerWidth")) {
+      const size = viewport();
+      return Promise.resolve(callback.toString().includes("[window.innerWidth")
+        ? [size.width, size.height] : size);
+    }
+    return Reflect.apply(evaluate, page, args);
+  }) as Page["evaluate"];
+}
+
 function makeControl(options: {
   browserId?: string;
   pages?: Page[];
@@ -9625,6 +9638,8 @@ test("applyCaptureProfile does not layer a CDP viewport over a visible native zo
 
   const owner = { kind: "pack" as const, id: "ws-visible-capture", generation: 1 };
   const nativeViewports: Array<{ width: number; height: number }> = [];
+  let nativeViewport = { width: 960, height: 600 };
+  mockNativeViewport(page, () => nativeViewport);
   const control = new BrowserAgentControl({
     getTarget: () => ({ browserId, port: 43210 }),
     getOwnerToken: () => owner,
@@ -9633,7 +9648,7 @@ test("applyCaptureProfile does not layer a CDP viewport over a visible native zo
     onViewportChanged: async (_browserId, viewport) => {
       const next = viewport ?? { width: 1280, height: 800 };
       nativeViewports.push(next);
-      await page.setViewportSize(next);
+      nativeViewport = next;
     },
     connect: async () => makeBrowser([page]).browser,
   });
@@ -9708,6 +9723,12 @@ test("applyCaptureProfile uses only the host viewport callback when one is provi
     "Emulation.clearDeviceMetricsOverride",
     "Emulation.clearDeviceMetricsOverride",
   ]);
+  assert.deepEqual(cdpMethods.filter((method) => method.includes("DeviceMetricsOverride")), [
+    "Emulation.setDeviceMetricsOverride",
+    "Emulation.clearDeviceMetricsOverride",
+    "Emulation.setDeviceMetricsOverride",
+    "Emulation.clearDeviceMetricsOverride",
+  ]);
   await control.stop();
 });
 
@@ -9742,6 +9763,122 @@ test("applyCaptureProfile shows the Browser pane when the stored viewport alread
     { width: 1440, height: 900 });
   await restore();
   await Promise.all(layouts);
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("applyCaptureProfile follows the selected Pack tab and preserves its native viewport while hidden or visible", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const first = await realBrowser.newPage({ viewport: { width: 960, height: 600 } });
+  const second = await realBrowser.newPage({ viewport: { width: 960, height: 600 } });
+  for (const [page, address] of [[first, "https://first.test/"], [second, "https://second.test/"]] as const) {
+    await page.route(`${address}**`, (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<main>Local capture fixture</main>",
+    }));
+    await page.goto(address);
+  }
+  const owner = { kind: "pack" as const, id: "ws-selected-capture", generation: 1 };
+  let active = browserId;
+  const visible = new Set([browserId]);
+  const layouts: Array<{ browserId: string; width: number; height: number }> = [];
+  const ports = new Map([[browserId, 43210], [secondBrowserId, 43211]]);
+  const nativeSizes = new Map([[browserId, { width: 960, height: 600 }],
+    [secondBrowserId, { width: 960, height: 600 }]]);
+  mockNativeViewport(first, () => nativeSizes.get(browserId)!);
+  mockNativeViewport(second, () => nativeSizes.get(secondBrowserId)!);
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId: active, port: ports.get(active)! }),
+    getOwnerToken: () => owner,
+    isTargetVisible: (id) => visible.has(id),
+    onStateChanged: () => {},
+    onViewportChanged: async (id, viewport) => {
+      const size = viewport ?? { width: 1280, height: 800 };
+      layouts.push({ browserId: id, ...size });
+      nativeSizes.set(id, size);
+    },
+    connect: async (endpoint) => makeBrowser([
+      endpoint.endsWith("43210") ? first : second,
+    ]).browser,
+    openTarget: async () => {
+      active = secondBrowserId;
+      return { browserId: active, port: ports.get(active)! };
+    },
+    switchTarget: async (id) => { active = id; },
+  });
+  await control.approvePackOrigin("https://first.test");
+  await control.approvePackOrigin("https://second.test");
+  await control.share(browserId, true);
+  const tools = control.packTools(owner);
+  const invoke = (name: string, args: unknown) =>
+    (tools.find((tool) => tool.name === name)!.handler as (value: unknown) => Promise<unknown>)(args);
+  const initial = JSON.parse(await invoke("browser_list_tabs", {}) as string) as {
+    tabs: Array<{ tabId: string }>;
+  };
+  await invoke("browser_open_tab", { url: "https://second.test/" });
+  const opened = JSON.parse(await invoke("browser_list_tabs", {}) as string) as {
+    tabs: Array<{ tabId: string }>;
+  };
+  assert.equal(opened.tabs.length, 2);
+  await invoke("browser_switch_tab", { tabId: initial.tabs[0]!.tabId });
+  assert.equal(control.state().browserId, browserId);
+  nativeSizes.set(browserId, { width: 960, height: 600 });
+  nativeSizes.set(secondBrowserId, { width: 960, height: 600 });
+  visible.delete(browserId);
+  layouts.length = 0;
+  const profile = { profileId: "desktop-100", width: 1280, height: 800, uiScale: 100 };
+  const firstRestore = await control.applyCaptureProfile(profile);
+  assert.deepEqual(await first.evaluate(() => [window.innerWidth, window.innerHeight]), [1280, 800]);
+  assert.deepEqual(await second.evaluate(() => [window.innerWidth, window.innerHeight]), [960, 600]);
+  assert.deepEqual(layouts, [{ browserId, width: 1280, height: 800 }]);
+  visible.add(browserId);
+  await firstRestore();
+  await invoke("browser_switch_tab", { tabId: opened.tabs[1]!.tabId });
+  visible.add(secondBrowserId);
+  const secondRestore = await control.applyCaptureProfile(profile);
+  assert.deepEqual(await second.evaluate(() => [window.innerWidth, window.innerHeight]), [1280, 800]);
+  assert.deepEqual(layouts.at(-1), { browserId: secondBrowserId, width: 1280, height: 800 });
+  await secondRestore();
+  const narrowRestore = await control.applyCaptureProfile({
+    profileId: "narrow", width: 800, height: 600, uiScale: 100,
+  });
+  assert.equal(control.state().viewport?.id, "desktop-1280");
+  assert.deepEqual(await second.evaluate(() => [window.innerWidth, window.innerHeight]), [800, 600]);
+  await narrowRestore();
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("applyCaptureProfile reports the actual CSS size when the host cannot show the requested profile", async () => {
+  const page = makePage("https://example.test/");
+  const realPage = page.page as Page & {
+    evaluate: (callback: () => unknown) => Promise<unknown>;
+    waitForTimeout: (timeout: number) => Promise<void>;
+  };
+  realPage.evaluate = async () => ({ width: 2048, height: 1280 });
+  realPage.waitForTimeout = async () => {};
+  const owner = { kind: "pack" as const, id: "ws-capture-size-error", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    isTargetVisible: () => false,
+    onStateChanged: () => {},
+    onViewportChanged: async () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+  const originalNow = Date.now;
+  let ticks = 0;
+  Date.now = () => { ticks++; return ticks > 2 ? 10_000 : 0; };
+  try {
+    await assert.rejects(control.applyCaptureProfile({
+      profileId: "desktop-100", width: 1280, height: 800, uiScale: 100,
+    }), /1280 × 800 CSS pixels\)\. The page measured 2048 × 1280 CSS pixels\./u);
+  } finally {
+    Date.now = originalNow;
+  }
   assert.equal(control.state().action, null);
   await control.stop();
 });
