@@ -1097,6 +1097,56 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
   await service.saveDraft(makeBinding(position));
   assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.fidelity?.[0]?.status,
     "differences-found", "a strict position failure within the pixel limit is saved");
+  const pixelFailed = await service.recordFidelityComparison(makeBinding(position), {
+    evidenceId: receipt.evidenceId,
+    componentId: "overview",
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array(png),
+    comparison: {
+      status: "differences-found", threshold: 0.05, colorThreshold: 0.1, width: 200, height: 50,
+      comparedPixels: 10000, differingPixels: 700, differingPixelRatio: 0.07, maskedPixels: 0,
+      maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 },
+      gap: "The source and isolated preview differ beyond the 5% pixel limit.",
+      textDifferences: [],
+      hotspots: [
+        { x: 16, y: 0, width: 48, height: 16, differingPixels: 400 },
+        { x: 96, y: 32, width: 16, height: 16, differingPixels: 180 },
+        { x: 160, y: 0, width: 32, height: 16, differingPixels: 120 },
+        { x: 0, y: 32, width: 16, height: 16, differingPixels: 50 },
+      ],
+      overlayPng: null,
+    },
+  });
+  await service.saveDraft(makeBinding(pixelFailed));
+  const pixelSaved = await store.loadWorkspace(workspace.workspaceId);
+  const pixelResult = pixelSaved?.snapshot.fidelity?.[0];
+  assert.equal(pixelResult?.status, "differences-found");
+  assert.deepEqual(pixelResult?.textDifferences, [], "pixel failures retain the required text result array");
+  assert.match(pixelResult?.reason ?? "", /700 of 10000 counted pixels differ \(7%, threshold 5%\)/u);
+  assert.match(pixelResult?.reason ?? "",
+    /x=16, y=0, width=48, height=16, differingPixels=400/u);
+  assert.ok(!pixelResult?.reason?.includes("x=0, y=32"), "only the three largest locations are saved");
+  assert.equal(pixelResult?.reason?.match(/The source and isolated preview differ beyond/gu)?.length ?? 0, 0);
+  assert.equal(pixelSaved?.draftPackage?.manifest.validation.find((item) => item.check === "fidelity")?.reason,
+    pixelResult?.reason);
+  const pixelReopened = new PackCreatorService(pixelSaved!.snapshot, {
+    model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
+    evidenceReader: { async read() { return { bytes: new Uint8Array(png), mimeType: "image/png" }; } },
+    store,
+  }, pixelSaved!.draftPackage).currentSnapshot();
+  assert.equal(pixelReopened.fidelity?.[0]?.reason, pixelResult?.reason);
+  const { componentFidelityReason, componentFidelitySafeDiagnostic } =
+    await import("../src/shared/pack-component-coverage.js");
+  assert.equal(componentFidelityReason(pixelReopened.fidelity![0]!, pixelReopened.fidelity![0]!.reason),
+    pixelResult?.reason);
+  assert.deepEqual(componentFidelitySafeDiagnostic(pixelReopened.fidelity![0]!)?.hotspots, [
+    { x: 16, y: 0, width: 48, height: 16, differingPixels: 400 },
+    { x: 96, y: 32, width: 16, height: 16, differingPixels: 180 },
+    { x: 160, y: 0, width: 32, height: 16, differingPixels: 120 },
+  ]);
+  const { openFidelityCases } = await import("../src/main/pack-creator-workspace.js");
+  assert.deepEqual(openFidelityCases(pixelReopened).componentCases, []);
 
   const textOnly = {
     status: "matched" as const, threshold: 0.05, colorThreshold: 0.1, width: 1, height: 1,

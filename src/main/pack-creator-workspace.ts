@@ -39,6 +39,8 @@ import {
   componentCoverageMessage,
   componentFidelityCaptureAction,
   componentFidelityInputKey,
+  componentFidelityReason,
+  componentFidelitySafeDiagnostic,
   componentPackCoverage,
   isComponentFidelityEvidence,
   isFullViewportCapture,
@@ -1341,10 +1343,42 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
   };
 }
 
+function componentPackModelGap(snapshot: PackWorkspaceSnapshotV1, gap: string): string {
+  for (const result of snapshot.fidelity ?? []) {
+    if (result.status !== "differences-found" && result.status !== "evidence-missing") continue;
+    const component = snapshot.candidate?.output.components.find((item) => item.componentId === result.componentId);
+    const label = `${component?.name ?? result.componentId}: (${result.profileId}, ${result.stateId})`;
+    if (!gap.startsWith(`${label} `)) continue;
+    const diagnostic = componentFidelitySafeDiagnostic(result);
+    return `${label} ${diagnostic ? componentFidelityReason(result, null, diagnostic.hotspots) :
+      result.status === "differences-found" ? "The text check found differences." :
+        "Run a current comparison for this component."}`;
+  }
+  for (const result of snapshot.patternFidelity ?? []) {
+    if (result.status !== "differences-found" && result.status !== "evidence-missing") continue;
+    const file = snapshot.candidate?.output.files.find((item) => item.path === "design/patterns.json");
+    let pattern: { name: string } | undefined;
+    if (file) {
+      try {
+        const parsed = JSON.parse(file.content) as { patterns?: Array<{ patternId: string; name: string }> };
+        pattern = parsed.patterns?.find((item) => item.patternId === result.patternId);
+      } catch {
+        // Coverage already reports invalid pattern JSON; use the case ID for the model.
+      }
+    }
+    const label = `${pattern?.name ?? result.patternId}: (${result.profileId}, ${result.stateId})`;
+    if (!gap.startsWith(`${label} `)) continue;
+    return `${label} ${result.status === "differences-found" ? "The page or form differs from the reviewed screenshot." :
+      "Run a current comparison for this page."}`;
+  }
+  return gap;
+}
+
 /** The gaps that keep a Component Pack from completion. Empty when the Pack is complete. */
 export function componentPackRemainingGaps(snapshot: PackWorkspaceSnapshotV1): string[] {
   const coverage = componentPackCoverage(snapshot);
-  const gaps = [...coverage.blockers, ...coverage.fidelityMissing, ...coverage.residualGaps];
+  const gaps = [...coverage.blockers, ...coverage.fidelityMissing,
+    ...coverage.residualGaps.map((gap) => componentPackModelGap(snapshot, gap))];
   if (!gaps.length && snapshot.build?.status !== "succeeded") gaps.push("Run pack_build to complete the Pack.");
   if (!gaps.length && snapshot.build?.status === "succeeded" &&
       snapshot.consumerCheck?.status !== "passed") {
@@ -1389,7 +1423,7 @@ function listedGaps(gaps: readonly string[], limit: number): string {
 function listedCoverageActions(snapshot: PackWorkspaceSnapshotV1, gaps: readonly string[]): string {
   const checks = componentPackCoverage(snapshot).gaps;
   const actions = [...new Set(gaps.slice(0, 8).flatMap((gap) =>
-    checks.filter((check) => check.missing === gap).map((check) => check.suggestedNextAction)))];
+    checks.filter((check) => componentPackModelGap(snapshot, check.missing) === gap).map((check) => check.suggestedNextAction)))];
   return actions.length ? ` Next actions: ${actions.slice(0, 3).join(" ")}` : "";
 }
 
@@ -4830,8 +4864,12 @@ export class PackCreatorWorkspaceService {
               ? snapshot.build.buildHash
               : null,
             diagnostics: snapshot.build?.diagnostics ?? [],
-            residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps,
-            nextGap: nextCoverage.gaps[0] ?? null,
+            residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps
+              .map((gap) => componentPackModelGap(snapshot, gap)),
+            nextGap: nextCoverage.gaps[0] ? {
+              ...nextCoverage.gaps[0],
+              missing: componentPackModelGap(snapshot, nextCoverage.gaps[0].missing),
+            } : null,
             ...(comparisons ? { comparisons } : {}),
             ...(consumerCheckPending ? {
               message: "The app runs the consumer smoke test after this turn ends. End the turn now.",
@@ -5979,6 +6017,8 @@ export class PackCreatorWorkspaceService {
     missingComponents: ReturnType<typeof openFidelityCases>["missingComponents"];
     withoutEvidence: number;
     failures: string[];
+    unchangedTotal: number;
+    unchangedDifferences: Array<Record<string, unknown>>;
   }> {
     const summary = {
       compared: 0,
@@ -5988,11 +6028,43 @@ export class PackCreatorWorkspaceService {
       missingComponents: [] as ReturnType<typeof openFidelityCases>["missingComponents"],
       withoutEvidence: 0,
       failures: [] as string[],
+      unchangedTotal: 0,
+      unchangedDifferences: [] as Array<Record<string, unknown>>,
     };
-    const cases = openFidelityCases(this.requireWorkspace(window).service.currentSnapshot());
+    const snapshot = this.requireWorkspace(window).service.currentSnapshot();
+    const cases = openFidelityCases(snapshot);
     summary.withoutEvidence = cases.withoutEvidence;
     summary.missingComponents = cases.missingComponents.slice(0, 12);
     summary.failures.push(...cases.failures);
+    const unchanged: Array<Record<string, unknown>> = [];
+    for (const result of snapshot.fidelity ?? []) {
+      if (result.status !== "differences-found" && result.status !== "evidence-missing") continue;
+      if (result.inputKey !== componentFidelityInputKey(snapshot, result)) continue;
+      const diagnostic = componentFidelitySafeDiagnostic(result);
+      unchanged.push({
+        componentId: result.componentId,
+        evidenceId: result.evidenceId,
+        profileId: result.profileId,
+        stateId: result.stateId,
+        status: result.status,
+        ...(diagnostic ?? {}),
+      });
+    }
+    for (const result of snapshot.patternFidelity ?? []) {
+      if (result.status !== "differences-found" && result.status !== "evidence-missing") continue;
+      if (result.inputKey !== componentFidelityInputKey(snapshot, result)) continue;
+      unchanged.push({
+        patternId: result.patternId,
+        evidenceId: result.evidenceId,
+        profileId: result.profileId,
+        stateId: result.stateId,
+        status: result.status,
+        threshold: result.threshold,
+        differingPixelRatio: result.differingPixelRatio,
+      });
+    }
+    summary.unchangedTotal = unchanged.length;
+    summary.unchangedDifferences = unchanged.slice(0, 12);
     const { componentCases, patternCases } = cases;
     const limit = 60;
     const note = (label: string, error: unknown) => {
@@ -6015,7 +6087,10 @@ export class PackCreatorWorkspaceService {
         if (result.status === "matched") summary.matched++;
         else summary.differences.push({
           ...item, status: result.status, differingPixelRatio: result.differingPixelRatio,
-          reason: result.gap,
+          reason: result.status === "differences-found" && result.differingPixelRatio !== null &&
+            result.differingPixelRatio > result.threshold
+            ? componentFidelityReason(result, null, result.hotspots)
+            : result.gap,
           widthDelta: result.dimensionDelta.width, heightDelta: result.dimensionDelta.height,
           unmaskedShare: result.unmaskedShare ?? null,
           countedShare: result.countedShare ?? null,

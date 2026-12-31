@@ -61,7 +61,9 @@ import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
-import { PackCreatorService, type PackCreatorModel } from "../src/main/pack-creator-service.js";
+import {
+  PackCreatorService, type PackCreatorModel, type PackFidelityComparisonInputV1,
+} from "../src/main/pack-creator-service.js";
 import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
 import {
   PackStore,
@@ -2267,6 +2269,10 @@ test("production page-pattern comparison opens and compares a multi-component fu
     openWorkspaces: WeakMap<ReferenceBrowserWindow, {
       service: {
         currentSnapshot(): PackWorkspaceSnapshotV1;
+        replaceCandidate(
+          output: NonNullable<PackWorkspaceSnapshotV1["candidate"]>["output"],
+          binding: ReturnType<typeof makeBinding>,
+        ): PackWorkspaceSnapshotV1;
         attachDraftEvidence(
           receipt: PackEvidenceReceiptV1,
           content: { bytes: Uint8Array; mimeType: string },
@@ -2317,8 +2323,11 @@ test("production page-pattern comparison opens and compares a multi-component fu
     comparisonPreview: (...args: unknown[]) => Promise<unknown>;
     alignedComparisonImages: (...args: unknown[]) => Promise<unknown>;
     compareOpenFidelityCases: (window: ReferenceBrowserWindow) => Promise<{
+      compared: number;
       missingComponents: Array<{ componentId: string; status: string; nextStep: string }>;
       differences: Array<{ componentId?: string }>;
+      unchangedTotal: number;
+      unchangedDifferences: Array<Record<string, unknown>>;
     }>;
     capturedContent: Map<string, import("../src/main/capture-content.js").CapturedContent>;
     textCheckInputs: (receipt: PackEvidenceReceiptV1, runs: import("../src/main/component-capture-tools.js").TextRun[] | undefined,
@@ -2411,12 +2420,52 @@ test("production page-pattern comparison opens and compares a multi-component fu
     "details-placement": { title: "details" },
     "overview-again": { title: "alternate" },
   });
+  const failedSnapshot = await (openPattern.service as unknown as {
+    recordFidelityComparison: (
+      binding: ReturnType<typeof makeBinding>,
+      input: PackFidelityComparisonInputV1,
+    ) => Promise<PackWorkspaceSnapshotV1>;
+  }).recordFidelityComparison(makeBinding(harness.service.currentSnapshot(harness.window)!), {
+    ...componentCase, evidenceId: region.evidenceId,
+    previewPng: makePng(),
+    comparison: {
+      status: "differences-found", threshold: 0.05, colorThreshold: 0.1,
+      width: 200, height: 50, comparedPixels: 10000, differingPixels: 600,
+      differingPixelRatio: 0.06, maskedPixels: 0, maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      gap: "Source text detail must stay in the saved result.",
+      textDifferences: [{ text: "Private text", property: "missing", source: "Private text", preview: null }],
+      hotspots: [{ x: 16, y: 0, width: 48, height: 32, differingPixels: 420 }],
+      overlayPng: null,
+    },
+  });
+  assert.equal(failedSnapshot.fidelity?.[0]?.status, "differences-found");
   const automatic = await outer.compareOpenFidelityCases(harness.window);
   assert.deepEqual(automatic.missingComponents.map(({ componentId, status }) => [componentId, status]),
     [["details", "evidence-missing"]]);
   assert.match(automatic.missingComponents[0]!.nextStep, /targetId to details/u);
   assert.ok(automatic.differences.every(({ componentId }) => componentId !== "details"));
   assert.equal(componentRenders, 1, "the saved crop is current and the page cannot render a component case");
+  assert.equal(automatic.compared, 1, "the unchanged component case is not remeasured");
+  assert.equal(automatic.unchangedTotal, 1);
+  assert.equal(automatic.unchangedDifferences.length, 1);
+  assert.equal(automatic.unchangedDifferences[0]?.componentId, "overview");
+  assert.equal(automatic.unchangedDifferences[0]?.differingPixels, 600);
+  assert.deepEqual(automatic.unchangedDifferences[0]?.hotspots, [
+    { x: 16, y: 0, width: 48, height: 32, differingPixels: 420 },
+  ]);
+  assert.ok(!("reason" in automatic.unchangedDifferences[0]!), "saved text is not forwarded");
+  const current = harness.service.currentSnapshot(harness.window)!;
+  const changed = openPattern.service.replaceCandidate({
+    ...current.candidate!.output,
+    files: current.candidate!.output.files.map((file) => file.path === "src/Overview.tsx"
+      ? { ...file, content: `${file.content}\n// changed comparison input` } : file),
+  }, makeBinding(current));
+  assert.deepEqual(changed.fidelity, []);
+  const remeasured = await outer.compareOpenFidelityCases(harness.window);
+  assert.equal(componentRenders, 2, "changing component source reruns the failed case");
+  assert.equal(remeasured.unchangedTotal, 0, "the changed case is not reported as unchanged");
+  assert.ok(remeasured.differences.every(({ componentId }) => componentId !== "details"));
 });
 
 test("page comparison resolves repeated component placements independently and keeps capture fallback", () => {
