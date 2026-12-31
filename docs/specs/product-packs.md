@@ -725,8 +725,13 @@ and [PACK-35](#adaptive-creation-and-existing-browser) to all shared tools.
 
 ##### Capture groups — Proposed
 
-Main saves one capture group per observation. The group's ID is the screenshot
-receipt ID. The group contains three receipts: `screenshot`, `dom`, and
+The agent takes a temporary capture to check the current screenshot, page
+structure, and styles. When all three payloads and valid build evidence match
+an original, fully reviewed group in the same capture scope, the agent reuses
+that group without saving a new one. Changed, stale, rejected, or incomplete
+evidence follows the existing review path. Reuse leaves review decisions and
+Send consent unchanged and does not transfer them. The group's ID is the
+screenshot receipt ID. The group contains three receipts: `screenshot`, `dom`, and
 `styles`. Each receipt has its own ID, local path, byte count, and SHA-256 hash.
 All three share the same sanitized source, capture time, document and
 navigation revision, observed state, and render profile.
