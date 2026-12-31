@@ -835,6 +835,14 @@ sent to a model: Send still requires author review and model-use consent.
   run only unfinished work. Reuse valid saved evidence with its review
   status. The Pack still needs all required evidence under
   [PACK-53](#pack-53--coverage-and-completion) before acceptance.
+- When privacy masks leave no pixels available for comparison, keep the
+  component or page state blocked. Do not recommend another comparison of
+  unchanged evidence because it has the same privacy result. Use another
+  reviewed capture of the same state and profile when it passes the existing
+  evidence checks. Otherwise, request one fresh capture only when the product
+  can show the state safely with the current privacy protections. If no safe
+  capture is available, report the blocker to the author without sending raw
+  source details.
 
 **Proposed engineering performance targets:** Sampling is **Planned**. These
 targets measure the capture implementation and do not gate Pack acceptance.

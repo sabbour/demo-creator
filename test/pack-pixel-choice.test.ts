@@ -1,9 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { componentFidelityInputKey, componentPackCoverage } from "../src/shared/pack-component-coverage.js";
-import { packComponentTextOnlyEvidenceV1, packFidelityPolicyV1, packVisualFidelityOutcomeV1 } from "../src/shared/pack-usability.js";
-import { advanceFidelityRepair, componentPackRemainingGaps } from "../src/main/pack-creator-workspace.js";
-import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
+import {
+  packComponentFullyMaskedEvidenceV1,
+  packComponentTextOnlyEvidenceV1,
+  packFidelityPolicyV1,
+  packFullyMaskedComparisonReasonV1,
+  packFullyMaskedComparisonRecoveryV1,
+  packVisualFidelityOutcomeV1,
+} from "../src/shared/pack-usability.js";
+import {
+  advanceFidelityRepair,
+  componentPackRemainingGaps,
+  fidelityRepairAttemptsPerTurn,
+} from "../src/main/pack-creator-workspace.js";
+import {
+  componentPackCaptureHistoryFixture,
+  componentPackEditorFixture,
+} from "./component-pack-editor-fixture.js";
 
 const visual = {
   strictVisual: true,
@@ -160,4 +174,87 @@ test("a warning does not start or consume a repair attempt", () => {
   assert.equal(afterFailure.entry.attemptsThisTurn, 0);
   assert.equal(afterFailure.note.nextStep, "None.");
   assert.equal(afterFailure.note.repaired, false);
+});
+
+test("fully masked comparisons keep safe model and action guidance for components and pages", () => {
+  const snapshot = componentPackCaptureHistoryFixture();
+  const componentResult = snapshot.fidelity![0]!;
+  const component = snapshot.candidate!.output.components.find((item) =>
+    item.componentId === componentResult.componentId)!;
+  snapshot.coveragePlan!.components.find((item) =>
+    item.componentId === component.componentId)!.states["focus-visible"] = {
+    status: "blocked",
+    evidenceIds: [componentResult.evidenceId],
+    reason: "The state is unavailable in the reviewed evidence.",
+  };
+  Object.assign(componentResult, {
+    status: "evidence-missing",
+    differingPixelRatio: null,
+    differingPixels: 0,
+    comparedPixels: 0,
+    maskedPixelRatio: 1,
+    unmaskedShare: 0,
+    reason: `Private source sentinel. ${packFullyMaskedComparisonReasonV1}`,
+  });
+  componentResult.inputKey = componentFidelityInputKey(snapshot, componentResult);
+
+  const componentCoverage = componentPackCoverage(snapshot);
+  const blockedStateAction = componentCoverage.gaps.find((item) =>
+    item.missing === `${component.name}: The state is unavailable in the reviewed evidence.`);
+  assert.equal(
+    blockedStateAction?.suggestedNextAction,
+    "Repair the mismatch, then run a preview comparison again.",
+  );
+  const componentAction = componentCoverage.gaps.find((item) =>
+    item.missing.startsWith(`${component.name}: (${componentResult.profileId}, ${componentResult.stateId})`));
+  assert.equal(componentAction?.suggestedNextAction, packFullyMaskedComparisonRecoveryV1);
+  const componentModelGaps = componentPackRemainingGaps(snapshot);
+  const componentModelGap = componentModelGaps.find((gap) =>
+    gap.startsWith(`${component.name}: (${componentResult.profileId}, ${componentResult.stateId})`));
+  assert.match(componentModelGap ?? "", /Masks cover the whole capture/u);
+  assert.ok(!componentModelGap?.includes("Private source sentinel"));
+
+  const patternResult = snapshot.patternFidelity![0]!;
+  Object.assign(patternResult, {
+    status: "evidence-missing",
+    differingPixelRatio: null,
+    reason: packFullyMaskedComparisonReasonV1,
+  });
+  patternResult.inputKey = componentFidelityInputKey(snapshot, patternResult);
+  const patternFile = snapshot.candidate!.output.files.find((item) =>
+    item.path === "design/patterns.json")!;
+  const patterns = JSON.parse(patternFile.content) as {
+    patterns: Array<{ patternId: string; name: string }>;
+  };
+  const pattern = patterns.patterns.find((item) => item.patternId === patternResult.patternId)!;
+  const patternCoverage = componentPackCoverage(snapshot);
+  const patternAction = patternCoverage.gaps.find((item) =>
+    item.missing.startsWith(`${pattern.name}: (${patternResult.profileId}, ${patternResult.stateId})`));
+  assert.equal(patternAction?.suggestedNextAction, packFullyMaskedComparisonRecoveryV1);
+  assert.ok(componentPackRemainingGaps(snapshot).some((gap) =>
+    gap === `${pattern.name}: (${patternResult.profileId}, ${patternResult.stateId}) ` +
+      packFullyMaskedComparisonReasonV1));
+});
+
+test("full-mask detection and repair guidance preserve the other comparison cases", () => {
+  const fullMask = {
+    status: "evidence-missing" as const,
+    differingPixelRatio: null,
+    differingPixels: 0,
+    comparedPixels: 0,
+    maskedPixelRatio: 1,
+    unmaskedShare: 0,
+  };
+  assert.equal(packComponentFullyMaskedEvidenceV1(fullMask), true);
+  assert.equal(packComponentFullyMaskedEvidenceV1({ ...fullMask, maskedPixelRatio: 0.5 }), true);
+  assert.equal(packComponentFullyMaskedEvidenceV1({ ...fullMask, unmaskedShare: 0.5 }), false);
+  assert.equal(packComponentFullyMaskedEvidenceV1({ ...fullMask, maskedPixelRatio: null }), false);
+  assert.equal(packComponentFullyMaskedEvidenceV1({ ...fullMask, comparedPixels: 1 }), false);
+  const blocked = advanceFidelityRepair(
+    undefined, "turn-1", false, false, packFullyMaskedComparisonRecoveryV1,
+  );
+  assert.equal(blocked.entry.failures, 1);
+  assert.equal(blocked.entry.attemptsThisTurn, 0);
+  assert.equal(blocked.note.attemptsLeft, fidelityRepairAttemptsPerTurn);
+  assert.equal(blocked.note.nextStep, packFullyMaskedComparisonRecoveryV1);
 });

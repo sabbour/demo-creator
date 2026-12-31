@@ -117,6 +117,29 @@ export function packFidelityPolicyV1(
   };
 }
 
+export const packFullyMaskedComparisonReasonV1 =
+  "Masks cover the whole capture, so no pixels were compared.";
+export const packFullyMaskedComparisonRecoveryV1 =
+  "Comparing unchanged evidence again will not work because the same privacy masks still cover it. " +
+  "Use a different reviewed capture of the same state and profile that passes the existing evidence " +
+  "checks, if one is available. Otherwise, request one fresh capture only when the product can show " +
+  "that state safely with the current privacy protections. If no safe view is available, report the " +
+  "blocker to the author.";
+
+export function packComponentFullyMaskedEvidenceV1(input: {
+  status: "matched" | "warning" | "differences-found" | "evidence-missing";
+  differingPixelRatio: number | null;
+  comparedPixels: number;
+  differingPixels: number;
+  maskedPixelRatio: number | null;
+  unmaskedShare?: number | undefined;
+}): boolean {
+  return input.status === "evidence-missing" && input.differingPixelRatio === null &&
+    input.comparedPixels === 0 && input.differingPixels === 0 &&
+    input.maskedPixelRatio !== null && input.maskedPixelRatio > 0 &&
+    input.unmaskedShare === 0;
+}
+
 export function packComponentTextOnlyEvidenceV1(input: {
   differingPixelRatio: number | null;
   comparedPixels: number;

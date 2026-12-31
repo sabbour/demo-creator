@@ -5,8 +5,11 @@ import {
   type PackComponentFidelityResultV1, type PackWorkspaceSnapshotV1,
 } from "./pack-creator.js";
 import {
+  packComponentFullyMaskedEvidenceV1,
   packComponentBuildingBlockTaxonomy,
   packComponentTextOnlyEvidenceV1,
+  packFullyMaskedComparisonReasonV1,
+  packFullyMaskedComparisonRecoveryV1,
   type PackComponentBuildingBlockId,
 } from "./pack-usability.js";
 import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema,
@@ -543,6 +546,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const selected = new Set(output?.selectedEvidenceIds);
   const blockers: string[] = [];
   const residualGaps: string[] = [];
+  const residualRecoveryActions: string[] = [];
   const fidelityMissing: string[] = [];
   const componentCaptureActions = new Map<number, string>();
   const optionalGaps: string[] = [];
@@ -729,6 +733,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         missing.push(name);
       } else if (state.status === "blocked") {
         residualGaps.push(`${label}: ${state.reason}`);
+        residualRecoveryActions.push("Repair the mismatch, then run a preview comparison again.");
       }
     }
     stateCount += requiredStates.length - missing.length;
@@ -797,11 +802,15 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
               (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length)) {
             residualGaps.push(`${component.name}: (${profileId}, ${stateId}) ${result.reason ??
               "the text check does not cover every unmasked pixel"}`);
+            residualRecoveryActions.push("Repair the mismatch, then run a preview comparison again.");
           } else if (result.status === "matched") {
             componentMatches.push(key(id, profileId, stateId));
           } else if (result.status === "differences-found" || result.status === "evidence-missing") {
             residualGaps.push(`${component.name}: (${profileId}, ${stateId}) ${
               componentFidelityReason(result, result.reason) ?? `the ${stateLabel(stateId)} state differs`}`);
+            residualRecoveryActions.push(packComponentFullyMaskedEvidenceV1(result)
+              ? packFullyMaskedComparisonRecoveryV1
+              : "Repair the mismatch, then run a preview comparison again.");
           }
         }
       }
@@ -840,6 +849,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         } else if (result.status === "differences-found" || result.status === "evidence-missing") {
           residualGaps.push(`${pattern.name}: (${item.profileId}, ${item.stateId}) ${
             result.reason ?? "the page differs from the reviewed screenshot"}`);
+          residualRecoveryActions.push(result.reason === packFullyMaskedComparisonReasonV1
+            ? packFullyMaskedComparisonRecoveryV1
+            : "Repair the mismatch, then run a preview comparison again.");
         }
       }
     }
@@ -971,7 +983,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     ...residualGaps.map((missing, index) => ({
       itemId: `fidelity-mismatch-${index + 1}`,
       missing,
-      suggestedNextAction: "Repair the mismatch, then run a preview comparison again.",
+      suggestedNextAction: residualRecoveryActions[index] ?? "Repair the mismatch, then run a preview comparison again.",
     })),
   ];
   return {

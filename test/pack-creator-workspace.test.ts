@@ -54,7 +54,11 @@ import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.
 import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackProgress, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
 import { packCaptureCoordinator } from "../src/main/pack-capture-coordinator.js";
 import { componentFidelityInputKey, componentPackCoverage, requiredCaptureReviewEvidenceIds } from "../src/shared/pack-component-coverage.js";
-import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
+import {
+  packComponentBuildingBlockTaxonomy,
+  packFullyMaskedComparisonReasonV1,
+  packFullyMaskedComparisonRecoveryV1,
+} from "../src/shared/pack-usability.js";
 import { componentPackCaptureHistoryFixture, componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
@@ -2325,7 +2329,7 @@ test("production page-pattern comparison opens and compares a multi-component fu
     compareOpenFidelityCases: (window: ReferenceBrowserWindow) => Promise<{
       compared: number;
       missingComponents: Array<{ componentId: string; status: string; nextStep: string }>;
-      differences: Array<{ componentId?: string }>;
+      differences: Array<Record<string, unknown>>;
       unchangedTotal: number;
       unchangedDifferences: Array<Record<string, unknown>>;
     }>;
@@ -2455,6 +2459,52 @@ test("production page-pattern comparison opens and compares a multi-component fu
     { x: 16, y: 0, width: 48, height: 32, differingPixels: 420 },
   ]);
   assert.ok(!("reason" in automatic.unchangedDifferences[0]!), "saved text is not forwarded");
+  const patternCase = {
+    evidenceId: "evidence-page",
+    patternId: "overview-page",
+    profileId: "desktop-light",
+    stateId: "default",
+  };
+  const serviceSnapshot = (openPattern.service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+  serviceSnapshot.patternFidelity = [{
+    ...patternCase,
+    status: "evidence-missing",
+    threshold: 0.05,
+    differingPixelRatio: null,
+    dimensionDelta: { width: 0, height: 0 },
+    structureDifferences: [],
+    evidencePaths: [],
+    reason: packFullyMaskedComparisonReasonV1,
+    comparedAt: new Date().toISOString(),
+    inputKey: componentFidelityInputKey(serviceSnapshot, patternCase),
+  }];
+  await (openPattern.service as unknown as {
+    recordFidelityComparison: (
+      binding: ReturnType<typeof makeBinding>,
+      input: PackFidelityComparisonInputV1,
+    ) => Promise<PackWorkspaceSnapshotV1>;
+  }).recordFidelityComparison(makeBinding(harness.service.currentSnapshot(harness.window)!), {
+    ...componentCase, evidenceId: region.evidenceId,
+    previewPng: makePng(),
+    comparison: {
+      status: "evidence-missing", threshold: 0.05, colorThreshold: 0.1,
+      width: 2, height: 1, comparedPixels: 0, differingPixels: 0,
+      differingPixelRatio: null, maskedPixels: 2, maskedPixelRatio: 1,
+      unmaskedShare: 0, dimensionDelta: { width: 0, height: 0 },
+      gap: packFullyMaskedComparisonReasonV1,
+      nextStep: packFullyMaskedComparisonRecoveryV1,
+      overlayPng: null,
+    },
+  });
+  const maskedBatch = await outer.compareOpenFidelityCases(harness.window);
+  const maskedPage = maskedBatch.unchangedDifferences.find((item) =>
+    item.patternId === "overview-page");
+  assert.equal(maskedPage?.reason, packFullyMaskedComparisonReasonV1);
+  assert.equal(maskedPage?.nextStep, packFullyMaskedComparisonRecoveryV1);
+  const maskedUnchanged = maskedBatch.unchangedDifferences.find((item) =>
+    item.componentId === "overview");
+  assert.equal(maskedUnchanged?.reason, packFullyMaskedComparisonReasonV1);
+  assert.equal(maskedUnchanged?.nextStep, packFullyMaskedComparisonRecoveryV1);
   const current = harness.service.currentSnapshot(harness.window)!;
   const changed = openPattern.service.replaceCandidate({
     ...current.candidate!.output,

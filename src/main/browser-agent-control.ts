@@ -263,6 +263,8 @@ export interface BrowserAgentControlOptions {
     status: "matched" | "warning" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: Array<{ field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step" | "text"; expected: string; actual: string }>;
+    reason?: string | null;
+    nextStep?: string;
   }>;
 }
 
