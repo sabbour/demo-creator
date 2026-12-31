@@ -9333,7 +9333,9 @@ async function realPackCaptureReviewHarness(t: TestContext) {
     });
     maskNextCapture = false;
     assert.equal(typeof raw, "string", JSON.stringify(raw));
-    return JSON.parse(raw as string) as { evidenceId: string; review: string };
+    return JSON.parse(raw as string) as {
+      evidenceId: string; review: string; groupReview?: string; groupReviewNote?: string;
+    };
   };
   const accept = async (evidenceId: string) => {
     const current = service.currentSnapshot(base.window)!;
@@ -9489,6 +9491,9 @@ test("real PackStore retains two fidelity comparisons and links a masked accepte
   assert.equal(pendingGroup.filter((item) =>
     item.representation === "dom" || item.representation === "styles").every((item) =>
     item.review === "pending"), true);
+  assert.equal(h.newCapture.review, "auto-masked");
+  assert.equal(h.newCapture.groupReview, "pending");
+  assert.match(h.newCapture.groupReviewNote!, /page structure and styles.*Do not recapture/u);
 
   const accepted = await h.accept(h.newCapture.evidenceId);
   const linked = accepted.candidate!.output.components.find((item) => item.componentId === "overview")!;
@@ -9795,6 +9800,8 @@ test("Stop and capture rejection end an Autopilot review wait without another tu
       if (decision === "reject") {
         assert.equal(h.harness.service.currentSnapshot(h.harness.window)!.selectedEvidence
           .find((item) => item.evidenceId === capture.evidenceId)?.review, "rejected");
+        assert.equal(state.messages.at(-1)?.status, "stopped");
+        assert.match(state.messages.at(-1)!.text, /Autopilot stopped.*rejected.*rejection was saved/u);
       }
     } finally {
       h.firstRelease.resolve();
@@ -9906,6 +9913,83 @@ test("an optional pending capture does not hold up the final required Autopilot 
     assert.equal(h.prompts.length, 2);
     h.secondRelease.resolve();
     await h.send;
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("Stop clears a subsequent Autopilot turn and an in-between continuation snapshot", async () => {
+  for (const stage of ["turn", "between"] as const) {
+    const h = await captureReviewAutopilotHarness();
+    try {
+      const capture = await h.capture();
+      h.firstRelease.resolve();
+      await h.waitForPause();
+      if (stage === "between") {
+        const reached = deferred<void>();
+        const release = deferred<void>();
+        const original = h.harness.service.preparePackChat.bind(h.harness.service);
+        h.harness.service.preparePackChat = async (window, request) => {
+          if (typeof request === "object" && request && "message" in request &&
+              String(request.message).startsWith("Continuing")) {
+            reached.resolve();
+            await release.promise;
+          }
+          return original(window, request);
+        };
+        await h.decide(capture.evidenceId);
+        await reached.promise;
+        const active = h.harness.service.currentActivePackChatRequest(h.harness.window)!;
+        assert.equal(active.requestId, h.review.reviewId);
+        await h.stop();
+        release.resolve();
+      } else {
+        await h.decide(capture.evidenceId);
+        await h.secondStarted.promise;
+        const active = h.harness.service.currentActivePackChatRequest(h.harness.window)!;
+        assert.notEqual(active.requestId, h.review.reviewId);
+        await h.harness.service.stopPackChat(h.harness.window, {
+          binding: active.binding, requestId: active.requestId,
+        });
+        h.secondRelease.resolve();
+      }
+      await h.send;
+      assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window), null);
+      assert.equal(h.prompts.length, stage === "turn" ? 2 : 1);
+    } finally {
+      h.firstRelease.resolve();
+      h.secondRelease.resolve();
+      h.harness.destroy();
+    }
+  }
+});
+
+test("a saved rejection claims its Autopilot pause before a concurrent Stop", async () => {
+  const h = await captureReviewAutopilotHarness();
+  try {
+    const capture = await h.capture();
+    h.firstRelease.resolve();
+    await h.waitForPause();
+    const reached = deferred<void>();
+    const release = deferred<void>();
+    const original = h.harness.store.saveChat;
+    h.harness.store.saveChat = async (state, revision, kind) => {
+      if (state.messages.some((message) => message.text.startsWith("Autopilot stopped because"))) {
+        reached.resolve();
+        await release.promise;
+      }
+      return original(state, revision, kind);
+    };
+    const rejecting = h.decide(capture.evidenceId, "reject");
+    await reached.promise;
+    await assert.rejects(h.stop(), /changed before it could stop/u);
+    release.resolve();
+    await rejecting;
+    const state = await h.send;
+    assert.equal(state.messages.filter((message) => message.status === "stopped").length, 1);
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window), null);
   } finally {
     h.firstRelease.resolve();
     h.secondRelease.resolve();
