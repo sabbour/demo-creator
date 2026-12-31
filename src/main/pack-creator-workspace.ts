@@ -491,6 +491,23 @@ interface ActivePackLibraryChatRequest extends PendingPackLibraryChatReview {
   stateRevision: number;
 }
 
+interface ComponentCoverageProgress {
+  bestCoverage: number[];
+  matchedCases: Set<string>;
+  turnsWithoutCoverage: number;
+}
+
+interface ComponentContinueApproval {
+  choiceId: string;
+  binding: PackWorkspaceBindingV1;
+  ownerGeneration: number | undefined;
+  workspace: OpenPackWorkspace;
+  review: PackChatReviewV1;
+  nextCount: number;
+  autopilot: boolean;
+  coverageProgress: ComponentCoverageProgress;
+}
+
 interface ActivePackChoiceRequest {
   controller: AbortController;
   requestId: string;
@@ -1304,6 +1321,25 @@ export function advanceFidelityRepair(
 
 /** Automatic continues of one Component Pack request, and of each batch the author approves. */
 export const componentPackAutoContinueLimit = 5;
+const componentContinueChoice: PackChoiceSpecV1 = {
+  question: `The Pack is not complete yet. Continue for ${componentPackAutoContinueLimit} more turns?`,
+  options: [
+    { optionId: "continue-pack", label: "Continue", effect: "answer" },
+    { optionId: "stop-pack", label: "Stop here", effect: "skip" },
+  ],
+};
+
+function isStoredComponentContinueChoice(message: PackChatMessageV1 | undefined, card: PackChoiceCardV1): boolean {
+  return message?.role === "assistant" && message.requestId === card.requestId &&
+    /^Automatic continuation paused after \d+ continues\.$/u.test(message.text) &&
+    !card.changeSetId && !card.target && card.question === componentContinueChoice.question &&
+    card.details.length === 1 && card.details[0]!.startsWith("Remaining gaps: ") &&
+    card.options.length === componentContinueChoice.options.length &&
+    componentContinueChoice.options.every(({ optionId, label, effect }, index) => {
+      const option = card.options[index]!;
+      return option.optionId === optionId && option.label === label && option.effect === effect;
+    });
+}
 
 /**
  * Track draft changes separately from completed coverage. Editing files alone can prepare a
@@ -1819,13 +1855,7 @@ export class PackCreatorWorkspaceService {
   private readonly fidelityRepairs = new WeakMap<ReferenceBrowserWindow, Map<string, FidelityRepairEntry>>();
   /** Captured text and icons by evidence ID, kept in memory for comparison fixtures. */
   private readonly capturedContent = new Map<string, CapturedContent>();
-  private readonly componentContinueApprovals = new WeakMap<ReferenceBrowserWindow, {
-    choiceId: string;
-    workspace: OpenPackWorkspace;
-    review: PackChatReviewV1;
-    turnId: string;
-    nextCount: number;
-  }>();
+  private readonly componentContinueApprovals = new WeakMap<ReferenceBrowserWindow, ComponentContinueApproval>();
   private readonly iconWorkspaceTaskFiles = new WeakMap<
     ReferenceBrowserWindow,
     { key: string; files: PackSourceFileV1[] }
@@ -10192,6 +10222,7 @@ export class PackCreatorWorkspaceService {
         let change: PackChatStateV1["changeSets"][number] |
           NonNullable<PackIntakeStateV1["changeSets"]>[number] | undefined;
         let option!: PackChoiceCardV1["options"][number];
+        let storedContinueChoice = false;
         if (request.owner.kind === "pack-intake") {
           const reserved = this.reserveIntakeChoice(
             this.requirePackIntake(window, request.owner.intakeId), request);
@@ -10208,6 +10239,7 @@ export class PackCreatorWorkspaceService {
             card = reserved.card;
             option = reserved.option;
             change = reserved.change;
+            storedContinueChoice = reserved.storedContinueChoice;
             return reserved.state;
           });
         }
@@ -10231,7 +10263,7 @@ export class PackCreatorWorkspaceService {
               PackCreatorWorkspaceService["resolvePackWorkspaceChoice"]
             >[1], card, option,
               change as PackChatStateV1["changeSets"][number] | undefined,
-              controller.signal, card.modelId);
+              controller.signal, storedContinueChoice);
       } catch (error) {
         await this.settleFailedPackChoice(window, active, request.choiceId, controller.signal.aborted)
           .catch(() => undefined);
@@ -10288,7 +10320,7 @@ export class PackCreatorWorkspaceService {
     state: PackChatStateV1,
     request: import("../shared/pack-chat.js").ResolvePackChoiceRequestV1,
   ): { state: PackChatStateV1; card: PackChoiceCardV1; option: PackChoiceCardV1["options"][number];
-    change: PackChatStateV1["changeSets"][number] | undefined } {
+    change: PackChatStateV1["changeSets"][number] | undefined; storedContinueChoice: boolean } {
     const message = state.messages.find((item) => item.choice?.choiceId === request.choiceId);
     const card = message?.choice;
     const option = card?.options.find((item) => item.optionId === request.optionId);
@@ -10315,6 +10347,7 @@ export class PackCreatorWorkspaceService {
 
     return {
       card, option, change,
+      storedContinueChoice: isStoredComponentContinueChoice(message, card),
       state: {
         ...state,
         messages: state.messages.map((item) => item.choice?.choiceId === request.choiceId
@@ -10429,21 +10462,40 @@ export class PackCreatorWorkspaceService {
     option: PackChoiceCardV1["options"][number],
     change: PackChatStateV1["changeSets"][number] | undefined,
     signal: AbortSignal,
-    modelId?: string,
+    storedContinueChoice: boolean,
   ): Promise<ResolvePackChoiceResultV1> {
     let binding = request.owner.binding;
-    this.requirePackChatWorkspace(window, binding);
+    const modelId = card.modelId;
     const approval = this.componentContinueApprovals.get(window);
-    if (approval?.choiceId === card.choiceId) {
-      this.componentContinueApprovals.delete(window);
-      await this.resolveWorkspaceChoiceRecord(window, binding.workspaceId, card.choiceId, option.optionId, "resolved");
-      const activeRequestId = option.optionId === "continue-pack"
-        ? await this.continueApprovedComponentPack(window, approval)
-        : null;
-      const chat = await this.options.store.loadChat(binding.workspaceId, "components");
-      return { kind: "pack-workspace", snapshot: this.currentChoiceSnapshot(window, binding),
+    const matchesApproval = approval?.choiceId === card.choiceId;
+    if ((matchesApproval || storedContinueChoice) &&
+        (option.optionId === "continue-pack" || option.optionId === "stop-pack")) {
+      const workspace = this.openWorkspaces.get(window);
+      if (matchesApproval) this.componentContinueApprovals.delete(window);
+      const chat = await this.mutatePackChat(window, binding.workspaceId, (state) => ({
+        ...state,
+        messages: state.messages.map((message) => message.choice?.choiceId === card.choiceId
+          ? { ...message, choice: { ...message.choice, status: "resolved" } } : message),
+      }));
+      const activeRequestId = option.optionId === "stop-pack" ? null
+        : matchesApproval && card.owner.kind === "pack-workspace" &&
+          samePackChatBinding(approval.binding, card.owner.binding)
+          ? await this.continueApprovedComponentPack(window, approval, chat, signal)
+          : undefined;
+      const currentSnapshot = () => {
+        if (this.openWorkspaces.get(window) !== workspace) throw new Error("The Pack workspace changed.");
+        return this.currentChoiceSnapshot(window, binding);
+      };
+      if (activeRequestId === undefined) {
+        const stale = await this.markWorkspaceChoiceStale(window, binding.workspaceId, card.choiceId,
+          "This continuation approval expired. Select Interactive or Autopilot in Pack Chat, then send a new message to continue.");
+        return { kind: "pack-workspace", snapshot: currentSnapshot(),
+          chat: stale, activeRequestId: null };
+      }
+      return { kind: "pack-workspace", snapshot: currentSnapshot(),
         chat, activeRequestId };
     }
+    this.requirePackChatWorkspace(window, binding);
     if (option.effect === "skip") {
       await this.mutatePackChat(window, binding.workspaceId, (state) => ({
         ...state,
@@ -10796,9 +10848,11 @@ export class PackCreatorWorkspaceService {
       binding: PackWorkspaceBindingV1,
     ): PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 {
       const workspace = this.currentPackChatWorkspace(window);
-      if (workspace?.kind === "icons") return workspace.service.currentSnapshot(window)!;
-      if (workspace?.kind === "component") return workspace.workspace.service.currentSnapshot();
-      throw new Error("The Pack workspace changed.");
+      const snapshot = workspace?.kind === "icons"
+        ? workspace.service.currentSnapshot(window)
+        : workspace?.workspace.service.currentSnapshot();
+      if (snapshot?.workspaceId !== binding.workspaceId) throw new Error("The Pack workspace changed.");
+      return snapshot;
     }
 
     private async continueAfterChoice(
@@ -12407,6 +12461,7 @@ export class PackCreatorWorkspaceService {
     if (continuation) continuation.stopped = true;
     this.clearComponentReviewPause(window);
     this.componentContinuations.delete(window);
+    this.componentContinueApprovals.delete(window);
     const active = this.activePackChatRequests.get(window);
     if (active) this.cancelPendingPackChatSteering(active);
     active?.controller.abort();
@@ -12803,7 +12858,8 @@ export class PackCreatorWorkspaceService {
     review: PackChatReviewV1,
     first: Promise<PackChatStateV1>,
     progressBefore: ReturnType<typeof componentPackProgress>,
-    approved?: { turnId: string; firstCount: number; limit: number; autopilot?: boolean },
+    approved?: { turnId: string; firstCount: number; limit: number; autopilot: boolean;
+      coverageProgress?: ComponentCoverageProgress },
   ): Promise<PackChatStateV1> {
     let finish!: () => void;
     const loop: ComponentPackContinuation = {
@@ -12822,9 +12878,12 @@ export class PackCreatorWorkspaceService {
       let state = await first;
       let turnId = approved?.turnId ?? review.reviewId;
       let previous = progressBefore;
-      const bestCoverage = [...progressBefore.coverage];
-      const matchedCases = new Set(progressBefore.matchedCases);
-      let turnsWithoutCoverage = 0;
+      const coverageProgress = approved?.coverageProgress ?? {
+        bestCoverage: [...progressBefore.coverage],
+        matchedCases: new Set(progressBefore.matchedCases),
+        turnsWithoutCoverage: 0,
+      };
+      const { bestCoverage, matchedCases } = coverageProgress;
       let recoveredAfterGuardStop = false;
       const firstCount = approved?.firstCount ?? 1;
       const limit = approved?.limit ?? componentPackAutoContinueLimit;
@@ -13001,15 +13060,18 @@ export class PackCreatorWorkspaceService {
             bestCoverage[index] = Math.max(bestCoverage[index]!, value);
           });
           progress.matchedCases.forEach((item) => matchedCases.add(item));
-          turnsWithoutCoverage = improved ? 0 : turnsWithoutCoverage + 1;
-          if (turnsWithoutCoverage >= 3) {
+          coverageProgress.turnsWithoutCoverage = improved ? 0 : coverageProgress.turnsWithoutCoverage + 1;
+          if (coverageProgress.turnsWithoutCoverage >= 3) {
             return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
               "Automatic continuation stopped after three turns without improving coverage. " +
               `Remaining gaps: ${listedGaps(gaps, 10)}`);
           }
         }
         if (count > limit) {
-          return await this.askToContinueComponentPack(window, workspace, review, turnId, gaps, count);
+          return await this.askToContinueComponentPack(
+            window, workspace, review, turnId, gaps, count, loop.ownerGeneration,
+            approved?.autopilot ?? false, coverageProgress,
+          );
         }
         previous = progress;
         const binding = this.bindingForPackChatWorkspace(window, { kind: "component", workspace });
@@ -13102,22 +13164,20 @@ export class PackCreatorWorkspaceService {
     turnId: string,
     gaps: string[],
     nextCount: number,
+    ownerGeneration: number | undefined,
+    autopilot: boolean,
+    coverageProgress: ComponentCoverageProgress,
   ): Promise<PackChatStateV1> {
     const snapshot = workspace.service.currentSnapshot();
-    const card = choiceCard(turnId, { kind: "pack-workspace", binding: packChatBinding(snapshot) }, {
-      question: `The Pack is not complete yet. Continue for ${componentPackAutoContinueLimit} more turns?`,
-      options: [
-        { optionId: "continue-pack", label: "Continue", effect: "answer" },
-        { optionId: "stop-pack", label: "Stop here", effect: "skip" },
-      ],
-    }, {
+    const binding = packChatBinding(snapshot);
+    const card = choiceCard(turnId, { kind: "pack-workspace", binding }, componentContinueChoice, {
       details: [
         `Remaining gaps: ${listedGaps(gaps, 8)}`.slice(0, 2048),
       ],
       ...(review.modelId ? { modelId: review.modelId } : {}),
     });
     this.componentContinueApprovals.set(window, {
-      choiceId: card.choiceId, workspace, review, turnId, nextCount,
+      choiceId: card.choiceId, binding, ownerGeneration, workspace, review, nextCount, autopilot, coverageProgress,
     });
     this.options.recordLifecycle?.("pack-continuation-pause", {
       correlationId: `${turnId}:${card.choiceId}`,
@@ -13144,38 +13204,59 @@ export class PackCreatorWorkspaceService {
    */
   private async continueApprovedComponentPack(
     window: ReferenceBrowserWindow,
-    approval: { workspace: OpenPackWorkspace; review: PackChatReviewV1; nextCount: number },
-  ): Promise<string | null> {
-    const { workspace, review, nextCount } = approval;
-    if (this.openWorkspaces.get(window) !== workspace) return null;
+    approval: ComponentContinueApproval,
+    chat: PackChatStateV1,
+    signal: AbortSignal,
+  ): Promise<string | null | undefined> {
+    const { workspace, review, nextCount, autopilot, binding, coverageProgress } = approval;
+    const approvalIsCurrent = () => {
+      const owner = this.options.browserOwners.getBinding(window);
+      return this.openWorkspaces.get(window) === workspace && owner !== null && owner === workspace.owner &&
+        owner.ownerGeneration === approval.ownerGeneration &&
+        samePackChatBinding(binding, workspaceBinding(workspace.service.currentSnapshot()));
+    };
+    signal.throwIfAborted();
+    if (!approvalIsCurrent()) return undefined;
     const snapshot = workspace.service.currentSnapshot();
-    const chat = await this.options.store.loadChat(snapshot.workspaceId, "components");
     if (chat.changeSets.some((changeSet) => changeSet.status === "proposed")) return null;
     const gaps = componentPackRemainingGaps(snapshot);
     if (!gaps.length) return null;
     const limit = nextCount - 1 + componentPackAutoContinueLimit;
-    const binding = this.bindingForPackChatWorkspace(window, { kind: "component", workspace });
     const unpinnedPackReferences = unpinnedPackReferencesForContinuation(chat, snapshot);
-    const next = await this.preparePackChat(window, {
-      binding,
-      message: `Continuing (${nextCount} of ${limit})… Keep working through the ` +
-        `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}`,
-      modelId: review.modelId,
-      preserveDraft: true,
-      packReferences: unpinnedPackReferences,
-    });
+    let next: PackChatReviewV1;
+    try {
+      next = await this.preparePackChat(window, {
+        binding,
+        message: `Continuing (${nextCount} of ${limit})… Keep working through the ` +
+          `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}` +
+          (autopilot ? listedCoverageActions(snapshot, gaps) : ""),
+        modelId: review.modelId,
+        preserveDraft: true,
+        mode: autopilot ? "autopilot" : "interactive",
+        packReferences: unpinnedPackReferences,
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!approvalIsCurrent()) return undefined;
+      throw error;
+    }
+    const pending = this.pendingPackChatReviews.get(window);
+    if (signal.aborted || !approvalIsCurrent()) {
+      if (pending?.review.reviewId === next.reviewId) this.pendingPackChatReviews.delete(window);
+      signal.throwIfAborted();
+      return undefined;
+    }
     this.options.recordLifecycle?.("pack-continuation-resume", {
       correlationId: `${approval.review.reviewId}:${next.reviewId}`,
       requestId: next.reviewId,
       parentRequestId: approval.review.reviewId,
       reason: "continuation-limit",
     });
-    const pending = this.pendingPackChatReviews.get(window);
     if (pending?.review.reviewId === next.reviewId) pending.continuationOf = next.reviewId;
     const first = this.sendPackChat(window, { binding, reviewId: next.reviewId });
     void this.continueComponentPackWhileProgressing(
       window, workspace, review, first, componentPackProgress(snapshot),
-      { turnId: next.reviewId, firstCount: nextCount + 1, limit },
+      { turnId: next.reviewId, firstCount: nextCount + 1, limit, autopilot, coverageProgress },
     ).catch(() => undefined);
     return next.reviewId;
   }
