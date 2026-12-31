@@ -791,7 +791,7 @@ function currentFidelityEvidencePaths(
   result: PackComponentFidelityResultV1 | PackPatternFidelityResultV1,
 ): string[] {
   const paths = new Set(result.evidencePaths);
-  const matching = matchingFidelityCasePaths(current, result, (value) => {
+  const matches = (value: Record<string, unknown>) => {
     if (value.evidenceId !== result.evidenceId || !same(value.dimensionDelta, result.dimensionDelta) ||
         value.differingPixelRatio !== result.differingPixelRatio) return false;
     if (value.threshold !== undefined && value.threshold !== result.threshold) return false;
@@ -807,11 +807,16 @@ function currentFidelityEvidencePaths(
         value.maskedPixelRatio === result.maskedPixelRatio &&
         (!result.textDifferences || same(value.textDifferences ?? [], result.textDifferences))
       : same(value.structureDifferences, result.structureDifferences);
-  });
-  if (matching.some((path) => paths.has(path))) {
-    return [...paths].filter((path) => path !== "checks/fidelity.json")
-      .concat(paths.has("checks/fidelity.json") ? ["checks/fidelity.json"] : []);
+  };
+  for (const path of paths) {
+    const file = current.files.find((item) => item.path === path);
+    const value = file && fidelityCaseArtifact(path, file.bytes);
+    if (value && matches(value)) {
+      return [...paths].filter((path) => path !== "checks/fidelity.json")
+        .concat(paths.has("checks/fidelity.json") ? ["checks/fidelity.json"] : []);
+    }
   }
+  const matching = matchingFidelityCasePaths(current, result, matches);
   if (matching.length > 1) {
     throw new PackCreatorError("required-evidence", "The saved Pack has ambiguous fidelity comparison evidence.");
   }
@@ -871,13 +876,20 @@ function retainFidelityEvidence(
     ? currentFidelityEvidencePaths(current, result) : result.evidencePaths))]
     .filter((path) => path !== "checks/fidelity.json" && (next.manifest.schemaVersion !== 3 ||
       !current?.manifest.files.some((record) => record.path === path && packInventoryContainsCapturePixels([record]))));
-  if (!current || !results.some((result) => result.evidencePaths.length)) return next;
+  if (!current || (!paths.length && !results.some((result) => result.evidencePaths.length))) return next;
+  const copied = fidelityEvidenceFiles(current, paths, sha256);
+  const existing = next.manifest.validation.find((record) => record.check === "fidelity")?.evidencePaths ?? [];
+  const packagePaths = next.files.filter((file) => file.path.startsWith("checks/fidelity/")).map((file) => file.path);
+  if (paths.length && paths.every((path) => packagePaths.includes(path) && existing.includes(path)) &&
+      packagePaths.every((path) => paths.includes(path)) && copied.files.every((file) =>
+        next.files.some((item) => item.path === file.path && Buffer.from(item.bytes).equals(Buffer.from(file.bytes))))) {
+    return next;
+  }
   const manifest = structuredClone(next.manifest);
   const files = next.files.filter((file) =>
     file.path !== "checks/fidelity.json" && !file.path.startsWith("checks/fidelity/"));
   manifest.files = manifest.files.filter((file) =>
     file.path !== "checks/fidelity.json" && !file.path.startsWith("checks/fidelity/"));
-  const copied = fidelityEvidenceFiles(current, paths, sha256);
   files.push(...copied.files);
   manifest.files.push(...copied.records);
   const prior = manifest.validation.find((record) => record.check === "fidelity")!;
@@ -1113,6 +1125,7 @@ export class PackCreatorService {
   private lastValidationBinding: string | null = null;
   private activePreview: ActivePreview | undefined;
   private savingReference = false;
+  private savingEvidenceReview = false;
   private persisted: PackStoreExpectedV1;
   private persistedConsumerCheck: PackWorkspaceSnapshotV1["consumerCheck"];
   /** A revision that differs from the saved files only in preview state. */
@@ -1497,15 +1510,24 @@ export class PackCreatorService {
           };
         })()
       : null;
-    if (nextCandidate) {
-      this.draftPackage = buildDraftPackage(
-        nextCandidate.output,
-        nextCandidate.candidateId,
-        nextCandidate.revision,
-        this.evidenceMaterials,
-        this.sha256,
-        captureSession,
-      );
+    if (nextCandidate && this.draftPackage) {
+      const nextFidelity = captureSession && !captureSession.frozen && this.snapshot.captureSession?.frozen
+        ? [] : fidelity;
+      const nextPatternFidelity = captureSession && !captureSession.frozen && this.snapshot.captureSession?.frozen
+        ? [] : patternFidelity;
+      const priorFidelity = this.draftPackage.manifest.validation.find((item) => item.check === "fidelity");
+      const resetFidelity = !nextFidelity.length && !nextPatternFidelity.length && !!priorFidelity?.evidencePaths.length;
+      const next = nextCandidate === candidate && this.draftPackage.manifest.build.status === "not-run" && !resetFidelity
+        ? finishDraftPackage(updateCaptureReferences(this.draftPackage.manifest, (receipt) => {
+          const selected = selectedEvidence.find((item) => item.evidenceId === receipt.evidenceId);
+          return selected ? (receipt.schemaVersion === 3
+            ? format3Reference(selected)
+            : { ...selected, schemaVersion: 1 }) as typeof receipt : receipt;
+        }, captureSession), this.draftPackage.files, this.sha256)
+        : buildDraftPackage(nextCandidate.output, nextCandidate.candidateId, nextCandidate.revision,
+          this.evidenceMaterials, this.sha256, captureSession);
+      this.draftPackage = retainFidelityEvidence(this.draftPackage, next,
+        [...nextFidelity, ...nextPatternFidelity], this.sha256);
     }
     this.setSnapshot({
       ...this.snapshot,
@@ -1560,6 +1582,68 @@ export class PackCreatorService {
     });
     if (review === "reviewed") this.reconcileCaptureLinks();
     return this.currentSnapshot();
+  }
+
+  async saveDraftEvidenceReview(
+    evidenceId: string,
+    review: "reviewed" | "rejected",
+    binding: PackWorkspaceBindingV1,
+    options?: { groupTextReviewed?: boolean },
+    assertOwnerCurrent?: () => void,
+    onCommitted?: (snapshot: PackWorkspaceSnapshotV1) => void,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    this.assertNoOperation("Wait for the current Pack operation before reviewing evidence.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before reviewing evidence.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before reviewing evidence.");
+    }
+    this.savingEvidenceReview = true;
+    try {
+      let committed = false;
+      const store = {
+        saveDraft: async (...args: Parameters<PackCreatorServiceDependencies["store"]["saveDraft"]>) => {
+          await this.dependencies.store.saveDraft(...args);
+          committed = true;
+        },
+        saveBrief: async (...args: Parameters<PackCreatorServiceDependencies["store"]["saveBrief"]>) => {
+          await this.dependencies.store.saveBrief(...args);
+          committed = true;
+        },
+        saveReferenceAndBrief: (...args: Parameters<PackCreatorServiceDependencies["store"]["saveReferenceAndBrief"]>) =>
+          this.dependencies.store.saveReferenceAndBrief(...args),
+      };
+      const staged = new PackCreatorService(this.snapshot, { ...this.dependencies, store },
+        this.draftPackage, this.workspaceSaved, [...this.evidenceMaterials.values()]);
+      staged.persisted = { ...this.persisted };
+      staged.persistedConsumerCheck = this.persistedConsumerCheck;
+      staged.missingEvidence.clear();
+      for (const id of this.missingEvidence) staged.missingEvidence.add(id);
+      for (const id of this.changedEvidence) staged.changedEvidence.add(id);
+      const updated = staged.setDraftEvidenceReview(evidenceId, review, binding, options);
+      const assertCurrent = () => {
+        if (committed) return;
+        if (!same(binding, this.currentBinding())) {
+          throw new PackCreatorError("stale-identity", "The Pack workspace changed before saving the capture review.");
+        }
+        assertOwnerCurrent?.();
+      };
+      if (updated.candidate) await staged.saveDraft(staged.currentBinding(), assertCurrent);
+      else await staged.saveBrief(staged.currentBinding(), assertCurrent);
+      onCommitted?.(staged.currentSnapshot());
+      this.snapshot = staged.snapshot;
+      this.draftPackage = staged.draftPackage;
+      this.evidenceMaterials = staged.evidenceMaterials;
+      this.missingEvidence.clear();
+      for (const id of staged.missingEvidence) this.missingEvidence.add(id);
+      this.changedEvidence.clear();
+      this.workspaceSaved = staged.workspaceSaved;
+      this.persisted = staged.persisted;
+      this.persistedConsumerCheck = staged.persistedConsumerCheck;
+      this.publishSnapshot(this.snapshot);
+      return this.currentSnapshot();
+    } finally {
+      this.savingEvidenceReview = false;
+    }
   }
 
   updateCreationTask(taskValue: PackCreationTaskV1): PackWorkspaceSnapshotV1 {
@@ -2062,9 +2146,14 @@ export class PackCreatorService {
       }
     }
     const candidate = this.snapshot.candidate;
+    const nextInputs = { ...this.snapshot, selectedEvidence: receipts };
+    const fidelity = (this.snapshot.fidelity ?? []).filter((item) =>
+      ids.includes(item.evidenceId) && item.inputKey === componentFidelityInputKey(nextInputs, item));
+    const patternFidelity = (this.snapshot.patternFidelity ?? []).filter((item) =>
+      ids.includes(item.evidenceId) && item.inputKey === componentFidelityInputKey(nextInputs, item));
     // A new selection clears the build, so the materialized package must drop its build too.
     if (candidate && this.draftPackage && this.draftPackage.manifest.build.status !== "not-run") {
-      this.draftPackage = buildDraftPackage(
+      const next = buildDraftPackage(
         candidate.output,
         candidate.candidateId,
         candidate.revision,
@@ -2072,6 +2161,7 @@ export class PackCreatorService {
         this.sha256,
         this.snapshot.captureSession,
       );
+      this.draftPackage = retainFidelityEvidence(this.draftPackage, next, [...fidelity, ...patternFidelity], this.sha256);
     } else if (candidate && this.draftPackage) {
       const manifest = this.draftPackage.manifest;
       const update = <T extends CaptureReference>(receipt: T): T => {
@@ -2096,8 +2186,8 @@ export class PackCreatorService {
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: [],
       browser: null,
-      fidelity: [],
-      patternFidelity: [],
+      fidelity,
+      patternFidelity,
       consumerCheck: null,
     });
     if (this.snapshot.candidate) this.reconcileCaptureLinks();
@@ -3992,7 +4082,7 @@ export class PackCreatorService {
   }
 
   private assertNoOperation(message: string): void {
-    if (this.activeBuild || this.activeAcceptance || this.activeValidation || this.savingReference) {
+    if (this.activeBuild || this.activeAcceptance || this.activeValidation || this.savingReference || this.savingEvidenceReview) {
       throw new PackCreatorError("stale-identity", message);
     }
   }

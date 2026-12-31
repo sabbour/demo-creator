@@ -272,6 +272,7 @@ export function componentFidelityInputKey(
   const component = "componentId" in item
     ? output?.components.find((candidate) => candidate.componentId === item.componentId)
     : null;
+  const { evidenceIds: _evidenceIds, ...componentInputs } = component ?? {};
   const patternRecord = output?.files.find((file) => file.path === "design/patterns.json");
   const importableRoles = new Set([
     "source", "style", "tokens", "theme", "layout", "test-fixture",
@@ -301,7 +302,7 @@ export function componentFidelityInputKey(
       autoMask: receipt.autoMask ?? null,
       provenance: receipt.provenance,
     } : null,
-    component,
+    component: component ? componentInputs : null,
     pattern: "patternId" in item ? (() => {
       const parsed = readJson(patternRecord?.content) as {
         patterns?: Array<{ patternId: string }>;

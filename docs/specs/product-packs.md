@@ -727,6 +727,10 @@ Later saves do not link rejected IDs again. Rejection remains saved, while
 approval requires the screenshot and any group text being approved to be
 available locally. To replace obsolete evidence, reject it, capture the same
 scope again, and review the new group before using it for validation.
+A review keeps valid comparison evidence for other groups. It clears results
+that used the changed capture and requires fresh comparisons for those cases.
+If saving fails, keep the review pending and available to retry; do not report
+the decision as saved or resume Autopilot.
 
 Filter data at capture. Keep the full structure, styling, and visible state
 of every field in a selected form, including editable text regions. Never
