@@ -18,8 +18,11 @@ import {
 } from "../shared/pack-creator.js";
 import {
   componentCoverageMessage,
+  componentFidelityCaptureAction,
   componentFidelityInputKey,
   componentPackCoverage,
+  hasComponentFidelityEvidence,
+  isComponentFidelityEvidence,
 } from "../shared/pack-component-coverage.js";
 import { buildPackConsumerKit } from "../shared/pack-consumer.js";
 import {
@@ -1191,7 +1194,12 @@ export class PackCreatorService {
   }
 
   currentSnapshot(): PackWorkspaceSnapshotV1 {
-    return structuredClone(this.snapshot);
+    const snapshot = structuredClone(this.snapshot);
+    if (snapshot.fidelity) {
+      // Keep old artifacts available for validation and cleanup, but do not show their scores.
+      snapshot.fidelity = snapshot.fidelity.filter((item) => hasComponentFidelityEvidence(snapshot, item));
+    }
+    return snapshot;
   }
 
   recordCaptureIdentity(groupId: string, tuple: PackCaptureTuple | null, url: string): void {
@@ -1737,7 +1745,10 @@ export class PackCreatorService {
     const files = current.files.filter((file) => file.path !== "checks/fidelity.json");
     manifest.files = manifest.files.filter((file) => file.path !== "checks/fidelity.json");
     manifest.validation = manifest.validation.filter((record) => record.check !== "fidelity");
-    const results = [...(snapshot.fidelity ?? []), ...(snapshot.patternFidelity ?? [])];
+    const results = [
+      ...(snapshot.fidelity ?? []).filter((item) => hasComponentFidelityEvidence(snapshot, item)),
+      ...(snapshot.patternFidelity ?? []),
+    ];
     const coverage = componentPackCoverage(snapshot);
     const missing = !results.length || coverage.fidelityMissing.length > 0;
     const blocking = results.filter((result) =>
@@ -2697,20 +2708,16 @@ export class PackCreatorService {
     if (!component || !component.evidenceIds.includes(input.evidenceId)) {
       throw new PackCreatorError("required-evidence", "The comparison evidence is not linked to this component.");
     }
-    if (!candidate.output.compatibility.renderProfiles.some((profile) => profile.profileId === input.profileId)) {
+    const profile = candidate.output.compatibility.renderProfiles.find((item) => item.profileId === input.profileId);
+    if (!profile) {
       throw new PackCreatorError("required-evidence", "The comparison profile is not declared by the Pack.");
     }
     if (!component.supportedStates.some((state) => state.stateId === input.stateId)) {
       throw new PackCreatorError("required-evidence", "The comparison state is not declared by the component.");
     }
     const receipt = current.manifest.references.find((item) => item.evidenceId === input.evidenceId);
-    const capture = receipt?.provenance && receipt.provenance.kind !== "accepted-pack"
-      ? receipt.provenance.captureContext
-      : undefined;
-    if (!receipt || receipt.representation !== "screenshot" ||
-        !isAcceptedPackEvidenceReview(receipt) || receipt.renderProfile?.profileId !== input.profileId ||
-        !capture || (capture.stateId !== undefined && capture.stateId !== input.stateId)) {
-      throw new PackCreatorError("required-evidence", "Reviewed source evidence is missing for this fidelity case.");
+    if (!isComponentFidelityEvidence(receipt, input, profile)) {
+      throw new PackCreatorError("required-evidence", componentFidelityCaptureAction(input));
     }
     if (!(input.previewPng instanceof Uint8Array) || !input.previewPng.byteLength ||
         input.previewPng.byteLength > componentCaptureLimits.pngBytes) {
@@ -2724,8 +2731,10 @@ export class PackCreatorService {
       textDifferences: input.comparison.textDifferences ?? [],
     });
 
+    const currentResults = (this.snapshot.fidelity ?? []).filter((entry) =>
+      hasComponentFidelityEvidence(this.snapshot, entry));
     const comparisonResults = [
-      ...(this.snapshot.fidelity ?? []).filter((entry) =>
+      ...currentResults.filter((entry) =>
         entry.componentId !== input.componentId ||
         entry.profileId !== input.profileId ||
         entry.stateId !== input.stateId),
@@ -3012,10 +3021,12 @@ export class PackCreatorService {
       candidate!.output.compatibility.renderProfiles.flatMap((profile) =>
         component.supportedStates.map((state) =>
           `${component.componentId}\0${profile.profileId}\0${state.stateId}`)));
-    const recordedComponentCases = new Set((this.snapshot.fidelity ?? []).map((result) =>
+    const currentComponentResults = (this.snapshot.fidelity ?? []).filter((result) =>
+      hasComponentFidelityEvidence(this.snapshot, result));
+    const recordedComponentCases = new Set(currentComponentResults.map((result) =>
       `${result.componentId}\0${result.profileId}\0${result.stateId}`));
     const missingComponentCases = componentCases.filter((key) => !recordedComponentCases.has(key));
-    const allResults = [...patternResults, ...(this.snapshot.fidelity ?? [])];
+    const allResults = [...patternResults, ...currentComponentResults];
     const aggregateStatus = missingPatternCases.length > 0 || missingComponentCases.length > 0 ||
       allResults.some((item) => item.status === "evidence-missing")
       ? "evidence-missing"

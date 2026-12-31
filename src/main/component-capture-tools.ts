@@ -176,6 +176,7 @@ export interface ComponentScreenshotComparison {
   antiAliasedPixels?: number;
   dimensionDelta: { width: number | null; height: number | null };
   gap: string | null;
+  nextStep?: string;
   overlayPng: Uint8Array | null;
   /** The largest areas that differ, in image pixels, when the comparison fails. */
   hotspots?: Array<{ x: number; y: number; width: number; height: number; differingPixels: number }>;
@@ -728,7 +729,7 @@ export function componentCaptureToolDefinitions(
     },
     {
       name: "browser_compare_component_screenshots",
-      description: "Compare reviewed source evidence with the matching isolated Pack preview. Full pixels remain local; return metrics and a stored artifact reference.",
+      description: "Compare a reviewed screenshot of the matching component region, state, and profile with the isolated Pack preview. A page screenshot is context, not component evidence. For a missing region, follow nextStep instead of editing the preview. Full pixels stay local.",
       properties: {
         evidenceId: { type: "string" },
         componentId: { type: "string" },

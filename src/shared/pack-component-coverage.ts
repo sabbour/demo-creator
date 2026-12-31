@@ -4,7 +4,7 @@ import {
   packComponentBuildingBlockTaxonomy,
   type PackComponentBuildingBlockId,
 } from "./pack-usability.js";
-import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema } from "./packs.js";
+import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema, type PackEvidenceReceiptV1 } from "./packs.js";
 
 export const packDesignCategories = {
   "color-neutrals": "Neutral colors",
@@ -95,6 +95,64 @@ function readJson(content?: string): unknown {
 
 const fidelityPolicyVersion = "component-fidelity-policy-v2";
 
+export function isFullViewportCapture(
+  geometry: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
+): boolean {
+  const { crop, cssWidth, cssHeight, pixelRatio } = geometry;
+  return !crop || (crop.x === 0 && crop.y === 0 &&
+    Math.abs(crop.width - Math.round(cssWidth * pixelRatio)) <= 1 &&
+    Math.abs(crop.height - Math.round(cssHeight * pixelRatio)) <= 1);
+}
+
+type ComponentFidelityCase = { componentId: string; profileId: string; stateId: string };
+type ComponentFidelityReceipt = Pick<PackEvidenceReceiptV1,
+  "representation" | "captureGeometry" | "provenance" | "renderProfile" | "review" | "autoMask">;
+type RenderProfile = NonNullable<PackEvidenceReceiptV1["renderProfile"]>;
+
+function matchesComponentRegion(
+  receipt: ComponentFidelityReceipt, item: ComponentFidelityCase, profile: RenderProfile,
+): boolean {
+  const provenance = receipt.provenance;
+  const capture = provenance?.kind !== "accepted-pack" ? provenance?.captureContext : undefined;
+  const capturedProfile = receipt.renderProfile;
+  return receipt.representation === "screenshot" &&
+    receipt.captureGeometry !== undefined && !isFullViewportCapture(receipt.captureGeometry) &&
+    capture !== undefined && (capture.targetId ?? capture.surfaceId) === item.componentId &&
+    capture.profileId === item.profileId && capturedProfile?.profileId === item.profileId &&
+    capturedProfile.width === profile.width && capturedProfile.height === profile.height &&
+    capturedProfile.dpr === profile.dpr && capturedProfile.theme === profile.theme &&
+    capturedProfile.uiScale === profile.uiScale &&
+    (capture.stateId ?? "default") === item.stateId;
+}
+
+export function isComponentFidelityEvidence(
+  receipt: ComponentFidelityReceipt | undefined, item: ComponentFidelityCase, profile: RenderProfile | undefined,
+): boolean {
+  return receipt !== undefined && profile !== undefined && isAcceptedPackEvidenceReview(receipt) &&
+    matchesComponentRegion(receipt, item, profile);
+}
+
+export function hasComponentFidelityEvidence(
+  snapshot: PackWorkspaceSnapshotV1, item: ComponentFidelityCase & { evidenceId: string },
+): boolean {
+  const output = snapshot.candidate?.output;
+  const component = output?.components.find(({ componentId }) => componentId === item.componentId);
+  return !!component?.evidenceIds.includes(item.evidenceId) &&
+    component.supportedStates.some(({ stateId }) => stateId === item.stateId) &&
+    isComponentFidelityEvidence(
+      snapshot.selectedEvidence.find(({ evidenceId }) => evidenceId === item.evidenceId),
+      item,
+      output?.compatibility.renderProfiles.find(({ profileId }) => profileId === item.profileId),
+    );
+}
+
+export function componentFidelityCaptureAction({ componentId, profileId, stateId }: ComponentFidelityCase): string {
+  return `Review and link a saved region for ${componentId} (${stateId}, ${profileId}) if one exists. ` +
+    `Otherwise, request that region once with pack_capture_evidence: set targetId to ${componentId}, ` +
+    `stateId to ${stateId}, profileId to ${profileId}, and give the region selector on its Pack surface. ` +
+    "If the region is unavailable, report the missing capture and continue other work.";
+}
+
 function fingerprint(value: string): string {
   let left = 0x811c9dc5;
   let right = 0x9e3779b9;
@@ -129,6 +187,8 @@ export function componentFidelityInputKey(
   ) ?? [];
   return fingerprint(JSON.stringify({
     policy: fidelityPolicyVersion,
+    ...(item.componentId !== undefined && !hasComponentFidelityEvidence(snapshot, { ...item, componentId: item.componentId })
+      ? { invalidComponentEvidence: true } : {}),
     case: {
       ...("componentId" in item ? { componentId: item.componentId } : { patternId: item.patternId }),
       evidenceId: item.evidenceId,
@@ -221,6 +281,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const blockers: string[] = [];
   const residualGaps: string[] = [];
   const fidelityMissing: string[] = [];
+  const componentCaptureActions = new Map<number, string>();
   const optionalGaps: string[] = [];
   const review = captureReviewBlocker(snapshot);
   if (review) blockers.push(review);
@@ -358,6 +419,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     total: number;
     gap: string | null;
   }> = [];
+  const missingComponentStates = new Map<string, string>();
   let stateCount = 0;
   if (!components.size) blockers.push("Save a candidate with at least one reusable component.");
   for (const id of componentIds) {
@@ -380,7 +442,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const state = states[name];
       if (name !== "default" && !state) continue;
       if (state?.status === "capture") {
-        if (!component.supportedStates.some((item) => item.stateId === state.stateId) ||
+        const declared = component.supportedStates.some((item) => item.stateId === state.stateId);
+        if (!declared ||
             used.has(state.stateId) ||
             !component.evidenceIds.some((evidenceId) => {
               const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === evidenceId);
@@ -390,7 +453,12 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
               return receipt?.representation === "screenshot" &&
                 isAcceptedPackEvidenceReview(receipt) &&
                 (context?.stateId ?? "default") === state.stateId;
-            })) missing.push(name);
+            })) {
+          missing.push(name);
+          if (declared && !used.has(state.stateId) && !missingComponentStates.has(id)) {
+            missingComponentStates.set(id, state.stateId);
+          }
+        }
         used.add(state.stateId);
       } else if (!state || name === "default" ||
           (state.status === "blocked" && !hasEvidence(state.evidenceIds)) ||
@@ -435,13 +503,16 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   let patternCount = 0;
   const overLimit = componentTotal + patternTotal > maxComparisons;
   for (const [id, component] of overLimit ? [] : components) {
-    for (const { profileId } of profiles) {
+    for (const profile of profiles) {
+      const { profileId } = profile;
       const usedEvidence = new Set<string>();
       for (const { stateId } of component.supportedStates) {
         if (!stateIsCaptured(id, stateId)) continue;
+        const item = { componentId: id, profileId, stateId };
         const result = componentResults.get(key(id, profileId, stateId));
         if (!result || !component.evidenceIds.includes(result.evidenceId) ||
-            !screenshot(result.evidenceId, profileId, stateId) || usedEvidence.has(result.evidenceId) ||
+            !isComponentFidelityEvidence(screenshot(result.evidenceId, profileId, stateId), item, profile) ||
+            usedEvidence.has(result.evidenceId) ||
             result.inputKey !== componentFidelityInputKey(snapshot, {
               componentId: id,
               profileId,
@@ -449,6 +520,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
               evidenceId: result.evidenceId,
             })) {
           fidelityMissing.push(`${component.name}: add a current comparison for the ${stateLabel(stateId)} state.`);
+          if (!component.evidenceIds.some((evidenceId) =>
+            isComponentFidelityEvidence(screenshot(evidenceId, profileId, stateId), item, profile))) {
+            componentCaptureActions.set(fidelityMissing.length - 1, componentFidelityCaptureAction(item));
+          }
         } else {
           componentCount++;
           usedEvidence.add(result.evidenceId);
@@ -567,35 +642,26 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       suggestedNextAction: "Resolve this building block in the Coverage checklist.",
     })),
     ...componentStates.map((item) => {
-      const states = matrix.get(item.componentId);
       const component = components.get(item.componentId);
-      const evidenceIds = component?.evidenceIds ?? [];
       const surfaceIds = component?.targets.filter((surfaceId) =>
         snapshot.brief.surfaces.some((surface) => surface.surfaceId === surfaceId)) ?? [];
-      const hasDurableTarget = Object.values(states ?? {}).some((state) => {
-        if (state?.status !== "capture") return false;
-        const uniqueSurfaceIds = surfaceIds.filter((surfaceId) =>
-          [...components.values()].filter((candidate) => {
-            if (!candidate.targets.includes(surfaceId)) return false;
-            return Object.values(matrix.get(candidate.componentId) ?? {}).some((candidateState) =>
-              candidateState?.status === "capture" && candidateState.stateId === state.stateId);
-          }).length === 1);
-        return (output?.compatibility.renderProfiles ?? []).some((profile) =>
-          matchingDurableCapture(snapshot, {
-            targetId: item.componentId,
-            evidenceIds,
-            surfaceIds,
-            uniqueSurfaceIds,
-            profileId: profile.profileId,
-            stateId: state.stateId,
-          }));
-      });
+      const stateId = missingComponentStates.get(item.componentId);
+      const hasDurableTarget = stateId !== undefined && profiles.some((profile) =>
+        snapshot.selectedEvidence.some((receipt) =>
+          receipt.review !== "rejected" &&
+          matchesComponentRegion(receipt, { componentId: item.componentId, profileId: profile.profileId, stateId }, profile) &&
+          (!surfaceIds.length || (receipt.provenance?.kind !== "accepted-pack" &&
+            surfaceIds.includes(receipt.provenance?.captureContext?.surfaceId ?? "")))));
+      const firstProfile = profiles[0];
       return {
         itemId: item.componentId,
         gap: item.gap,
         suggestedNextAction: hasDurableTarget
           ? "Review and link the existing component capture before capturing again."
-          : "Complete the component state matrix and save its evidence.",
+          : stateId && firstProfile ? componentFidelityCaptureAction({
+            componentId: item.componentId, stateId, profileId: firstProfile.profileId,
+          })
+            : "Complete the component state matrix and save its evidence.",
       };
     }),
   ];
@@ -623,7 +689,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     ...fidelityMissing.map((missing, index) => ({
       itemId: `comparison-${index + 1}`,
       missing,
-      suggestedNextAction: "Run pack_build with previewOnly true for the missing comparison.",
+      suggestedNextAction: componentCaptureActions.get(index) ??
+        "Run pack_build with previewOnly true for the missing comparison.",
     })),
     ...residualGaps.map((missing, index) => ({
       itemId: `fidelity-mismatch-${index + 1}`,

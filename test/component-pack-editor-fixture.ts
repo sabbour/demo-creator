@@ -388,11 +388,17 @@ export function componentPackCaptureHistoryFixture(): PackWorkspaceSnapshotV1 {
   snapshot.selectedEvidence = originals.map((item) => {
     const index = history.indexOf(item);
     if (index === -1) return { ...item, representation: "dom" as const };
-    const target = index < 3 ? components[index]?.targets[0] : undefined;
+    const target = components[index]?.componentId;
     const stateId = index < components.length ? "default" : index < 13
       ? index === 10 ? "invalid" : "default" : index % 3 === 0 ? "hover" : "default";
     return {
       ...item,
+      ...(target ? {
+        captureGeometry: {
+          cssWidth: profiles[0]!.width, cssHeight: profiles[0]!.height, pixelRatio: profiles[0]!.dpr,
+          crop: { x: 0, y: 0, width: 100, height: 100 },
+        },
+      } : {}),
       groupId: `group-${index + 1}`,
       review: index < 20 ? "auto-masked" as const : index < 34 ? "reviewed" as const : "rejected" as const,
       autoMask: index < 20 ? {
