@@ -1,0 +1,42 @@
+name: Windows native host
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-native-host.yml
+      - native/webview2-host/**
+      - scripts/webview2-sdk.mjs
+      - test/windows-native-host.cjs
+      - package.json
+      - package-lock.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native-host:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Install public dependencies
+        run: npm exec --yes --registry=https://registry.npmjs.org --package=npm@11.20.0 -- npm ci --registry=https://registry.npmjs.org --replace-registry-host=https://ms-feed-25.pkgs.visualstudio.com/1es-public/_packaging/npm-public/npm/registry/
+      - name: Install the pinned WebView2 SDK
+        run: node --input-type=module -e "import { ensureWebView2Sdk } from './scripts/webview2-sdk.mjs'; await ensureWebView2Sdk(process.cwd());"
+      - name: Build the production native host
+        shell: pwsh
+        run: |
+          $electron = (node -p "require('./node_modules/electron/package.json').version")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node node_modules/node-gyp/bin/node-gyp.js rebuild --directory native/webview2-host --target=$electron --dist-url=https://electronjs.org/headers --arch=x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist/native | Out-Null
+          Copy-Item native/webview2-host/build/Release/webview2_host.node dist/native/webview2_host.node
+      - name: Check native loading and runtime availability in Electron
+        run: node node_modules/electron/cli.js test/windows-native-host.cjs
