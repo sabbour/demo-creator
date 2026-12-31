@@ -395,7 +395,8 @@ export function componentFidelityInputKey(
       const parsed = readJson(patternRecord?.content) as {
         patterns?: Array<{ patternId: string }>;
       } | null;
-      return parsed?.patterns?.find((pattern) => pattern.patternId === item.patternId) ?? null;
+      const patterns = Array.isArray(parsed?.patterns) ? parsed.patterns : [];
+      return patterns.find((pattern) => pattern.patternId === item.patternId) ?? null;
     })() : null,
     files,
     dependencies: output?.dependencies ?? [],

@@ -51,7 +51,18 @@ import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
-import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackProgress, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import {
+  PackCreatorWorkspaceService,
+  assertMeaningfulPackResponse,
+  componentPackCurrentRepair,
+  componentPackGuidance,
+  componentPackProgress,
+  componentPackRemainingGaps,
+  componentPackStarterCandidate,
+  fitIconPng,
+  packChatBinding,
+  type PackCreatorWorkspaceOptions,
+} from "../src/main/pack-creator-workspace.js";
 import { packCaptureCoordinator } from "../src/main/pack-capture-coordinator.js";
 import { componentFidelityInputKey, componentPackCoverage, requiredCaptureReviewEvidenceIds } from "../src/shared/pack-component-coverage.js";
 import {
@@ -903,7 +914,7 @@ test("Director-created Component Pack admits Chat with workspace tools after sav
     modelId: "model-live",
   });
 
-  await harness.service.sendPackChat(harness.window, {
+  const state = await harness.service.sendPackChat(harness.window, {
     binding,
     reviewId: review.reviewId,
   });
@@ -12639,6 +12650,288 @@ async function consumerCheckReadyHarness(
   assert.equal(open.service.consumerCheckPending(), true);
   return { harness, workspace: open.service };
 }
+
+function addEarlierCoverageGapsAndMixedRepairs(snapshot: PackWorkspaceSnapshotV1): void {
+  snapshot.coveragePlan!.buildingBlocks = snapshot.coveragePlan!.buildingBlocks!.map((block, index) =>
+    index < 8 ? {
+      ...block,
+      status: "blocked",
+      componentIds: [],
+      patternIds: [],
+      evidenceIds: [],
+      reason: `Earlier blocker ${index + 1}: ${"x".repeat(180)}`,
+    } : block);
+  const component = snapshot.fidelity![0]!;
+  Object.assign(component, {
+    status: "evidence-missing",
+    differingPixelRatio: null,
+    differingPixels: 0,
+    comparedPixels: 0,
+    maskedPixelRatio: 1,
+    unmaskedShare: 0,
+    reason: `Private component sentinel. ${packFullyMaskedComparisonReasonV1}`,
+  });
+  component.inputKey = componentFidelityInputKey(snapshot, component);
+  const pattern = snapshot.patternFidelity![0]!;
+  Object.assign(pattern, {
+    status: "differences-found",
+    differingPixelRatio: 0.08,
+    reason: "Private pattern sentinel.",
+  });
+  pattern.inputKey = componentFidelityInputKey(snapshot, pattern);
+}
+
+test("current repair selection uses case identity and preserves the turn retry cap", () => {
+  const snapshot = componentPackCaptureHistoryFixture();
+  const component = snapshot.fidelity![0]!;
+  const pattern = snapshot.patternFidelity![0]!;
+  Object.assign(component, {
+    status: "evidence-missing",
+    differingPixelRatio: null,
+    differingPixels: 0,
+    comparedPixels: 0,
+    maskedPixelRatio: 1,
+    unmaskedShare: 0,
+    reason: `Private component sentinel. ${packFullyMaskedComparisonReasonV1}`,
+  });
+  component.inputKey = componentFidelityInputKey(snapshot, component);
+  Object.assign(pattern, {
+    status: "differences-found",
+    differingPixelRatio: 0.08,
+    reason: "Private pattern sentinel.",
+  });
+  snapshot.candidate!.output.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify({ schemaVersion: 1, patterns: {} });
+  pattern.inputKey = componentFidelityInputKey(snapshot, pattern);
+
+  const selected = componentPackCurrentRepair(snapshot);
+  assert.match(selected!.itemId, /^pattern:/u);
+  assert.doesNotMatch(selected!.missing, /Private/u);
+  assert.equal(
+    selected!.suggestedNextAction,
+    "Repair the mismatch, then run a preview comparison again.",
+  );
+
+  Object.assign(component, {
+    status: "differences-found",
+    differingPixelRatio: 0.07,
+    differingPixels: 70,
+    comparedPixels: 1000,
+    maskedPixelRatio: 0,
+    unmaskedShare: 1,
+  });
+  component.inputKey = componentFidelityInputKey(snapshot, component);
+  const next = componentPackCurrentRepair(snapshot, (key) =>
+    key.startsWith("component ") ? 2 : 0);
+  assert.match(next!.itemId, /^pattern:/u);
+  const deferred = componentPackCurrentRepair(snapshot, () => 2);
+  assert.equal(
+    deferred!.suggestedNextAction,
+    "Leave this case for now and continue with independent Coverage work.",
+  );
+  component.status = "matched";
+  pattern.status = "evidence-missing";
+  component.inputKey = componentFidelityInputKey(snapshot, component);
+  pattern.inputKey = componentFidelityInputKey(snapshot, pattern);
+  assert.match(
+    componentPackCurrentRepair(snapshot)!.suggestedNextAction,
+    /Restore the missing page comparison evidence/u,
+  );
+});
+
+test("component guidance reserves one gap and one action for the current repair", () => {
+  const gaps = Array.from({ length: 10 }, (_, index) => `Gap ${index + 1}`);
+  const repair = {
+    itemId: "pattern:overview:desktop-light:default:evidence-primary",
+    missing: "Gap 10",
+    suggestedNextAction: "Repair the mismatch.",
+  };
+  const guidance = componentPackGuidance(
+    gaps,
+    ["Capture first.", "Measure second.", "Write third.", "Check fourth."],
+    repair,
+  );
+  assert.equal(guidance.gaps.length, 8);
+  assert.equal(guidance.gaps[0], "Gap 1");
+  assert.equal(guidance.gaps.at(-1), "Gap 10");
+  assert.deepEqual(guidance.actions, [
+    "Capture first.",
+    "Measure second.",
+    "Repair the mismatch.",
+  ]);
+});
+
+test("Pack build guidance keeps a repair visible after earlier coverage gaps", async (t) => {
+  const { harness, workspace } = await consumerCheckReadyHarness(async () => ({
+    message: "Not used.",
+    changeSet: null,
+  }), {
+    async runAgent() { assert.fail("The consumer check must remain blocked."); },
+    async render() { assert.fail("The consumer check must remain blocked."); },
+  });
+  t.after(() => harness.destroy());
+  const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+  addEarlierCoverageGapsAndMixedRepairs(snapshot);
+
+  const invoke = async (name: string, args: unknown) => {
+    const tool = harness.service.workspaceTools(harness.window).find((item) => item.name === name)!;
+    const result = await tool.handler!(args, {
+      sessionId: "repair-guidance",
+      toolCallId: `call-${name}`,
+      toolName: name,
+      arguments: args,
+    });
+    if (typeof result === "string") return JSON.parse(result);
+    if (result && typeof result === "object" && "textResultForLlm" in result) {
+      return JSON.parse(String(result.textResultForLlm));
+    }
+    return result;
+  };
+
+  const blocked = await invoke("pack_build", { previewOnly: false });
+  assert.equal(blocked.status, "blocked");
+  assert.match(blocked.nextGap.missing, /Earlier blocker 1/u);
+  assert.match(blocked.currentRepair.itemId, /^pattern:/u);
+  assert.match(blocked.currentRepair.missing, /page or form differs/u);
+  assert.doesNotMatch(JSON.stringify(blocked), /Private/u);
+
+  const preview = await invoke("pack_build", { previewOnly: true });
+  assert.equal(preview.status, "preview-built");
+  assert.match(preview.currentRepair?.itemId ?? "", /^pattern:/u);
+
+  const write = await invoke("pack_workspace_write", {
+    path: "notes/repair-plan.md",
+    role: "design",
+    content: "Repair the current page mismatch.",
+  });
+  assert.ok(Object.hasOwn(write, "nextGap"));
+  assert.ok(Object.hasOwn(write, "currentRepair"));
+});
+
+test("comparison work stops after two repair attempts in the same turn", async (t) => {
+  const { harness } = await consumerCheckReadyHarness(async () => ({
+    message: "Not used.",
+    changeSet: null,
+  }), {
+    async runAgent() { assert.fail("The consumer check must remain blocked."); },
+    async render() { assert.fail("The consumer check must remain blocked."); },
+  });
+  t.after(() => harness.destroy());
+  const repairs = new WeakMap<ReferenceBrowserWindow, Map<string, {
+    failures: number;
+    turn: string | null;
+    attemptsThisTurn: number;
+    repaired: boolean;
+  }>>();
+  repairs.set(harness.window, new Map([[
+    "component overview desktop-light default",
+    { failures: 3, turn: null, attemptsThisTurn: 2, repaired: false },
+  ]]));
+  (harness.service as unknown as {
+    fidelityRepairs: typeof repairs;
+  }).fidelityRepairs = repairs;
+  await assert.rejects(
+    harness.service.compareComponentScreenshots(harness.window, {
+      componentId: "overview",
+      evidenceId: "evidence-primary",
+      profileId: "desktop-light",
+      stateId: "default",
+    }),
+    /Leave this case for now and continue with independent Coverage work/u,
+  );
+});
+
+test("automatic guidance bounds long blockers and keeps the repair action visible", async (t) => {
+  const prompts: string[] = [];
+  let harness!: ReturnType<typeof createHarness>;
+  let workspace!: PackCreatorService;
+  const { harness: created, workspace: createdWorkspace } = await consumerCheckReadyHarness(async (prompt) => {
+    prompts.push(prompt);
+    if (prompts.length === 1) {
+      const current = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+      const plan = structuredClone(current.coveragePlan!);
+      const blocked = plan.buildingBlocks!.find((block) => block.status === "blocked")!;
+      const index = plan.buildingBlocks!.indexOf(blocked);
+      plan.buildingBlocks![index] = {
+        blockId: blocked.blockId,
+        status: "absent",
+        componentIds: [],
+        patternIds: [],
+        evidenceIds: [current.selectedEvidence[0]!.evidenceId],
+        reason: "The inspected scope has no example.",
+      };
+      (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot.coveragePlan = plan;
+    }
+    return { message: `Guidance turn ${prompts.length}.`, changeSet: null };
+  }, {
+    async runAgent() { assert.fail("The consumer check must remain blocked."); },
+    async render() { assert.fail("The consumer check must remain blocked."); },
+  });
+  harness = created;
+  workspace = createdWorkspace;
+  t.after(() => harness.destroy());
+  const snapshot = (workspace as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot;
+  addEarlierCoverageGapsAndMixedRepairs(snapshot);
+
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    message: "Repair the visuals while coverage work continues.",
+    modelId: "model-live",
+    mode: "autopilot",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(snapshot),
+    reviewId: review.reviewId,
+  });
+  assert.equal(prompts.length, 2);
+  const continuation = prompts.at(-1)!;
+  assert.ok(continuation.length <= 2048, continuation.length.toString());
+  assert.match(continuation, /Earlier blocker 2/u);
+  assert.match(continuation, /page or form differs from the reviewed screenshot/u);
+  assert.match(continuation, /Repair the mismatch, then run a preview comparison again/u);
+  assert.doesNotMatch(continuation, /Private/u);
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, unknown>;
+  }).openWorkspaces.get(harness.window)!;
+  const askToContinue = (harness.service as unknown as {
+    askToContinueComponentPack(
+      window: ReferenceBrowserWindow,
+      workspace: unknown,
+      review: unknown,
+      turnId: string,
+      gaps: string[],
+      nextCount: number,
+      ownerGeneration: number | undefined,
+      autopilot: boolean,
+      coverageProgress: {
+        bestCoverage: number[];
+        matchedCases: Set<string>;
+        turnsWithoutCoverage: number;
+      },
+    ): Promise<PackChatStateV1>;
+  }).askToContinueComponentPack.bind(harness.service);
+  const progress = componentPackProgress(workspace.currentSnapshot());
+  const paused = await askToContinue(
+    harness.window,
+    open,
+    review,
+    "card-guidance",
+    componentPackRemainingGaps(workspace.currentSnapshot()),
+    6,
+    undefined,
+    true,
+    {
+      bestCoverage: progress.coverage,
+      matchedCases: new Set(progress.matchedCases),
+      turnsWithoutCoverage: 0,
+    },
+  );
+  const card = paused.messages.at(-1)!.choice!;
+  assert.equal(card.status, "pending");
+  assert.ok(card.details[0]!.length <= 2048);
+  assert.match(card.details[0]!, /Earlier blocker 2/u);
+  assert.match(card.details[0]!, /page or form differs from the reviewed screenshot/u);
+});
 
 test("a completing Pack chat build defers the consumer model until the request ends", async () => {
   let requestOpen = false;
