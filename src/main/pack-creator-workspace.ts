@@ -1442,6 +1442,153 @@ export function componentPackRemainingGaps(snapshot: PackWorkspaceSnapshotV1): s
   return gaps;
 }
 
+export interface ComponentPackCurrentRepair {
+  itemId: string;
+  missing: string;
+  suggestedNextAction: string;
+}
+
+type ComponentPackRepairCandidate = ComponentPackCurrentRepair & {
+  repairKey: string;
+  repairable: boolean;
+};
+
+const componentPackDeferredRepairAction =
+  "Leave this case for now and continue with independent Coverage work.";
+
+function componentPackRepairCandidates(
+  snapshot: PackWorkspaceSnapshotV1,
+): ComponentPackRepairCandidate[] {
+  const candidates: ComponentPackRepairCandidate[] = [];
+  for (const result of snapshot.fidelity ?? []) {
+    if ((result.status !== "differences-found" && result.status !== "evidence-missing") ||
+        result.inputKey !== componentFidelityInputKey(snapshot, result)) {
+      continue;
+    }
+    const component = snapshot.candidate?.output.components.find((item) =>
+      item.componentId === result.componentId);
+    const label = `${component?.name ?? result.componentId}: (${result.profileId}, ${result.stateId})`;
+    const fullyMasked = packComponentFullyMaskedEvidenceV1(result);
+    const diagnostic = componentFidelitySafeDiagnostic(result);
+    candidates.push({
+      itemId: `component:${result.componentId}:${result.profileId}:${result.stateId}`,
+      missing: fullyMasked
+        ? `${label} ${packFullyMaskedComparisonReasonV1}`
+        : `${label} ${diagnostic
+          ? componentFidelityReason(result, null, diagnostic.hotspots)
+          : result.status === "differences-found"
+            ? "The text check found differences."
+            : "Run a current comparison for this component."}`,
+      suggestedNextAction: fullyMasked
+        ? packFullyMaskedComparisonRecoveryV1
+        : result.status === "evidence-missing"
+          ? "Restore the missing comparison evidence, then run a preview comparison again."
+          : "Repair the mismatch, then run a preview comparison again.",
+      repairKey: `component ${result.componentId} ${result.profileId} ${result.stateId}`,
+      repairable: result.status === "differences-found" && !fullyMasked,
+    });
+  }
+  let patterns: Array<{ patternId: string; name: string }> = [];
+  const patternsFile = snapshot.candidate?.output.files.find((item) =>
+    item.path === "design/patterns.json");
+  if (patternsFile) {
+    try {
+      const parsed = JSON.parse(patternsFile.content) as {
+        patterns?: Array<{ patternId: string; name: string }>;
+      };
+      if (Array.isArray(parsed.patterns)) patterns = parsed.patterns;
+    } catch {
+      // Current coverage reports invalid pattern JSON. The case ID remains a stable repair target.
+    }
+  }
+  for (const result of snapshot.patternFidelity ?? []) {
+    if ((result.status !== "differences-found" && result.status !== "evidence-missing") ||
+        result.inputKey !== componentFidelityInputKey(snapshot, result)) {
+      continue;
+    }
+    const label = `${patterns.find((item) => item.patternId === result.patternId)?.name ??
+      result.patternId}: (${result.profileId}, ${result.stateId})`;
+    const fullyMasked = result.reason === packFullyMaskedComparisonReasonV1;
+    candidates.push({
+      itemId: `pattern:${result.patternId}:${result.profileId}:${result.stateId}:${result.evidenceId}`,
+      missing: fullyMasked
+        ? `${label} ${packFullyMaskedComparisonReasonV1}`
+        : `${label} ${result.status === "differences-found"
+          ? "The page or form differs from the reviewed screenshot."
+          : "Run a current comparison for this page."}`,
+      suggestedNextAction: fullyMasked
+        ? packFullyMaskedComparisonRecoveryV1
+        : result.status === "evidence-missing"
+          ? "Restore the missing page comparison evidence, then run a preview comparison again."
+          : "Repair the mismatch, then run a preview comparison again.",
+      repairKey: `pattern ${result.patternId} ${result.profileId} ${result.stateId} ${result.evidenceId}`,
+      repairable: result.status === "differences-found" && !fullyMasked,
+    });
+  }
+  return candidates;
+}
+
+/** Selects one current repair without treating coverage blockers as author-only work. */
+export function componentPackCurrentRepair(
+  snapshot: PackWorkspaceSnapshotV1,
+  attemptsThisTurn: (repairKey: string) => number = () => 0,
+): ComponentPackCurrentRepair | null {
+  const candidates = componentPackRepairCandidates(snapshot);
+  if (!candidates.length) return null;
+  const eligible = candidates.filter((candidate) =>
+    attemptsThisTurn(candidate.repairKey) < fidelityRepairAttemptsPerTurn);
+  const pool = eligible.length ? eligible : candidates;
+  const selected = pool.find((candidate) => candidate.repairable) ?? pool[0]!;
+  const deferred = eligible.length === 0;
+  return {
+    itemId: selected.itemId,
+    missing: selected.missing,
+    suggestedNextAction: deferred
+      ? componentPackDeferredRepairAction
+      : selected.suggestedNextAction,
+  };
+}
+
+export function componentPackModelCoverageGap(
+  snapshot: PackWorkspaceSnapshotV1,
+  gap: ReturnType<typeof componentPackCoverage>["gaps"][number] | undefined,
+) {
+  return gap
+    ? { ...gap, missing: componentPackModelGap(snapshot, gap.missing) }
+    : null;
+}
+
+export function componentPackGuidance(
+  gaps: readonly string[],
+  actions: readonly string[],
+  currentRepair: ComponentPackCurrentRepair | null,
+  gapLimit = 8,
+  actionLimit = 3,
+): { gaps: string[]; actions: string[] } {
+  const visibleLimit = Math.max(1, gapLimit);
+  let visibleGaps = gaps.slice(0, visibleLimit);
+  if (currentRepair && !visibleGaps.includes(currentRepair.missing)) {
+    visibleGaps = [
+      ...gaps.slice(0, Math.max(0, visibleLimit - 1)),
+      currentRepair.missing,
+    ];
+  }
+  const uniqueActions = [...new Set(actions)];
+  let visibleActions = uniqueActions.slice(0, actionLimit);
+  if (currentRepair?.suggestedNextAction) {
+    const regularActions = uniqueActions.filter((action) =>
+      action !== currentRepair.suggestedNextAction);
+    visibleActions = [
+      ...regularActions.slice(0, Math.max(0, actionLimit - 1)),
+      currentRepair.suggestedNextAction,
+    ];
+  }
+  return {
+    gaps: visibleGaps,
+    actions: visibleActions,
+  };
+}
+
 function unpinnedPackReferencesForContinuation(
   state: PackChatStateV1,
   snapshot: PackWorkspaceSnapshotV1,
@@ -1470,16 +1617,49 @@ function unpinnedPackReferencesForContinuation(
   return [...byPack.values()];
 }
 
-function listedGaps(gaps: readonly string[], limit: number): string {
-  const shown = gaps.slice(0, limit).join(" ");
-  return gaps.length > limit ? `${shown} ${gaps.length - limit} more gaps are listed in Coverage.` : shown;
+function listedGaps(
+  gaps: readonly string[],
+  limit: number,
+  currentRepair: ComponentPackCurrentRepair | null,
+  maxCharacters = Number.POSITIVE_INFINITY,
+): string {
+  const visible = componentPackGuidance(gaps, [], currentRepair, limit).gaps;
+  const visibleCount = visible.filter((gap) => gaps.includes(gap)).length;
+  const suffix = gaps.length > visibleCount
+    ? ` ${gaps.length - visibleCount} more gaps are listed in Coverage.`
+    : "";
+  const shown = visible.join(" ");
+  if (shown.length + suffix.length <= maxCharacters) return shown + suffix;
+  const breadth = visible[0] ?? "";
+  if (!currentRepair || currentRepair.missing === breadth) {
+    return `${breadth.slice(0, Math.max(0, maxCharacters - suffix.length))}${suffix}`;
+  }
+  const fixedSuffix = " More gaps are listed in Coverage.";
+  const repair = currentRepair.missing;
+  const available = Math.max(0, maxCharacters - fixedSuffix.length - 1);
+  const breadthLength = Math.min(breadth.length, Math.max(128, Math.floor(available / 3)));
+  const boundedBreadth = breadth.slice(0, breadthLength);
+  const repairLength = Math.max(0, available - boundedBreadth.length);
+  return `${boundedBreadth} ${repair.slice(0, repairLength)}${fixedSuffix}`;
 }
 
-function listedCoverageActions(snapshot: PackWorkspaceSnapshotV1, gaps: readonly string[]): string {
+function listedCoverageActions(
+  snapshot: PackWorkspaceSnapshotV1,
+  gaps: readonly string[],
+  currentRepair: ComponentPackCurrentRepair | null,
+): string {
   const checks = componentPackCoverage(snapshot).gaps;
-  const actions = [...new Set(gaps.slice(0, 8).flatMap((gap) =>
-    checks.filter((check) => componentPackModelGap(snapshot, check.missing) === gap).map((check) => check.suggestedNextAction)))];
-  return actions.length ? ` Next actions: ${actions.slice(0, 3).join(" ")}` : "";
+  const actionsByGap = new Map<string, string[]>();
+  for (const check of checks) {
+    const gap = componentPackModelGap(snapshot, check.missing);
+    const actions = actionsByGap.get(gap) ?? [];
+    actions.push(check.suggestedNextAction);
+    actionsByGap.set(gap, actions);
+  }
+  const visible = componentPackGuidance(gaps, [], currentRepair);
+  const actions = visible.gaps.flatMap((gap) => actionsByGap.get(gap) ?? []);
+  const guidance = componentPackGuidance(gaps, actions, currentRepair);
+  return guidance.actions.length ? ` Next actions: ${guidance.actions.join(" ")}` : "";
 }
 
 function samePackDependencyPin(
@@ -4680,6 +4860,7 @@ export class PackCreatorWorkspaceService {
             role,
             revision: assertCurrent().snapshot.revision,
             files: result.files.map((file) => file.path),
+            ...this.componentPackGuidanceFields(window, assertCurrent().snapshot),
           });
         },
       ),
@@ -4760,6 +4941,7 @@ export class PackCreatorWorkspaceService {
             status: "applied",
             revision: assertCurrent().snapshot.revision,
             changedPaths: [...staged.keys()],
+            ...this.componentPackGuidanceFields(window, assertCurrent().snapshot),
           });
         },
       ),
@@ -4810,6 +4992,7 @@ export class PackCreatorWorkspaceService {
             revision: after.revision,
             components: after.candidate!.output.components.map((item) => item.componentId),
             evidenceIds: savedComponent?.evidenceIds.filter((id) => component.evidenceIds.includes(id)) ?? [],
+            ...this.componentPackGuidanceFields(window, after),
           });
         },
       ),
@@ -4855,6 +5038,7 @@ export class PackCreatorWorkspaceService {
             status: "removed",
             revision: after.revision,
             components: after.candidate!.output.components.map((item) => item.componentId),
+            ...this.componentPackGuidanceFields(window, after),
           });
         },
       ),
@@ -4872,11 +5056,13 @@ export class PackCreatorWorkspaceService {
           if (!previewOnly) {
             const coverage = componentPackCoverage(workspace.service.currentSnapshot());
             if (coverage.gaps.length) {
+              const current = workspace.service.currentSnapshot();
               throw new Error(JSON.stringify({
                 status: "blocked",
                 revision: assertCurrent().snapshot.revision,
                 remainingGaps: coverage.gaps.length,
-                nextGap: coverage.gaps[0],
+                nextGap: componentPackModelCoverageGap(current, coverage.gaps[0]),
+                currentRepair: this.componentPackCurrentRepair(window, current),
               }));
             }
           }
@@ -4928,10 +5114,14 @@ export class PackCreatorWorkspaceService {
             diagnostics: snapshot.build?.diagnostics ?? [],
             residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps
               .map((gap) => componentPackModelGap(snapshot, gap)),
-            nextGap: nextCoverage.gaps[0] ? {
-              ...nextCoverage.gaps[0],
-              missing: componentPackModelGap(snapshot, nextCoverage.gaps[0].missing),
-            } : null,
+            nextGap: componentPackModelCoverageGap(
+              workspace.service.currentSnapshot(),
+              nextCoverage.gaps[0],
+            ),
+            currentRepair: this.componentPackCurrentRepair(
+              window,
+              workspace.service.currentSnapshot(),
+            ),
             ...(comparisons ? { comparisons } : {}),
             ...(consumerCheckPending ? {
               message: "The app runs the consumer smoke test after this turn ends. End the turn now.",
@@ -5968,6 +6158,10 @@ export class PackCreatorWorkspaceService {
             const groupReviewNote = groupReview === "pending"
               ? "The capture group needs local review of page structure and styles. Do not recapture solely because this review is pending."
               : undefined;
+            const guidance = this.componentPackGuidanceFields(
+              window,
+              workspace.service.currentSnapshot(),
+            );
             const response = {
               evidenceId,
               captureId: existing ? `capture-${evidenceId.slice("evidence-".length)}` : capture.captureId,
@@ -5995,6 +6189,7 @@ export class PackCreatorWorkspaceService {
               } : {}),
               ...(!captureGap ? followUp : {}),
               ...(nextStep ? { nextStep } : {}),
+              ...guidance,
             };
             const serialized = JSON.stringify(response);
             if (Buffer.byteLength(serialized) <= toolResultByteLimit) return serialized;
@@ -6009,8 +6204,10 @@ export class PackCreatorWorkspaceService {
               ...(groupReview ? { groupReview } : {}),
               ...(groupReviewNote ? { groupReviewNote } : {}),
               ...(nextStep ? { nextStep } : {}),
+              ...guidance,
               omittedFields: Object.keys(response).filter((key) =>
-                !["evidenceId", "captureId", "reused", "captureReason", "captureGap", "captureTargets", "review", "groupReview", "groupReviewNote", "nextStep"].includes(key)),
+                !["evidenceId", "captureId", "reused", "captureReason", "captureGap", "captureTargets",
+                  "review", "groupReview", "groupReviewNote", "nextStep", "nextGap", "currentRepair"].includes(key)),
               omissionReason: "capture-result-size-limit",
               limitBytes: toolResultByteLimit,
             };
@@ -6250,6 +6447,10 @@ export class PackCreatorWorkspaceService {
       stateId: string;
     },
   ): Promise<ComponentScreenshotComparison> {
+    this.assertFidelityRepairAvailable(
+      window,
+      `component ${args.componentId} ${args.profileId} ${args.stateId}`,
+    );
     return this.runPackComparisonInOrder(window, () => this.withActivePackToolWrite(window, async () => {
       const workspace = this.requireWorkspace(window);
       let snapshot = workspace.service.currentSnapshot();
@@ -6337,6 +6538,10 @@ export class PackCreatorWorkspaceService {
     nextStep?: string;
     repair: FidelityRepairNote;
   }> {
+    this.assertFidelityRepairAvailable(
+      window,
+      `pattern ${args.patternId} ${args.profileId} ${args.stateId} ${args.evidenceId}`,
+    );
     return this.runPackComparisonInOrder(window, () => this.withActivePackToolWrite(window, async () => {
       const workspace = this.requireWorkspace(window);
       let snapshot = workspace.service.currentSnapshot();
@@ -6517,6 +6722,42 @@ export class PackCreatorWorkspaceService {
   /** Counts the cases that matched after an earlier failed comparison. */
   private fidelityRepairCount(window: ReferenceBrowserWindow): number {
     return [...(this.fidelityRepairs.get(window)?.values() ?? [])].filter((entry) => entry.repaired).length;
+  }
+
+  private componentPackCurrentRepair(
+    window: ReferenceBrowserWindow,
+    snapshot: PackWorkspaceSnapshotV1,
+    turnId?: string,
+  ): ComponentPackCurrentRepair | null {
+    const turn = turnId ?? this.activePackChatRequests.get(window)?.review.reviewId ?? null;
+    const repairs = this.fidelityRepairs.get(window);
+    return componentPackCurrentRepair(snapshot, (repairKey) => {
+      const entry = repairs?.get(repairKey);
+      return entry?.turn === turn ? entry.attemptsThisTurn : 0;
+    });
+  }
+
+  private componentPackGuidanceFields(
+    window: ReferenceBrowserWindow,
+    snapshot: PackWorkspaceSnapshotV1,
+    turnId?: string,
+  ): {
+    nextGap: ComponentPackCurrentRepair | null;
+    currentRepair: ComponentPackCurrentRepair | null;
+  } {
+    const coverage = componentPackCoverage(snapshot);
+    return {
+      nextGap: componentPackModelCoverageGap(snapshot, coverage.gaps[0]),
+      currentRepair: this.componentPackCurrentRepair(window, snapshot, turnId),
+    };
+  }
+
+  private assertFidelityRepairAvailable(window: ReferenceBrowserWindow, repairKey: string): void {
+    const turn = this.activePackChatRequests.get(window)?.review.reviewId ?? null;
+    const entry = this.fidelityRepairs.get(window)?.get(repairKey);
+    if (entry?.turn === turn && entry.attemptsThisTurn >= fidelityRepairAttemptsPerTurn) {
+      throw new Error(componentPackDeferredRepairAction);
+    }
   }
 
   /**
@@ -7466,6 +7707,9 @@ export class PackCreatorWorkspaceService {
       const coverage = this.currentPackChatWorkspace(window)?.kind === "component"
         ? componentPackCoverage(this.requireWorkspace(window).service.currentSnapshot())
         : null;
+      const current = this.currentPackChatWorkspace(window)?.kind === "component"
+        ? this.requireWorkspace(window).service.currentSnapshot()
+        : null;
       return JSON.stringify({
         status: "applied",
         revision: after.revision,
@@ -7475,7 +7719,12 @@ export class PackCreatorWorkspaceService {
             [name === "plan" ? "coveragePlan" : name, value])),
         },
         changedFields: Object.keys(request.input),
-        nextGap: coverage?.gaps[0] ?? null,
+        nextGap: current && coverage
+          ? componentPackModelCoverageGap(current, coverage.gaps[0])
+          : null,
+        currentRepair: current
+          ? this.componentPackCurrentRepair(window, current)
+          : null,
       });
     };
     const tool = (name: string, description: string, handler: (args: unknown) => Promise<string>): Tool => ({
@@ -13051,6 +13300,7 @@ export class PackCreatorWorkspaceService {
           }
         }
         const gaps = componentPackRemainingGaps(snapshot);
+        const currentRepair = this.componentPackCurrentRepair(window, snapshot, turnId);
         if (!gaps.length) {
           if (approved?.autopilot && snapshot.candidate && snapshot.build?.status === "succeeded") {
             const binding = workspaceBinding(snapshot);
@@ -13091,7 +13341,7 @@ export class PackCreatorWorkspaceService {
           } else {
             return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
               "Automatic continuation stopped because the last turn made no measurable progress. " +
-              `Remaining gaps: ${listedGaps(gaps, 10)}`);
+              `Remaining gaps: ${listedGaps(gaps, 10, currentRepair, 1800)}`);
           }
         }
         if (approved?.autopilot) {
@@ -13105,7 +13355,7 @@ export class PackCreatorWorkspaceService {
           if (coverageProgress.turnsWithoutCoverage >= 3) {
             return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
               "Automatic continuation stopped after three turns without improving coverage. " +
-              `Remaining gaps: ${listedGaps(gaps, 10)}`);
+              `Remaining gaps: ${listedGaps(gaps, 10, currentRepair, 1800)}`);
           }
         }
         if (count > limit) {
@@ -13127,8 +13377,10 @@ export class PackCreatorWorkspaceService {
           const next = await this.preparePackChat(window, {
             binding,
             message: `Continuing (${count} of ${limit})… Keep working through the ` +
-              `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}` +
-              (approved?.autopilot ? listedCoverageActions(snapshot, gaps) : "") +
+              `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(
+                gaps, 8, currentRepair, 1200,
+              )}` +
+              (approved?.autopilot ? listedCoverageActions(snapshot, gaps, currentRepair) : "") +
               (guardStop ? ` The last turn stopped: ${guardStop} Do not repeat that step; use another selector, ` +
                 "another tool, or move to the next page." : ""),
             modelId: review.modelId,
@@ -13211,9 +13463,10 @@ export class PackCreatorWorkspaceService {
   ): Promise<PackChatStateV1> {
     const snapshot = workspace.service.currentSnapshot();
     const binding = packChatBinding(snapshot);
+    const currentRepair = this.componentPackCurrentRepair(window, snapshot, turnId);
     const card = choiceCard(turnId, { kind: "pack-workspace", binding }, componentContinueChoice, {
       details: [
-        `Remaining gaps: ${listedGaps(gaps, 8)}`.slice(0, 2048),
+        `Remaining gaps: ${listedGaps(gaps, 8, currentRepair, 2030)}`,
       ],
       ...(review.modelId ? { modelId: review.modelId } : {}),
     });
@@ -13262,6 +13515,7 @@ export class PackCreatorWorkspaceService {
     if (chat.changeSets.some((changeSet) => changeSet.status === "proposed")) return null;
     const gaps = componentPackRemainingGaps(snapshot);
     if (!gaps.length) return null;
+    const currentRepair = this.componentPackCurrentRepair(window, snapshot, review.reviewId);
     const limit = nextCount - 1 + componentPackAutoContinueLimit;
     const unpinnedPackReferences = unpinnedPackReferencesForContinuation(chat, snapshot);
     let next: PackChatReviewV1;
@@ -13269,8 +13523,10 @@ export class PackCreatorWorkspaceService {
       next = await this.preparePackChat(window, {
         binding,
         message: `Continuing (${nextCount} of ${limit})… Keep working through the ` +
-          `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}` +
-          (autopilot ? listedCoverageActions(snapshot, gaps) : ""),
+          `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(
+            gaps, 8, currentRepair, 1200,
+          )}` +
+          (autopilot ? listedCoverageActions(snapshot, gaps, currentRepair) : ""),
         modelId: review.modelId,
         preserveDraft: true,
         mode: autopilot ? "autopilot" : "interactive",

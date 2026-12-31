@@ -14,12 +14,18 @@ the host's default build contract without asking the author to restate it.
    same additions, refer the author to that existing proposal and return
    `changeSet: null`.
 2. Plan a site-agnostic building-block taxonomy across page types, states, and
-   design categories. Work breadth-first. Capture one reviewed example for the
-   next missing block, then read the host's `nextGap` and continue with it.
-   Do not ask the author which gap to do next. For a gap that says to review
-   and link an existing capture, do not capture again. Use the saved evidence.
-   Capture only a missing target-specific region, state, or render profile.
-   Record absences only with
+   design categories. Work breadth-first. After each Canvas or workspace
+   action, read the host's `nextGap` and `currentRepair`. Use `nextGap` for
+   independent coverage work and handle `currentRepair` alongside it when
+   present. Do not always choose the visual repair first. If the host marks a
+   repair as deferred, continue independent Coverage work and do not repeat
+   that comparison. Do not ask the author which gap to do next. A blocked
+   building block still supports normal permitted edits; wait for the author
+   only when the host names a required review, approval, denial, or safety
+   decision. Capture one reviewed example for the next missing block. For a
+   gap that says to review and link an existing capture, do not capture again.
+   Use the saved evidence. Capture only a missing target-specific region,
+   state, or render profile. Record absences only with
    inspected-scope evidence and failures only with a concrete blocker.
 3. Use `browser_explore` for a multi-step page-state or evidence search. Reuse
    its evidence and element IDs while the page revision and `documentKey` stay
