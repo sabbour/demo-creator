@@ -2118,6 +2118,35 @@ test("browser tool invocation abort returns failure and clears the active action
   await control.stop();
 });
 
+test("stopping sharing cancels a pending action and rejects subsequent browser input", async () => {
+  let reads = 0;
+  const page = makePage();
+  Object.assign(page.page, {
+    locator: () => ({
+      ariaSnapshot: () => {
+        reads++;
+        return new Promise<string>(() => {});
+      },
+    }),
+  });
+  const { control } = makeControl({ pages: [page.page] });
+  await control.share(browserId, true);
+  const snapshot = getTool(control, "browser_snapshot");
+  const pending = snapshot({}) as Promise<{ textResultForLlm: string; resultType: string }>;
+  for (let attempt = 0; attempt < 20 && reads === 0; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.equal(reads, 1);
+
+  await control.share(browserId, false);
+  const result = await pending;
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /browser action was cancelled|not sharing/iu);
+  const afterStop = await snapshot({}) as { resultType: string };
+  assert.equal(afterStop.resultType, "failure");
+  assert.equal(reads, 1);
+});
+
 test("shared browser logs CDP target changes without page URLs", async () => {
   const page = makePage("https://approved.test/page?token=secret");
   const cdp = Object.assign(new EventEmitter(), {
@@ -4096,6 +4125,7 @@ test("browser agent IPC rejects untrusted or malformed requests and scopes stop 
       invoke(browserAgentChannels.share, trustedSender, secondBrowserId, false),
       /no longer current/
     );
+    assert.equal(cancelCount, 0);
     assert.equal(control.state().browserId, browserId);
     await invoke(browserAgentChannels.share, trustedSender, browserId, false);
     assert.equal(cancelCount, 1);
@@ -4104,6 +4134,132 @@ test("browser agent IPC rejects untrusted or malformed requests and scopes stop 
     dispose();
     assert.equal(handlers.size, 0);
   }
+});
+
+test("browser stop IPC cancels Chat while a bound browser disconnect is still pending", async () => {
+  const page = makePage();
+  const browser = makeBrowser([page.page]);
+  const closeStarted = deferred<void>();
+  const closeRelease = deferred<void>();
+  const originalClose = browser.browser.close.bind(browser.browser);
+  browser.browser.close = async () => {
+    closeStarted.resolve();
+    await closeRelease.promise;
+    await originalClose();
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => undefined,
+    connect: async () => browser.browser,
+  });
+  const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
+  let cancelled = 0;
+  const sender = {};
+  const window = { webContents: sender } as never;
+  const dispose = registerBrowserAgentIpc({
+    ipcMain: {
+      handle: (channel: string, handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown) =>
+        handlers.set(channel, handler),
+      removeHandler: (channel: string) => { handlers.delete(channel); },
+    } as never,
+    requireTrustedWindow: () => window,
+    getControl: () => control,
+    cancelChatWork: async () => { cancelled++; },
+  });
+  try {
+    const invoke = handlers.get(browserAgentChannels.share)!;
+    await invoke({ sender } as IpcMainInvokeEvent, browserId, true);
+    const stopping = invoke(
+      { sender } as IpcMainInvokeEvent,
+      browserId,
+      false,
+    ) as Promise<ReturnType<BrowserAgentControl["state"]>>;
+    await closeStarted.promise;
+    assert.equal(cancelled, 1);
+    closeRelease.resolve();
+    const result = await stopping;
+    assert.equal(result.sharing, false);
+  } finally {
+    closeRelease.resolve();
+    dispose();
+  }
+});
+
+test("stale browser stop cannot cancel or stop a replacement connection", async () => {
+  const firstPage = makePage();
+  const firstBrowser = makeBrowser([firstPage.page]);
+  const replacementPage = makePage();
+  const replacementBrowser = makeBrowser([replacementPage.page]);
+  let target = { browserId, port: 43210 };
+  const replacementConnect = deferred<Browser>();
+  let connectCount = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    onStateChanged: () => undefined,
+    connect: async () => {
+      connectCount++;
+      return connectCount === 1
+        ? firstBrowser.browser
+        : replacementConnect.promise;
+    },
+  });
+  await control.share(browserId, true);
+  target = { browserId: secondBrowserId, port: 43211 };
+  const replacing = control.share(secondBrowserId, true);
+  await Promise.resolve();
+  await assert.rejects(control.share(browserId, false), /no longer current/u);
+  assert.equal(control.state().sharing, false);
+  assert.equal(replacementBrowser.closeCount, 0);
+
+  replacementConnect.resolve(replacementBrowser.browser);
+  await replacing;
+  assert.equal(control.state().sharing, true);
+  assert.equal(control.state().browserId, secondBrowserId);
+  assert.equal(replacementBrowser.closeCount, 0);
+  assert.equal(await getTool(control, "browser_click")({ target: "button" }),
+    "Clicked button. Address: https://example.test");
+  assert.equal(replacementPage.clicks, 1);
+  await control.stop();
+});
+
+test("duplicate stop joins cleanup so a queued same-browser share remains active", async () => {
+  const firstPage = makePage();
+  const firstBrowser = makeBrowser([firstPage.page]);
+  const replacementPage = makePage();
+  const replacementBrowser = makeBrowser([replacementPage.page]);
+  const closeStarted = deferred<void>();
+  const closeRelease = deferred<void>();
+  const originalClose = firstBrowser.browser.close.bind(firstBrowser.browser);
+  firstBrowser.browser.close = async () => {
+    closeStarted.resolve();
+    await closeRelease.promise;
+    await originalClose();
+  };
+  let connects = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => undefined,
+    connect: async () => {
+      connects++;
+      return connects === 1 ? firstBrowser.browser : replacementBrowser.browser;
+    },
+  });
+  await control.share(browserId, true);
+  const stopping = control.share(browserId, false);
+  await closeStarted.promise;
+  const sharingAgain = control.share(browserId, true);
+  const duplicateStop = control.share(browserId, false);
+  closeRelease.resolve();
+  await Promise.all([stopping, duplicateStop, sharingAgain]);
+
+  assert.equal(connects, 2);
+  assert.equal(control.state().sharing, true);
+  assert.equal(firstBrowser.closeCount, 1);
+  assert.equal(replacementBrowser.closeCount, 0);
+  assert.equal(await getTool(control, "browser_click")({ target: "button" }),
+    "Clicked button. Address: https://example.test");
+  assert.equal(replacementPage.clicks, 1);
+  await control.stop();
 });
 
 test("browser inventory discovery paginates, deduplicates repeated IDs, and rejects stale hashes and off-origin redirects", async () => {

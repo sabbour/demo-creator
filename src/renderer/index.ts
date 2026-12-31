@@ -3505,6 +3505,12 @@ let m1dReviewImageRedactionValue = "";
 let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
 let m1dBrowserOperationPromise: Promise<void> | null = null;
+let m1dBrowserTakeoverPending: {
+  browserId: string;
+  ownerGeneration: number;
+  revocationAcknowledged: boolean;
+  promise: Promise<void>;
+} | null = null;
 let m1dBrowserPaneOpen = false;
 let m1dBrowserTabActive = false;
 let canvasTabSelectionSequence = 0;
@@ -3935,6 +3941,19 @@ async function keepAgentBrowserVisible(sequence: number): Promise<void> {
 }
 
 function receiveBrowserAgentState(state: BrowserAgentState): void {
+  const pendingTakeover = typeof m1dBrowserTakeoverPending === "undefined"
+    ? null
+    : m1dBrowserTakeoverPending;
+  const referenceState = typeof m1dReferenceBrowserState === "undefined"
+    ? null
+    : m1dReferenceBrowserState;
+  if (pendingTakeover && !pendingTakeover.revocationAcknowledged && !state.sharing &&
+      pendingTakeover.browserId === state.browserId &&
+      referenceState?.kind === "ready" &&
+      referenceState.browserId === pendingTakeover.browserId &&
+      referenceState.ownerGeneration === pendingTakeover.ownerGeneration) {
+    return;
+  }
   m1dBrowserAgentState = state;
   if (typeof showAgentBrowserCanvasWhenActive === "function") {
     showAgentBrowserCanvasWhenActive();
@@ -22845,6 +22864,13 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     addressValue: m1dAddressValue,
     opening: Boolean(m1dBrowserOpening),
     operationPending: m1dBrowserOperationPending,
+    takeoverPending: Boolean(
+      typeof m1dBrowserTakeoverPending !== "undefined" &&
+      m1dBrowserTakeoverPending &&
+      state?.kind === "ready" &&
+      m1dBrowserTakeoverPending.browserId === state.browserId &&
+      m1dBrowserTakeoverPending.ownerGeneration === state.ownerGeneration
+    ),
     notice: m1dBrowserNotice,
     packShareEligible: !packScreen || Boolean(packOwner) || Boolean(packIntakeState),
     activeTurn: Boolean(activeCanvasTurnId()),
@@ -23100,69 +23126,118 @@ async function stopSharingBrowserAgent(browserId: string): Promise<void> {
 }
 
 async function takeOverBrowserAgent(browserId: string): Promise<void> {
-  let tookControl = false;
-  await runM1dBrowserOperation(async () => {
-    const before = m1dReferenceBrowserState;
-    if (m1dPageAcquisitionPending ||
-        !before || before.kind !== "ready" || before.browserId !== browserId ||
-        !before.active || !before.visible || before.overlayHidden) {
-      m1dBrowserNotice = "The browser cannot be handed to manual control right now.";
-      return;
-    }
-    const current = await window.demoCreator.referenceBrowser.stateV3(browserId);
-    const nativeCurrent = await window.demoCreator.referenceBrowser.state(browserId);
-    const ownerIsCurrent = m1dReferenceBrowserState?.browserId === browserId &&
-      m1dReferenceBrowserState.kind === "ready" &&
-      m1dReferenceBrowserState.ownerGeneration === before.ownerGeneration;
-    if (!ownerIsCurrent || current.kind !== "ready" ||
-        current.browserId !== browserId ||
-        current.ownerGeneration !== before.ownerGeneration ||
-        nativeCurrent.kind !== "ready" ||
-        nativeCurrent.browserId !== browserId ||
-        nativeCurrent.ownerGeneration !== before.ownerGeneration ||
-        nativeCurrent.controlState !== "agent" ||
-        !nativeCurrent.taskBound ||
-        nativeCurrent.controlEpoch !== before.controlEpoch ||
-        nativeCurrent.controlEpoch !== current.controlEpoch ||
-        !current.active || !current.visible || current.overlayHidden) {
-      m1dBrowserNotice = "Browser control changed before takeover completed.";
-      return;
-    }
-    const native = await (async () => {
+  const before = m1dReferenceBrowserState;
+  if (!before || before.kind !== "ready" || before.browserId !== browserId) return;
+  const ownerGeneration = before.ownerGeneration;
+  if (m1dBrowserTakeoverPending?.browserId === browserId &&
+      m1dBrowserTakeoverPending.ownerGeneration === ownerGeneration) {
+    await m1dBrowserTakeoverPending.promise;
+    return;
+  }
+  const pending = {
+    browserId,
+    ownerGeneration,
+    revocationAcknowledged: false,
+    promise: Promise.resolve(),
+  };
+  m1dBrowserTakeoverPending = pending;
+  m1dBrowserNotice = "Stopping the agent…";
+  updateM1dReferenceBrowserPanel();
+  pending.promise = (async () => {
+    let tookControl = false;
+    try {
+      let revoked;
       try {
-        return await window.demoCreator.referenceBrowser.takeOver(
-          browserId,
-          nativeCurrent.controlEpoch,
-        );
-      } finally {
-        m1dBrowserAgentState = await window.demoCreator.browserAgent.share(browserId, false);
+        revoked = await window.demoCreator.browserAgent.share(browserId, false);
+        pending.revocationAcknowledged = true;
+      } catch (error) {
+        pending.revocationAcknowledged = true;
+        const stillCurrent = m1dReferenceBrowserState?.kind === "ready" &&
+          m1dReferenceBrowserState.browserId === browserId &&
+          m1dReferenceBrowserState.ownerGeneration === ownerGeneration;
+        if (stillCurrent) m1dBrowserNotice = rendererErrorText(error);
+        return;
       }
-    })();
-    if (native.kind !== "ready" || native.browserId !== browserId ||
-        native.controlState !== "manual" ||
-        native.controlEpoch !== nativeCurrent.controlEpoch + 1 ||
-        m1dReferenceBrowserState?.browserId !== browserId ||
-        m1dReferenceBrowserState.ownerGeneration !== current.ownerGeneration) {
-      m1dBrowserNotice = "Manual control was not confirmed.";
-      return;
+      const ownerIsCurrent = () => m1dReferenceBrowserState?.kind === "ready" &&
+        m1dReferenceBrowserState.browserId === browserId &&
+        m1dReferenceBrowserState.ownerGeneration === ownerGeneration;
+      if (!ownerIsCurrent()) return;
+      m1dBrowserAgentState = revoked;
+      const afterRevocation = m1dReferenceBrowserState;
+      if (m1dPageAcquisitionPending || m1dBrowserOperationPending || m1dBrowserOpening ||
+          !afterRevocation || !afterRevocation.active || !afterRevocation.visible ||
+          afterRevocation.overlayHidden ||
+          (typeof m1dDialogs !== "undefined" && m1dDialogs.busy)) {
+        m1dBrowserNotice =
+          "The agent stopped. Wait for the browser operation to finish, then take control again.";
+        return;
+      }
+      const current = await window.demoCreator.referenceBrowser.stateV3(browserId);
+      const nativeCurrent = await window.demoCreator.referenceBrowser.state(browserId);
+      if (!ownerIsCurrent() || current.kind !== "ready" ||
+          current.browserId !== browserId ||
+          current.ownerGeneration !== ownerGeneration ||
+          nativeCurrent.kind !== "ready" ||
+          nativeCurrent.browserId !== browserId ||
+          nativeCurrent.ownerGeneration !== ownerGeneration ||
+          nativeCurrent.controlState !== "agent" ||
+          nativeCurrent.controlEpoch !== before.controlEpoch ||
+          nativeCurrent.controlEpoch !== current.controlEpoch ||
+          !current.active || !current.visible || current.overlayHidden ||
+          m1dPageAcquisitionPending || m1dBrowserOperationPending ||
+          m1dBrowserOpening ||
+          (typeof m1dDialogs !== "undefined" && m1dDialogs.busy)) {
+        if (ownerIsCurrent()) {
+          m1dBrowserNotice =
+            "The agent stopped. Show the browser without an overlay, then take control again.";
+        }
+        return;
+      }
+      const native = await window.demoCreator.referenceBrowser.takeOver(
+        browserId,
+        nativeCurrent.controlEpoch,
+      );
+      if (native.kind !== "ready" || native.browserId !== browserId ||
+          native.ownerGeneration !== ownerGeneration ||
+          native.controlState !== "manual" ||
+          native.controlEpoch !== nativeCurrent.controlEpoch + 1 ||
+          !ownerIsCurrent()) {
+        if (ownerIsCurrent()) m1dBrowserNotice = "Manual control was not confirmed.";
+        return;
+      }
+      const confirmed = await window.demoCreator.referenceBrowser.stateV3(browserId);
+      if (confirmed.kind !== "ready" || confirmed.browserId !== browserId ||
+          confirmed.ownerGeneration !== ownerGeneration ||
+          confirmed.controlEpoch !== native.controlEpoch ||
+          confirmed.controlState !== "manual" ||
+          confirmed.manualInputEnabled !== true ||
+          !ownerIsCurrent()) {
+        if (ownerIsCurrent()) {
+          m1dBrowserNotice = "The agent stopped, but manual control was not confirmed.";
+        }
+        return;
+      }
+      const latest = m1dReferenceBrowserState;
+      if (!ownerIsCurrent() || latest?.controlEpoch === undefined ||
+          latest.controlEpoch > confirmed.controlEpoch) return;
+      m1dReferenceBrowserState = confirmed;
+      m1dBrowserNotice = "The agent stopped. You can control the browser.";
+      tookControl = true;
+    } catch (error) {
+      if (m1dReferenceBrowserState?.kind === "ready" &&
+          m1dReferenceBrowserState.browserId === browserId &&
+          m1dReferenceBrowserState.ownerGeneration === ownerGeneration) {
+        m1dBrowserNotice = rendererErrorText(error);
+      }
+    } finally {
+      if (m1dBrowserTakeoverPending === pending) {
+        m1dBrowserTakeoverPending = null;
+        updateM1dReferenceBrowserPanel();
+      }
+      if (tookControl) await focusM1dBrowserAfterTakeover(browserId);
     }
-    const confirmed = await window.demoCreator.referenceBrowser.stateV3(browserId);
-    if (confirmed.kind !== "ready" || confirmed.browserId !== browserId ||
-        confirmed.ownerGeneration !== current.ownerGeneration ||
-        confirmed.controlEpoch !== native.controlEpoch ||
-        confirmed.controlState !== "manual" ||
-        confirmed.manualInputEnabled !== true ||
-        m1dReferenceBrowserState?.browserId !== browserId ||
-        m1dReferenceBrowserState.ownerGeneration !== current.ownerGeneration ||
-        m1dReferenceBrowserState.controlEpoch > confirmed.controlEpoch) {
-      m1dBrowserNotice = "The agent stopped, but manual control was not confirmed.";
-      return;
-    }
-    m1dReferenceBrowserState = confirmed;
-    m1dBrowserNotice = "The agent stopped. You can control the browser.";
-    tookControl = true;
-  });
-  if (tookControl) await focusM1dBrowserAfterTakeover(browserId);
+  })();
+  await pending.promise;
 }
 
 async function focusM1dBrowserAfterTakeover(browserId: string): Promise<void> {
@@ -23461,6 +23536,13 @@ function updateM1dReferenceBrowserPanel(): void {
   const available = state.kind === "ready" && state.visible && !state.overlayHidden;
   const sharedHere = m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.browserId === state.browserId;
+  const takeoverPendingForState = Boolean(
+    typeof m1dBrowserTakeoverPending !== "undefined" &&
+    m1dBrowserTakeoverPending &&
+    state.kind === "ready" &&
+    m1dBrowserTakeoverPending.browserId === state.browserId &&
+    m1dBrowserTakeoverPending.ownerGeneration === state.ownerGeneration
+  );
   for (const [id, disabled] of [
     ["m1d-browser-back", state.kind !== "ready" || state.navigationStatus === "loading" ||
       m1dBrowserOperationPending || !state.canGoBack],
@@ -23468,15 +23550,20 @@ function updateM1dReferenceBrowserPanel(): void {
       m1dBrowserOperationPending || !state.canGoForward],
     ["m1d-browser-reload", state.kind !== "ready" || state.navigationStatus !== "loaded" ||
       m1dBrowserOperationPending],
-    ["m1d-browser-take-control", m1dBrowserOperationPending ||
-      (sharedHere ? false : !available || state.controlState !== "app")],
+    ["m1d-browser-take-control",
+      state.controlState === "app"
+        ? takeoverPendingForState || !available
+        : m1dBrowserOperationPending || !available],
     ["m1d-browser-return-control", !available || state.controlState !== "manual" ||
       m1dBrowserOperationPending],
     ["m1d-browser-close-popup", m1dBrowserOperationPending || !state.popupGeneration],
     ["m1d-browser-close", m1dBrowserOperationPending],
-    ["m1d-browser-share", m1dBrowserOperationPending || !packShareEligible ||
+    ["m1d-browser-share", m1dBrowserOperationPending || takeoverPendingForState ||
+      !packShareEligible ||
       (!sharedHere && (state.kind !== "ready" || state.navigationStatus === "loading"))],
-    ["m1d-browser-takeover", m1dBrowserOperationPending || !state]
+    ["m1d-browser-takeover", Boolean(
+      !state || takeoverPendingForState
+    )]
   ] as const) {
     const control = document.querySelector<HTMLElement>(`#${id}`);
     if (control instanceof HTMLInputElement) control.disabled = disabled;
