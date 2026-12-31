@@ -649,7 +649,8 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   let pendingFocusId = "";
   let hostedKeySaved = false;
   let hostedStatus = "";
-  let hostedDirty = false;
+  let hostedEndpointDirty = false;
+  let hostedDeploymentDirty = false;
   let hostedFieldErrors: Record<string, string> = {};
 
   const queryInput = (element: HTMLElement) =>
@@ -1285,17 +1286,16 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     };
     onInput(endpoint, value => {
       hostedEndpoint = value;
-      hostedDirty = true;
+      hostedEndpointDirty = true;
       clearHostedFieldError("endpoint", endpoint);
     });
     onInput(deployment, value => {
       hostedDeployment = value;
-      hostedDirty = true;
+      hostedDeploymentDirty = true;
       clearHostedFieldError("deployment", deployment);
     });
     onInput(key, value => {
       hostedKey = value;
-      hostedDirty = true;
     });
     const fields = document.createElement("div");
     fields.className = "custom-model-endpoint-fields";
@@ -1321,7 +1321,8 @@ export function customModelSettings(api: CustomModelSettingsApi): {
         hostedKeySaved = result?.keySaved ?? hostedKeySaved;
         hostedKey = "";
         hostedConfigRevision = result?.configRevision ?? hostedConfigRevision;
-        hostedDirty = false;
+        hostedEndpointDirty = false;
+        hostedDeploymentDirty = false;
         hostedStatus = "Decision-1 connection saved.";
       }, {
         primary: true,
@@ -1393,14 +1394,19 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   const refresh = async () => {
     await Promise.all(controllers.map(controller => controller.refresh()));
     const connection = await api.decision?.load();
-    if (!hostedDirty) {
+    if (!hostedEndpointDirty) {
       hostedEndpoint = connection?.endpoint ?? "";
-      hostedDeployment = connection?.deployment ?? "";
-      hostedKeySaved = connection?.keySaved ?? false;
-      hostedConfigRevision = connection?.configRevision;
-    } else if (connection) {
-      hostedKeySaved = connection.keySaved;
     }
+    if (!hostedDeploymentDirty) {
+      hostedDeployment = connection?.deployment ?? "";
+    }
+    if (!hostedEndpointDirty && !hostedDeploymentDirty) {
+      hostedConfigRevision = connection?.configRevision;
+    } else if (connection && !hostedConfigRevision) {
+      hostedConfigRevision = connection.configRevision;
+    }
+    if (connection) hostedKeySaved = connection.keySaved;
+    else if (!hostedEndpointDirty && !hostedDeploymentDirty) hostedKeySaved = false;
     render();
   };
   render();
@@ -1415,7 +1421,8 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       hostedKey = "";
       hostedConfigRevision = undefined;
       hostedKeySaved = false;
-      hostedDirty = false;
+      hostedEndpointDirty = false;
+      hostedDeploymentDirty = false;
       hostedFieldErrors = {};
       hostedStatus = "";
       actionError = "";
