@@ -2828,6 +2828,20 @@ under PACK-38 and PACK-39. Keep the capture local until a permitted model
 Send. Use public or controlled
 surfaces for this workflow; the agent never signs in to a real Azure tenant.
 
+If a component is saved after its capture, Main automatically links the
+saved group when the candidate is saved, a capture is reviewed, or a reopened
+draft is validated. The screenshot, DOM, and styles are saved together. The
+capture must be reviewed, complete, and match exactly one component by its
+explicit capture target, supported state, and declared render profile. The
+default state applies when no state was recorded. A surface ID alone does
+not choose between components. Reconciliation does not approve a capture or
+permit model Send; local review stays separate. It invalidates affected build
+and comparison results only when a link changes and saves the repaired draft.
+Repeating validation does not add duplicate links. If only some components
+match, validation names only those still missing evidence. Do not add a hard
+blocker for optional gaps; the prototype retains its automatic build and
+safety checks under PACK-42.
+
 ##### PACK-42 — Resolve each acceptance blocker
 
 **Superseded in the prototype.** Keep the automatic build and safety checks

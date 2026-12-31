@@ -587,6 +587,49 @@ function withReferencedEvidence(
       };
 }
 
+function modelPackCandidate(
+  output: PackCandidateOutputV1, allowedEvidence: ReadonlySet<string>, privateEvidence: readonly string[],
+): PackCandidateOutputV1 {
+  const remove = new Set([
+    ...privateEvidence,
+    ...output.selectedEvidenceIds.filter((id) => !allowedEvidence.has(id)),
+    ...output.components.flatMap((component) => component.evidenceIds.filter((id) => !allowedEvidence.has(id))),
+  ]);
+  const redacted = stripEvidenceFromCandidateOutput(output, remove);
+  return {
+    ...redacted,
+    findings: output.findings,
+    files: redactCandidateDesignFiles(redacted.files),
+  };
+}
+
+function modelEvidence(snapshot: PackWorkspaceSnapshotV1): PackEvidenceReceiptV1[] {
+  return snapshot.selectedEvidence.filter((receipt) =>
+    receipt.review === "reviewed" && receipt.supplyPurposes.includes("model-context") &&
+    receipt.provenance?.kind !== "synthetic-browser-fixture");
+}
+
+function modelCoveragePlan(plan: PackWorkspaceSnapshotV1["coveragePlan"], allowed: ReadonlySet<string>) {
+  if (!plan) return null;
+  return {
+    ...plan,
+    ...(plan.buildingBlocks ? { buildingBlocks: plan.buildingBlocks.map((entry) => ({
+      ...entry, evidenceIds: entry.evidenceIds.filter((id) => allowed.has(id)),
+    })) } : {}),
+    pages: Object.fromEntries(Object.entries(plan.pages).map(([page, entry]) => [
+      page, entry && "evidenceIds" in entry
+        ? { ...entry, evidenceIds: entry.evidenceIds.filter((id) => allowed.has(id)) } : entry,
+    ])),
+    components: plan.components.map((component) => ({
+      ...component,
+      states: Object.fromEntries(Object.entries(component.states).map(([state, entry]) => [
+        state, entry && "evidenceIds" in entry
+          ? { ...entry, evidenceIds: entry.evidenceIds.filter((id) => allowed.has(id)) } : entry,
+      ])),
+    })),
+  };
+}
+
 interface CaptureMasking {
   /** Masked PNG bytes, or null when the capture stays pending for author review. */
   bytes: Uint8Array | null;
@@ -3990,7 +4033,7 @@ export class PackCreatorWorkspaceService {
         }
         if (loaded.evidence?.length) evidenceStore.restoreEvidence(loaded.evidence);
         evidenceStore.restoreReceipts(loaded.snapshot.selectedEvidence);
-        return this.attach(
+        const snapshot = this.attach(
           window,
           loaded.snapshot,
           loaded.draftPackage,
@@ -3999,6 +4042,14 @@ export class PackCreatorWorkspaceService {
           true,
           loaded.evidence ?? [],
         );
+        const workspace = this.requireWorkspace(window);
+        if (workspace.service.reconcileCaptureLinks()) {
+          const binding = workspaceBinding(workspace.service.currentSnapshot());
+          await workspace.service.saveDraft(binding, () =>
+            this.assertSaveOwnerCurrent(window, workspace, binding));
+          return workspace.service.currentSnapshot();
+        }
+        return snapshot;
       } catch (error) {
         evidenceStore.clear();
         throw error;
@@ -4624,7 +4675,7 @@ export class PackCreatorWorkspaceService {
             status: exists ? "replaced" : "added",
             revision: after.revision,
             components: after.candidate!.output.components.map((item) => item.componentId),
-            evidenceIds: savedComponent?.evidenceIds ?? [],
+            evidenceIds: savedComponent?.evidenceIds.filter((id) => component.evidenceIds.includes(id)) ?? [],
           });
         },
       ),
@@ -6820,12 +6871,15 @@ export class PackCreatorWorkspaceService {
       if (input.expectedRevision !== undefined && input.expectedRevision !== snapshot.revision) {
         return { status: "stale-revision", currentRevision: snapshot.revision, read: "Use canvas_get_state with full: true." };
       }
+      const allowed = new Set(modelEvidence(snapshot).map((receipt) => receipt.evidenceId));
+      const coverage = componentPackCoverage(snapshot);
       const fullState = {
         brief: snapshot.brief,
         references: await this.options.store.listReferences(snapshot.workspaceId),
-        coveragePlan: snapshot.coveragePlan ?? null,
-        coverage: componentPackCoverage(snapshot),
-        evidence: snapshot.selectedEvidence.map(({ evidenceId, review, renderProfile }) => ({
+        coveragePlan: modelCoveragePlan(snapshot.coveragePlan, allowed),
+        coverage: { ...coverage, fidelityWarnings: coverage.fidelityWarnings.filter((warning) => allowed.has(warning.evidenceId)) },
+        evidence: snapshot.selectedEvidence.filter((receipt) => allowed.has(receipt.evidenceId))
+          .map(({ evidenceId, review, renderProfile }) => ({
           evidenceId, review, profileId: renderProfile?.profileId ?? null,
         })),
       };
@@ -8848,10 +8902,8 @@ export class PackCreatorWorkspaceService {
       });
     } else {
       const snapshot = workspace.workspace.service.currentSnapshot();
-      const allowedEvidence = snapshot.selectedEvidence.filter((receipt) =>
-        receipt.review === "reviewed" &&
-        receipt.supplyPurposes.includes("model-context") &&
-        receipt.provenance?.kind !== "synthetic-browser-fixture");
+      const allowedEvidence = modelEvidence(snapshot);
+      const allowedEvidenceIds = new Set(allowedEvidence.map((receipt) => receipt.evidenceId));
       const sendReview: PackSendReviewV1 = {
         schemaVersion: 1,
         binding: request.binding,
@@ -8895,10 +8947,8 @@ export class PackCreatorWorkspaceService {
         brief: snapshot.brief,
         references: selectedReferences,
         candidate: snapshot.candidate?.output
-          ? {
-              ...snapshot.candidate.output,
-              files: redactCandidateDesignFiles(snapshot.candidate.output.files),
-            }
+          ? modelPackCandidate(snapshot.candidate.output, allowedEvidenceIds, snapshot.selectedEvidence
+            .filter((receipt) => !allowedEvidenceIds.has(receipt.evidenceId)).map((receipt) => receipt.evidenceId))
           : null,
         canvasChanges: currentCanvasChanges,
         ...(proposedBrief && "brief" in proposedBrief ? {
@@ -8908,7 +8958,7 @@ export class PackCreatorWorkspaceService {
             brief: proposedBrief.brief,
           },
         } : {}),
-        coveragePlan: snapshot.coveragePlan ?? null,
+        coveragePlan: modelCoveragePlan(snapshot.coveragePlan, allowedEvidenceIds),
         history: state.messages.filter((message) => message.status === "complete").slice(-40)
           .map(({ role, text }) => ({ role, text })),
         selectedEvidence: context.textEvidence,

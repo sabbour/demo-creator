@@ -132,6 +132,67 @@ export function isComponentFidelityEvidence(
     matchesComponentRegion(receipt, item, profile);
 }
 
+export function componentCaptureGroup(
+  receipts: readonly PackEvidenceReceiptV1[], screenshot: PackEvidenceReceiptV1,
+): PackEvidenceReceiptV1[] | null {
+  if (screenshot.representation !== "screenshot" || screenshot.review !== "reviewed" ||
+      !screenshot.groupId || screenshot.groupId !== screenshot.evidenceId) return null;
+  const group = receipts.filter((item) => item.groupId === screenshot.groupId);
+  if (group.filter((item) => item.representation === "screenshot").length !== 1) return null;
+  const dom = group.filter((item) => item.representation === "dom");
+  const styles = group.filter((item) => item.representation === "styles");
+  if (dom.length !== 1 || styles.length !== 1) return null;
+  const context = screenshot.provenance && screenshot.provenance.kind !== "accepted-pack"
+    ? screenshot.provenance.captureContext : undefined;
+  const matching = (item: PackEvidenceReceiptV1) => {
+    const other = item.provenance && item.provenance.kind !== "accepted-pack"
+      ? item.provenance.captureContext : undefined;
+    return item.review === "reviewed" && item.sourceId === screenshot.sourceId &&
+      item.sourceRevision === screenshot.sourceRevision && item.captureRevision === screenshot.captureRevision &&
+      item.capturedAt === screenshot.capturedAt && item.locator.kind === screenshot.locator.kind &&
+      item.locator.value === screenshot.locator.value && item.productBuild === screenshot.productBuild &&
+      (item.renderProfile === screenshot.renderProfile || Boolean(item.renderProfile && screenshot.renderProfile &&
+        item.renderProfile.profileId === screenshot.renderProfile.profileId &&
+        item.renderProfile.width === screenshot.renderProfile.width &&
+        item.renderProfile.height === screenshot.renderProfile.height &&
+        item.renderProfile.dpr === screenshot.renderProfile.dpr &&
+        item.renderProfile.theme === screenshot.renderProfile.theme &&
+        item.renderProfile.uiScale === screenshot.renderProfile.uiScale)) &&
+      (!context || Boolean(other && other.surfaceId === context.surfaceId &&
+        other.targetId === context.targetId && other.profileId === context.profileId &&
+        (other.stateId ?? "default") === (context.stateId ?? "default")));
+  };
+  return matching(dom[0]!) && matching(styles[0]!) ? [screenshot, dom[0]!, styles[0]!] : null;
+}
+
+export function componentCaptureLink(
+  snapshot: { selectedEvidence: readonly PackEvidenceReceiptV1[];
+    candidate?: { output: NonNullable<PackWorkspaceSnapshotV1["candidate"]>["output"] } | null },
+  evidenceId: string,
+): { component: NonNullable<PackWorkspaceSnapshotV1["candidate"]>["output"]["components"][number]; receipts: PackEvidenceReceiptV1[] } | null {
+  const output = snapshot.candidate?.output;
+  const screenshot = snapshot.selectedEvidence.find((item) => item.evidenceId === evidenceId);
+  if (!output || !screenshot || screenshot.representation !== "screenshot") return null;
+  const group = componentCaptureGroup(snapshot.selectedEvidence, screenshot);
+  if (screenshot.groupId && !group) return null;
+  const capture = screenshot.provenance && screenshot.provenance.kind !== "accepted-pack"
+    ? screenshot.provenance.captureContext : undefined;
+  if (!capture?.targetId) return null;
+  const stateId = capture.stateId ?? "default";
+  if (!screenshot.groupId) {
+    const component = output.components.find((item) => item.componentId === capture.targetId &&
+      item.targets.includes(capture.surfaceId));
+    return component && screenshot.review !== "rejected" ? { component, receipts: [screenshot] } : null;
+  }
+  const matches = output.components.filter((component) =>
+    capture.targetId === component.componentId &&
+    component.supportedStates.some((state) => state.stateId === stateId) &&
+    isComponentFidelityEvidence(screenshot, {
+      componentId: component.componentId, profileId: capture.profileId, stateId,
+    }, output.compatibility.renderProfiles.find((profile) => profile.profileId === capture.profileId)));
+  return matches.length === 1 ? { component: matches[0]!, receipts: group! } : null;
+}
+
 export function hasComponentFidelityEvidence(
   snapshot: PackWorkspaceSnapshotV1, item: ComponentFidelityCase & { evidenceId: string },
 ): boolean {
