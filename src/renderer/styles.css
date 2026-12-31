@@ -9049,11 +9049,28 @@ svg.empty-state-icon {
   background: var(--colorNeutralBackground1);
 }
 
+.custom-model-endpoint-group > .settings-connection-row {
+  align-items: flex-start;
+  flex-direction: column;
+  gap: var(--size80);
+}
+
+.custom-model-endpoint-group > .settings-connection-row > .settings-row-control {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.custom-model-endpoint-group > .settings-connection-row > .settings-connection-copy {
+  width: 100%;
+  min-width: 0;
+}
+
 .custom-model-settings-layout {
   display: grid;
-  grid-template-columns: minmax(260px, 0.8fr) minmax(420px, 1.4fr);
+  grid-template-columns: minmax(200px, 0.8fr) minmax(0, 1.4fr);
   align-items: start;
   gap: var(--size160);
+  min-width: 0;
 }
 
 .custom-model-endpoint-list {
@@ -9073,6 +9090,7 @@ svg.empty-state-icon {
 
 .custom-model-endpoint-form {
   display: grid;
+  min-width: 0;
   gap: var(--size160);
   margin-top: var(--size80);
   padding: var(--size160);
@@ -9100,6 +9118,21 @@ svg.empty-state-icon {
   min-width: 0;
   align-content: start;
   gap: var(--size40);
+}
+
+.custom-model-field .fui-Field,
+.custom-model-field .fui-Input,
+.custom-model-field .fui-Textarea,
+.custom-model-field .fluent-dropdown-host {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.custom-model-settings-layout .section-description,
+.custom-model-endpoint-group,
+.custom-model-endpoint-form {
+  overflow-wrap: anywhere;
 }
 
 .custom-model-field textarea {
