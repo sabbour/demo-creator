@@ -69,6 +69,9 @@ async function openSettings(): Promise<Page> {
         fail?: "save" | "test";
         delaySave?: boolean;
         releaseSave?: () => void;
+        delayLoad?: boolean;
+        releaseLoad?: () => void;
+        pendingRefresh?: Promise<void>;
       };
     };
     globals.decisionState = { saved: null, calls: [] };
@@ -82,7 +85,10 @@ async function openSettings(): Promise<Page> {
       remove: async () => {},
       test: async () => "",
       decision: {
-        load: async () => state.saved ? { ...state.saved } : null,
+        load: async () => {
+          if (state.delayLoad) await new Promise<void>(resolve => { state.releaseLoad = resolve; });
+          return state.saved ? { ...state.saved } : null;
+        },
         save: async (endpoint, deployment, key, revision) => {
           state.calls.push({ action: "save", endpoint, deployment, key, revision });
           await waitForSave();
@@ -227,6 +233,32 @@ test("Decision-1 keeps drafts on failed Save and Test and external refresh", asy
     await page.evaluate(() => { (globalThis as any).decisionState.fail = undefined; });
     await action(page, "Test connection");
     assert.deepEqual(await values(page), [endpoint, deployment, key]);
+  } finally { await page.goto("about:blank"); }
+});
+
+test("Decision-1 restores the saved revision and untouched field when edited during Settings reopen", async () => {
+  const page = await openSettings();
+  try {
+    await page.evaluate(({ endpoint, deployment }) => {
+      const state = (globalThis as any).decisionState;
+      state.saved = { endpoint, deployment, keySaved: true, configRevision: "saved-revision" };
+      (globalThis as any).decisionPane.dispose();
+      state.delayLoad = true;
+      state.pendingRefresh = (globalThis as any).decisionPane.refresh();
+    }, { endpoint, deployment });
+    await page.waitForFunction(() => Boolean((globalThis as any).decisionState.releaseLoad));
+    const editedEndpoint = "https://edited.example.test";
+    await page.locator("#decision-model-endpoint").fill(editedEndpoint);
+    await page.evaluate(async () => {
+      const state = (globalThis as any).decisionState;
+      state.releaseLoad();
+      await state.pendingRefresh;
+    });
+    assert.deepEqual(await values(page), [editedEndpoint, deployment, ""]);
+    await action(page, "Save connection");
+    assert.deepEqual((await calls(page))[0], {
+      action: "save", endpoint: editedEndpoint, deployment, key: undefined, revision: "saved-revision",
+    });
   } finally { await page.goto("about:blank"); }
 });
 
