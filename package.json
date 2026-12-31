@@ -13,6 +13,7 @@
     "test": "node --experimental-test-module-mocks --import tsx --test test\\*.test.ts",
     "test:voice-supervisor": "node --import tsx scripts\\test-voice-process-supervisor.mjs",
     "test:canvas-layout": "npm run build && node test\\canvas-layout-electron.mjs",
+    "test:workspace-picker": "npm run build && node test\\workspace-picker-electron.mjs",
     "smoke:electron": "npm run build && node scripts\\electron-smoke.mjs",
     "start": "electron .",
     "package:win": "npm run build && electron-builder --win dir"
