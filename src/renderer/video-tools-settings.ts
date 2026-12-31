@@ -130,7 +130,7 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
     help.className = "video-tools-help";
     help.append(hint, guide);
     pathRow.copy.append(help);
-    const installation = settingsRow("Install separately", "Run this command in PowerShell, then choose Check again. It installs both tools without restarting Demo Creator.");
+    const installation = settingsRow("Install separately", "Run this command in PowerShell, then choose Find automatically. If automatic detection is already on, choose Check again.");
     const command = document.createElement("code");
     command.id = "video-tools-install-command";
     command.textContent = "winget install --id Gyan.FFmpeg -e --source winget";

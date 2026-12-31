@@ -278,7 +278,8 @@ input, not inspected source or a code-reuse commitment.
 
 The Settings screen shows the install command
 `winget install --id Gyan.FFmpeg -e --source winget` beside the setup actions.
-The author runs it separately in PowerShell, then chooses **Check again**.
+The author runs it separately in PowerShell, then chooses **Find automatically**.
+When automatic detection is already on, the author can choose **Check again**.
 The screen also offers automatic discovery and a labelled manual path with
 **Save**. It does not start an installation or download itself.
 
