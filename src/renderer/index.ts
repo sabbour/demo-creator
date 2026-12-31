@@ -3347,10 +3347,11 @@ let demoAppliedLoading = "";
 let demoAppliedError = "";
 let demoRehearsal: {
   editionId: string; controller: DemoRehearsal; section: HTMLElement; audience: HTMLElement;
+  key: string; applied: DemoApplied | undefined;
   frames: HTMLElement; preflight: HTMLElement; status: HTMLElement; start: HTMLButtonElement;
   next: HTMLButtonElement; replay: HTMLButtonElement; audienceButton: HTMLButtonElement; play: HTMLButtonElement;
   exportVideo: HTMLButtonElement;
-  closeVideo?: (() => void) | undefined;
+  video?: { version: string; close: () => void };
   state: RehearsalState; audienceOpen: boolean; nativeAudience: boolean; playPending: boolean; observer: ResizeObserver;
   focus?: HTMLElement | undefined; motionViewport?: { width: number; height: number } | undefined;
 } | undefined;
@@ -5550,7 +5551,6 @@ function emptyState(icon: FluentIconName | "copilot", title: string, description
 function changed(edition?: Edition, resetReview = false): void {
   if (resetReview && edition) {
     resetReviewState(edition);
-    if (edition.prototypeVersionRef && typeof closeDemoRehearsal === "function") closeDemoRehearsal(edition.id);
   }
   if (chatUndoId) {
     chatUndoId = null;
@@ -5885,18 +5885,22 @@ async function ensureDemoManifest(edition: Edition): Promise<void> {
   demoAppliedLoading = key;
   demoAppliedError = "";
   demoAppliedErrorPin = "";
+  const activePin = () => {
+    const active = view;
+    return project?.id === pin.projectId && active.kind === "edition" &&
+      project.editions.some(item => item.id === active.id && sameDemoPin(item.prototypeVersionRef, pin));
+  };
   try {
     const applied = await loadDemoApplied(window.demoCreator, pin);
-    if (project?.id === pin.projectId && project.editions.some((item) => item.id === edition.id &&
-        sameDemoPin(item.prototypeVersionRef, pin))) demoApplied = applied;
+    if (activePin() && !demoManifestForEdition(edition, demoApplied)) demoApplied = applied;
   } catch (error) {
-    if (project?.id === pin.projectId) {
+    if (activePin()) {
       demoAppliedErrorPin = key;
       demoAppliedError = rendererErrorText(error);
     }
   } finally {
     if (demoAppliedLoading === key) demoAppliedLoading = "";
-    if (view.kind === "edition" && view.id === edition.id) render();
+    if (activePin()) render();
   }
 }
 
@@ -18769,8 +18773,9 @@ function renderContent(): void {
     requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
     return;
   }
-  content.replaceChildren();
-  if (chatState && !chatState.activeCanvasInstanceId && !homeSelected) {
+  const emptyCanvas = chatState && !chatState.activeCanvasInstanceId && !homeSelected;
+  if (emptyCanvas || isHomeDestination() || view.kind !== "edition") content.replaceChildren();
+  if (emptyCanvas) {
     const empty = emptyState("document", "Choose what to work on",
       "Open an edition, project details, or references from Projects. Your chat stays here.");
     empty.append(button("Open project details", () => openCanvas("project"), {
@@ -25131,7 +25136,11 @@ function renderEdition(edition: Edition): void {
     return;
   }
   if (edition.prototypeVersionRef) void ensureDemoManifest(edition);
-  const page = document.createElement("div");
+  else closeDemoRehearsal();
+  const rehearsal = edition.prototypeVersionRef ? renderDemoRehearsal(edition) : undefined;
+  // Removing the page or moving the rehearsal section reloads its live stage frames.
+  const page = rehearsal?.parentElement ?? document.createElement("div");
+  for (const child of Array.from(page.children)) if (child !== rehearsal) child.remove();
   page.className = "page edition-document";
   const heading = document.createElement("div");
   heading.className = "page-heading edition-heading";
@@ -25203,9 +25212,9 @@ function renderEdition(edition: Edition): void {
   primaryActions.append(reviewButton, copyButton);
   headingActions.append(primaryActions, badge, editionMenu, copyStatus);
   heading.append(titleArea, headingActions);
-  page.append(heading);
+  page.prepend(heading);
   if (edition.prototypeVersionRef) {
-    page.append(renderDemoRehearsal(edition));
+    if (rehearsal && !rehearsal.parentElement) page.append(rehearsal);
     const pin = edition.prototypeVersionRef;
     const status = document.createElement("section");
     status.className = "demo-pin";
@@ -25319,7 +25328,7 @@ function renderEdition(edition: Edition): void {
   page.append(referenceSection);
   const proposalReview = renderEditionChanges(edition);
   if (proposalReview) page.append(proposalReview);
-  content.append(page);
+  if (page.parentElement !== content) content.replaceChildren(page);
   updateReviewCopyControls();
   updatePlanReviewControls();
 }
@@ -25328,9 +25337,9 @@ function editionReviewNote(): HTMLElement {
   return textElement("p", "This edition is marked as reviewed.", "review-note");
 }
 
-function closeDemoRehearsal(editionId?: string): void {
-  if (!demoRehearsal || (editionId && demoRehearsal.editionId !== editionId)) return;
-  demoRehearsal.closeVideo?.();
+function closeDemoRehearsal(): void {
+  if (!demoRehearsal) return;
+  demoRehearsal.video?.close();
   if (demoRehearsal.nativeAudience) {
     demoRehearsal.nativeAudience = false;
     void window.demoCreator.setAudienceFullScreen(false).catch((error: unknown) => setNotice(rendererErrorText(error), true));
@@ -25346,27 +25355,35 @@ function closeDemoRehearsal(editionId?: string): void {
 function updateDemoRehearsalEligibility(edition: Edition): void {
   const current = demoRehearsal;
   if (!current || current.editionId !== edition.id) return;
-  const manifest = getDemoManifest(edition);
+  if (!edition.prototypeVersionRef) return closeDemoRehearsal();
+  const { parentElement, nextSibling } = current.section;
+  const section = renderDemoRehearsal(edition);
+  if (section !== current.section) parentElement?.insertBefore(section, nextSibling);
+}
+
+function renderDemoRehearsal(edition: Edition): HTMLElement {
+  const applied = getDemoManifest(edition) ? demoApplied : undefined;
+  const reviewed = edition.reviewState === "reviewed" && reviewSavePendingEditionId !== edition.id;
+  const key = JSON.stringify([edition.id, edition.prototypeVersionRef, reviewed ? edition.story : null]);
+  if (demoRehearsal?.key !== key || demoRehearsal.applied !== applied) {
+    closeDemoRehearsal();
+    demoRehearsal = createDemoRehearsal(structuredClone(edition), applied, key);
+  }
+  const current = demoRehearsal;
+  const dirty = isDirty();
+  if (current.video && (dirty || current.video.version !== version)) current.video.close();
   const busy = current.state.phase === "checking" || current.state.phase === "running";
-  current.start.disabled = busy || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty() || !manifest;
+  current.start.disabled = busy || !reviewed || dirty || !applied;
   current.play.disabled = current.start.disabled;
   current.exportVideo.disabled = current.start.disabled || current.state.phase !== "idle" && current.state.phase !== "ready" && current.state.phase !== "finished";
   if (current.state.phase === "idle") {
     current.status.textContent = edition.reviewState !== "reviewed" ? "Mark the plan reviewed before rehearsal." :
-      !manifest ? "Loading the applied Prototype stage…" : "";
+      !applied ? "Loading the applied Prototype stage…" : "";
   }
+  return current.section;
 }
 
-function renderDemoRehearsal(edition: Edition): HTMLElement {
-  if (demoRehearsal?.editionId === edition.id) {
-    if (getDemoManifest(edition) && demoRehearsal.state.phase === "idle" && !demoRehearsal.state.screenId) {
-      closeDemoRehearsal();
-    } else {
-      updateDemoRehearsalEligibility(edition);
-      return demoRehearsal.section;
-    }
-  }
-  closeDemoRehearsal();
+function createDemoRehearsal(edition: Edition, applied: DemoApplied | undefined, key: string): NonNullable<typeof demoRehearsal> {
   const section = document.createElement("section");
   section.className = "demo-rehearsal";
   section.setAttribute("aria-label", "Rehearsal");
@@ -25392,7 +25409,6 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
   controls.append(start, play, next, replay, audienceButton);
   const exportVideo = button("Export video", () => void openDemoVideo(edition), { className: "button button-quiet" });
   exportVideo.id = "demo-export-video";
-  exportVideo.disabled = edition.reviewState !== "reviewed" || isDirty() || !getDemoManifest(edition);
   controls.append(exportVideo);
   const status = textElement("p", "", "demo-rehearsal-status");
   status.setAttribute("role", "status");
@@ -25418,13 +25434,12 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
   });
   observer.observe(audience);
   const state: RehearsalState = { phase: "idle", message: "", cueIndex: 0, actionIndex: 0,
-    screenId: getDemoManifest(edition)?.initialScreenId ?? "" };
-  const controller = new DemoRehearsal(structuredClone(edition), getDemoManifest(edition) ?? {
+    screenId: applied?.manifest.initialScreenId ?? "" };
+  const controller = new DemoRehearsal(edition, applied?.manifest ?? {
     schemaVersion: 1, initialScreenId: "", screens: [], interactions: [],
   }, (disposable) => {
     const current = demoRehearsal;
-    const applied = getDemoManifest(edition) ? demoApplied : undefined;
-    if (!applied || !current) throw new Error("The applied Prototype stage is unavailable. Reopen the project or apply a demo-ready version.");
+    if (!applied || current?.controller !== controller) throw new Error("The applied Prototype stage is unavailable. Reopen the project or apply a demo-ready version.");
     if (!applied.stageId) throw new Error("The applied Prototype stage is unavailable.");
     const frame = document.createElement("iframe");
     frame.className = "demo-rehearsal-frame";
@@ -25482,9 +25497,8 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
     }
     current.state = next;
     const running = next.phase === "checking" || next.phase === "running";
-    current.start.disabled = running || edition.reviewState !== "reviewed" || reviewSavePendingEditionId === edition.id || isDirty();
-    current.play.disabled = current.start.disabled;
-    current.exportVideo.disabled = current.start.disabled || next.phase !== "idle" && next.phase !== "ready" && next.phase !== "finished";
+    updateDemoRehearsalEligibility(findEdition(edition.id));
+    if (demoRehearsal !== current) return;
     current.next.disabled = next.phase !== "ready";
     current.replay.disabled = running || next.phase === "idle";
     current.audienceButton.disabled = next.phase === "idle" || next.phase === "checking" ||
@@ -25499,13 +25513,8 @@ function renderDemoRehearsal(edition: Edition): HTMLElement {
     current.status.classList.toggle("demo-rehearsal-error", next.phase === "failed");
     current.section.classList.toggle("audience-open", current.audienceOpen);
   });
-  demoRehearsal = { editionId: edition.id, controller, section, audience, frames, preflight, status,
+  return { editionId: edition.id, applied, key, controller, section, audience, frames, preflight, status,
     start, next, replay, audienceButton, play, exportVideo, state, audienceOpen: false, nativeAudience: false, playPending: false, observer };
-  start.disabled = edition.reviewState !== "reviewed" || isDirty() || !getDemoManifest(edition);
-  play.disabled = start.disabled;
-  if (edition.reviewState !== "reviewed") status.textContent = "Mark the plan reviewed before rehearsal.";
-  else if (!getDemoManifest(edition)) status.textContent = "Loading the applied Prototype stage…";
-  return section;
 }
 
 async function openDemoVideo(edition: Edition): Promise<void> {
@@ -25539,10 +25548,10 @@ async function openDemoVideo(edition: Edition): Promise<void> {
     controller.abort();
     if (job) void window.demoCreator.cancelDemoVideo(job.jobId).catch(() => undefined);
     panelObserver?.disconnect();
-    if (demoRehearsal?.closeVideo === close) demoRehearsal.closeVideo = undefined;
+    if (demoRehearsal?.video?.close === close) delete demoRehearsal.video;
     panel.remove();
   };
-  if (demoRehearsal?.section === section) demoRehearsal.closeVideo = close;
+  if (demoRehearsal?.section === section) demoRehearsal.video = { version, close };
   const cancel = button("Cancel", close, { className: "button button-quiet" });
   const begin = button("Save MP4", () => void start(), { className: "button button-primary" });
   const generate = button("Generate narration", () => void synthesize(), { className: "button button-primary" });
