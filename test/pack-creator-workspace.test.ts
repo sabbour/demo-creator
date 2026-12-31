@@ -647,6 +647,65 @@ test("workspace routes candidate validation to the main service", async () => {
   }), /Create and save a materialized Pack candidate before validation/i);
 });
 
+test("Pack Chat keeps local component and design evidence IDs out of the next model turn", async () => {
+  let prompt = "";
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined, async (_value, _model, _attachments, _signal, context) => {
+    prompt = context!;
+    return { message: "Ready.", changeSet: null, a2uiMessages: [] };
+  });
+  const created = harness.service.create(harness.window, makeBrief());
+  const publicReceipt = makeReceipt();
+  const localReceipt = { ...makeReceipt("evidence-local"), supplyPurposes: ["local-review" as const] };
+  for (const receipt of [publicReceipt, localReceipt]) {
+    harness.evidenceStore.register(receipt, { bytes: evidenceBytes(), mimeType: "text/plain" });
+  }
+  let snapshot = harness.service.selectEvidence(harness.window, makeBinding(created),
+    [publicReceipt.evidenceId, localReceipt.evidenceId]);
+  const candidate = makeCandidate(snapshot);
+  snapshot = harness.service["openWorkspaces"].get(harness.window)!.service.replaceCandidate(
+    { ...candidate, selectedEvidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId],
+      components: candidate.components.map((component) => ({
+        ...component, evidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId],
+      })),
+      files: [...candidate.files, { path: "design/values.json", role: "tokens", content: JSON.stringify({
+        schemaVersion: 1, categories: { "color-neutrals": [
+          { role: "Public", value: "#fff", evidenceId: publicReceipt.evidenceId },
+          { role: "Local", value: "#000", evidenceId: localReceipt.evidenceId },
+        ] },
+      }) }],
+    }, makeBinding(snapshot));
+  assert.deepEqual(snapshot.candidate!.output.components[0]!.evidenceIds, [publicReceipt.evidenceId, localReceipt.evidenceId]);
+    snapshot = harness.service["openWorkspaces"].get(harness.window)!.service.updateCoveragePlan({
+      schemaVersion: 1, pages: { "detail-overview": { status: "not-present", reason: "Not present.",
+        evidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId] } },
+      components: [{ componentId: "overview", states: { default: { status: "blocked", reason: "Not available.",
+        evidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId] } } }],
+      buildingBlocks: [{ blockId: "page-header", status: "supported", componentIds: ["overview"], patternIds: [],
+        evidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId], reason: null }],
+    }, makeBinding(snapshot));
+    const canvas = harness.service.canvasTools(harness.window).find((tool) => tool.name === "canvas_get_state")!;
+    const canvasState = JSON.parse(await canvas.handler!({ full: true }, {} as never) as string).state;
+    assert.deepEqual(canvasState.evidence.map((item: { evidenceId: string }) => item.evidenceId), [publicReceipt.evidenceId]);
+    assert.deepEqual(canvasState.coveragePlan.pages["detail-overview"].evidenceIds, [publicReceipt.evidenceId]);
+    assert.deepEqual(canvasState.coveragePlan.components[0].states.default.evidenceIds, [publicReceipt.evidenceId]);
+    assert.deepEqual(canvasState.coveragePlan.buildingBlocks[0].evidenceIds, [publicReceipt.evidenceId]);
+    assert.equal(JSON.stringify(canvasState).includes(localReceipt.evidenceId), false);
+  const binding = makeBinding(snapshot);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding, message: "Continue.", modelId: "model-live",
+  });
+  assert.deepEqual(review.evidence.map((receipt) => receipt.evidenceId), [publicReceipt.evidenceId]);
+  await harness.service.sendPackChat(harness.window, { binding, reviewId: review.reviewId });
+  const context = JSON.parse(prompt);
+  assert.deepEqual(context.candidate.selectedEvidenceIds, [publicReceipt.evidenceId]);
+  assert.deepEqual(context.candidate.components[0].evidenceIds, [publicReceipt.evidenceId]);
+  const values = JSON.parse(context.candidate.files.find((file: { path: string }) => file.path === "design/values.json").content);
+  assert.deepEqual(values.categories["color-neutrals"].map((entry: { evidenceId: string | null }) => entry.evidenceId),
+    [publicReceipt.evidenceId, null]);
+  assert.deepEqual(context.coveragePlan, canvasState.coveragePlan);
+  assert.equal(prompt.includes(localReceipt.evidenceId), false);
+});
+
 test("dependency icon search is bounded to the current Pack pins", async () => {
   assert.throws(() => packDependencySearchRequestSchemaV1.parse({
     mode: "search",

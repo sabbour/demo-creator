@@ -991,7 +991,7 @@ export function parsePackManifestYamlForFormat(source: string, sha256?: PackSha2
 }
 
 export function stringifyPackManifestYamlForFormat(manifest: PackManifest, sha256?: PackSha256V1): string {
-  return stringify(validatePackManifestForFormat(manifest, sha256), { indent: 2, lineWidth: 0 });
+  return stringify(validatePackManifestForFormat(manifest, sha256), { indent: 2, lineWidth: 0, aliasDuplicateObjects: false });
 }
 
 export function parsePackManifestYaml(source: string, sha256?: PackSha256V1): PackManifestV1 {
@@ -1044,7 +1044,10 @@ export function packEvidenceGapsV1(
     "productBuild" | "components" | "references" | "compatibility">,
 ): string[] {
   const gaps: string[] = [];
-  if (manifest.references.length === 0) return gaps;
+  if (manifest.references.length === 0) {
+    return manifest.components.map((component) =>
+      `Link reviewed product evidence to component "${component.componentId}".`);
+  }
   const build = manifest.productBuild.status === "captured" ? manifest.productBuild.value : null;
   const fingerprint = manifest.productBuild.status === "captured" && manifest.productBuild.kind === "fingerprint";
   const productReceipts = manifest.references.filter((receipt) =>
@@ -1066,8 +1069,8 @@ export function packEvidenceGapsV1(
   if (manifest.references.some((receipt) => !isAcceptedPackEvidenceReview(receipt))) {
     gaps.push("Review every selected product evidence receipt.");
   }
-  if (manifest.components.some((component) => component.evidenceIds.length === 0)) {
-    gaps.push("Link reviewed product evidence to every component.");
+  for (const component of manifest.components.filter((component) => component.evidenceIds.length === 0)) {
+    gaps.push(`Link reviewed product evidence to component "${component.componentId}".`);
   }
   for (const profile of manifest.compatibility.renderProfiles) {
     const matching = manifest.references.filter((receipt) => isAcceptedPackEvidenceReview(receipt) &&
