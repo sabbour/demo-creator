@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -2112,6 +2112,207 @@ test("active readers protect the candidate they are loading until the read finis
   const afterRelease = (await fileSystem.readdir(store.workspaceDirectory(workspace.workspaceId)))
     .filter((entry) => /^candidate-[a-f0-9]{64}\.json$/u.test(entry.name));
   assert.equal(afterRelease.length, 2);
+});
+
+async function realCandidateStore(t: { after(fn: () => Promise<void>): void }, fileSystem: PackStoreFileSystem) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "pack-candidate-race-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new PackStore(directory, fileSystem);
+  const workspace = makeWorkspace();
+  const candidate = makeCandidate(workspace);
+  const service = new PackCreatorService(workspace, {
+    model: { isModelAvailable: () => true, async generatePackCandidate() { return candidate; } },
+    evidenceReader: { async read(receipt) { return makeEvidenceMap(workspace.selectedEvidence).get(receipt.evidenceId)!; } },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service);
+  await service.saveDraft(makeBinding(generated));
+  const loaded = (await store.loadWorkspace(workspace.workspaceId))!;
+  const snapshot = loaded.snapshot;
+  const draft = loaded.draftPackage!;
+  let currentRevision = snapshot.revision;
+  const save = async (revision: number, expectedRevision = currentRevision) => {
+    await store.saveDraft({ ...snapshot, revision }, draft, {
+      workspaceRevision: expectedRevision,
+      candidateId: snapshot.candidate!.candidateId,
+      candidateRevision: snapshot.candidate!.revision,
+      candidateHash: snapshot.candidate!.contentHash,
+    });
+    currentRevision = revision;
+  };
+  const fileName = (revision: number) => `candidate-${sha256(new TextEncoder().encode(
+    `${revision}\0${snapshot.candidate!.candidateId}\0${snapshot.candidate!.revision}\0${snapshot.candidate!.contentHash}`,
+  ))}.json`;
+  return { store, workspace, snapshot, draft, save, fileName };
+}
+
+test("deferred pruning cannot delete the candidate committed by a concurrent save", async (t) => {
+  const original = { mkdir, readdir, lstat, readFile, writeFile, rename, unlink, rm, realpath };
+  let blockRead = false;
+  let blockList = false;
+  let armed = false;
+  let releaseRead!: () => void;
+  let releaseList!: () => void;
+  let readStarted!: () => void;
+  let listStarted!: () => void;
+  const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+  const listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+  const readReady = new Promise<void>((resolve) => { readStarted = resolve; });
+  const listReady = new Promise<void>((resolve) => { listStarted = resolve; });
+  const fileSystem: PackStoreFileSystem = {
+    ...original,
+    async readFile(file) {
+      if (blockRead && path.basename(file).startsWith("candidate-")) {
+        blockRead = false;
+        readStarted();
+        await readGate;
+      }
+      return original.readFile(file);
+    },
+    async readdir(directory, options) {
+      if (armed && !blockList && path.basename(directory) === sha256(new TextEncoder().encode("workspace-main"))) {
+        blockList = true;
+        listStarted();
+        await listGate;
+      }
+      return original.readdir(directory, options);
+    },
+  };
+  const { store, workspace, snapshot, save, fileName } = await realCandidateStore(t, fileSystem);
+  for (let revision = snapshot.revision + 1; revision <= 8; revision++) await save(revision);
+  blockRead = true;
+  const reading = store.loadWorkspace(workspace.workspaceId);
+  await readReady;
+  await save(9);
+  const prior = (await original.readdir(store.workspaceDirectory(workspace.workspaceId)))
+    .filter((name) => name.startsWith("candidate-") && name !== fileName(9)).sort().reverse();
+  assert.ok(prior[1]);
+  let target = 10;
+  while (fileName(target) > prior[1]!) target++;
+  armed = true;
+  releaseRead();
+  await listReady;
+  let committed = false;
+  let read = false;
+  const reader = store.loadWorkspace(workspace.workspaceId).then((value) => { read = true; return value; });
+  const saving = save(target).then(() => { committed = true; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const committedBeforeRelease = committed;
+  const readBeforeRelease = read;
+  releaseList();
+  await saving;
+  await reading;
+  assert.ok((await reader)?.draftPackage);
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.revision, target);
+  const names = (await original.readdir(store.workspaceDirectory(workspace.workspaceId))).filter((name) =>
+    name.startsWith("candidate-"));
+  assert.ok(names.includes(fileName(target)));
+  assert.ok(names.includes(fileName(9)));
+  assert.equal(committedBeforeRelease, false);
+  assert.equal(readBeforeRelease, false);
+});
+
+test("a reader waits for pruning and a nested Chat save releases pending pruning without deadlock", async (t) => {
+  const original = { mkdir, readdir, lstat, readFile, writeFile, rename, unlink, rm, realpath };
+  let blockRead = false;
+  let readStarted!: () => void;
+  let releaseRead!: () => void;
+  const readReady = new Promise<void>((resolve) => { readStarted = resolve; });
+  const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+  const fileSystem: PackStoreFileSystem = {
+    ...original,
+    async readFile(file) {
+      if (blockRead && path.basename(file).startsWith("candidate-")) {
+        blockRead = false;
+        readStarted();
+        await readGate;
+      }
+      return original.readFile(file);
+    },
+  };
+  const { store, workspace, snapshot, save } = await realCandidateStore(t, fileSystem);
+  for (let revision = snapshot.revision + 1; revision <= 5; revision++) await save(revision);
+  blockRead = true;
+  const reading = store.loadWorkspace(workspace.workspaceId);
+  await readReady;
+  await save(6);
+  const chat = await store.loadChat(workspace.workspaceId);
+  const chatSave = store.saveChat({ ...chat, revision: chat.revision + 1 }, chat.revision);
+  releaseRead();
+  await reading;
+  const saved = await Promise.race([
+    chatSave,
+    new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("Nested Chat save deadlocked.")), 1000);
+      timer.unref();
+    }),
+  ]);
+  assert.equal(saved.revision, 1);
+  const names = (await original.readdir(store.workspaceDirectory(workspace.workspaceId))).filter((name) =>
+    name.startsWith("candidate-"));
+  assert.equal(names.length, 3);
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.revision, 6);
+});
+
+test("missing exact candidates fail closed with safe revisions and never use another candidate", async (t) => {
+  const fileSystem = { mkdir, readdir, lstat, readFile, writeFile, rename, unlink, rm, realpath };
+  const { store, workspace, snapshot, save, fileName } = await realCandidateStore(t, fileSystem);
+  const next = snapshot.revision + 1;
+  await save(next);
+  await unlink(path.join(store.workspaceDirectory(workspace.workspaceId), fileName(next)));
+  await assert.rejects(store.loadWorkspace(workspace.workspaceId),
+    new RegExp(`saved Pack candidate is missing \\(workspace revision ${next}, candidate revision ${snapshot.candidate!.revision}\\)`));
+  const listed = await store.listWorkspaces();
+  assert.equal(listed[0]?.kind, "invalid");
+  assert.match(listed[0]!.kind === "invalid" ? listed[0]!.diagnostic : "", /candidate is missing/);
+});
+
+test("an unchanged draft from before workspace revision metadata remains resavable", async (t) => {
+  const fileSystem = { mkdir, readdir, lstat, readFile, writeFile, rename, unlink, rm, realpath };
+  const { store, workspace, snapshot, draft, fileName } = await realCandidateStore(t, fileSystem);
+  const target = path.join(store.workspaceDirectory(workspace.workspaceId), fileName(snapshot.revision));
+  const stored = JSON.parse(await readFile(target, "utf8")) as Record<string, unknown>;
+  delete stored.workspaceRevision;
+  await writeFile(target, JSON.stringify(stored), "utf8");
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.revision, snapshot.revision);
+  await store.saveDraft(snapshot, draft, {
+    workspaceRevision: snapshot.revision,
+    candidateId: snapshot.candidate!.candidateId,
+    candidateRevision: snapshot.candidate!.revision,
+    candidateHash: snapshot.candidate!.contentHash,
+  });
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.revision, snapshot.revision);
+});
+
+test("a cleanup failure does not reject waiting readers or saves", async (t) => {
+  const original = { mkdir, readdir, lstat, readFile, writeFile, rename, unlink, rm, realpath };
+  let armed = false;
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const ready = new Promise<void>((resolve) => { started = resolve; });
+  const fileSystem: PackStoreFileSystem = {
+    ...original,
+    async readdir(directory, options) {
+      if (armed && path.basename(directory) === sha256(new TextEncoder().encode("workspace-main"))) {
+        armed = false;
+        started();
+        await gate;
+        throw new Error("Synthetic candidate cleanup failure.");
+      }
+      return original.readdir(directory, options);
+    },
+  };
+  const { store, workspace, snapshot, save } = await realCandidateStore(t, fileSystem);
+  armed = true;
+  const first = save(snapshot.revision + 1);
+  await ready;
+  const reading = store.loadWorkspace(workspace.workspaceId);
+  const second = save(snapshot.revision + 2, snapshot.revision + 1);
+  release();
+  await Promise.all([first, reading, second]);
+  assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.revision, snapshot.revision + 2);
 });
 
 test("fidelity repair history counts attempts per turn and a match after a failure as a repair", async () => {
