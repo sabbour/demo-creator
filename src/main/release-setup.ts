@@ -46,7 +46,7 @@ export async function downloadReleaseArchive(url: string, destination: string, r
   if (redirects < 0) throw new Error("The vendor download redirected too many times.");
   const response = await fetcher(address.href, {
     redirect: "follow",
-    headers: { "User-Agent": "Demo-Creator-Windows-Setup/0.1.2" },
+    headers: { "User-Agent": "Demo-Creator-Windows-Setup/0.1.3" },
     signal: AbortSignal.timeout(30_000),
   });
   if (response.status >= 300 && response.status < 400 && response.headers.get("location")) {
