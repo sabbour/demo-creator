@@ -649,6 +649,8 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   let pendingFocusId = "";
   let hostedKeySaved = false;
   let hostedStatus = "";
+  let hostedDirty = false;
+  let hostedFieldErrors: Record<string, string> = {};
 
   const queryInput = (element: HTMLElement) =>
     element.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
@@ -680,9 +682,14 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   const run = async (
     label: string,
     action: () => Promise<void>,
-    options: { errorTarget?: "chat" | "decision" | "hosted"; status?: () => void } = {},
+    options: {
+      errorTarget?: "chat" | "decision" | "hosted";
+      status?: () => void;
+      before?: () => void;
+    } = {},
   ) => {
     if (busy) return;
+    options.before?.();
     busy = label;
     actionError = "";
     actionErrorRole = null;
@@ -710,6 +717,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       primary?: boolean;
       target?: "chat" | "decision" | "hosted";
       disabled?: boolean;
+      before?: () => void;
     } = {},
   ) => fluentButton(busy === label ? `${label}…` : label, {
     disabled: Boolean(busy) || options.disabled,
@@ -717,7 +725,10 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     onClick: () => void run(
       label,
       action,
-      options.target ? { errorTarget: options.target } : {},
+      {
+        ...(options.target ? { errorTarget: options.target } : {}),
+        ...(options.before ? { before: options.before } : {}),
+      },
     ),
   });
 
@@ -1223,12 +1234,14 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     heading.textContent = "Foundry Decision-1";
     const endpoint = fluentInput({
       id: "decision-model-endpoint",
+      required: true,
       value: hostedEndpoint,
       placeholder: "https://resource.services.ai.azure.com",
       disabled: Boolean(busy),
     });
     const deployment = fluentInput({
       id: "decision-model-deployment",
+      required: true,
       value: hostedDeployment,
       placeholder: "Microsoft-Decision-1.1",
       disabled: Boolean(busy),
@@ -1241,42 +1254,98 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       value: hostedKey,
       disabled: Boolean(busy),
     });
-    onInput(endpoint, value => { hostedEndpoint = value; });
-    onInput(deployment, value => { hostedDeployment = value; });
-    onInput(key, value => { hostedKey = value; });
+    const markHostedInvalid = (field: string, control: HTMLElement) => {
+      const message = hostedFieldErrors[field];
+      if (!message) return;
+      const input = queryInput(control);
+      input?.setAttribute("aria-invalid", "true");
+      input?.setAttribute("aria-describedby", `decision-model-${field}-error`);
+    };
+    const hostedField = (field: string, label: string, control: HTMLElement, hint?: string) => {
+      markHostedInvalid(field, control);
+      const wrapper = document.createElement("div");
+      wrapper.className = "custom-model-field";
+      wrapper.append(fluentField(label, control, hint));
+      const message = hostedFieldErrors[field];
+      if (message) {
+        const error = document.createElement("p");
+        error.id = `decision-model-${field}-error`;
+        error.className = "field-error-text";
+        error.textContent = message;
+        wrapper.append(error);
+      }
+      return wrapper;
+    };
+    const clearHostedFieldError = (field: string, control: HTMLElement) => {
+      if (!hostedFieldErrors[field]) return;
+      delete hostedFieldErrors[field];
+      queryInput(control)?.removeAttribute("aria-invalid");
+      queryInput(control)?.removeAttribute("aria-describedby");
+      host.querySelector(`#decision-model-${field}-error`)?.remove();
+    };
+    onInput(endpoint, value => {
+      hostedEndpoint = value;
+      hostedDirty = true;
+      clearHostedFieldError("endpoint", endpoint);
+    });
+    onInput(deployment, value => {
+      hostedDeployment = value;
+      hostedDirty = true;
+      clearHostedFieldError("deployment", deployment);
+    });
+    onInput(key, value => {
+      hostedKey = value;
+      hostedDirty = true;
+    });
     const fields = document.createElement("div");
     fields.className = "custom-model-endpoint-fields";
     fields.append(
-      fluentField("Endpoint URL", endpoint),
-      fluentField("Deployment name", deployment),
-      fluentField("API key", key, hostedKeySaved ? "A saved key is configured." : "No saved key is configured."),
+      hostedField("endpoint", "Endpoint URL", endpoint),
+      hostedField("deployment", "Deployment name", deployment),
+      fluentField("API key", key, hostedKeySaved
+        ? "A saved key is configured."
+        : "No saved key is configured."),
     );
     hosted.append(heading, fields);
     const actions = document.createElement("div");
     actions.className = "section-actions";
     actions.append(
       actionButton("Save connection", async () => {
+        if (!validateHostedConnection()) return;
         const result = await api.decision?.save(
-          inputValue(endpoint),
-          inputValue(deployment),
-          inputValue(key) || undefined,
+          hostedEndpoint.trim(),
+          hostedDeployment.trim(),
+          hostedKey.trim() || undefined,
           hostedConfigRevision,
         );
-        hostedEndpoint = inputValue(endpoint);
-        hostedDeployment = inputValue(deployment);
         hostedKeySaved = result?.keySaved ?? hostedKeySaved;
         hostedKey = "";
         hostedConfigRevision = result?.configRevision ?? hostedConfigRevision;
+        hostedDirty = false;
         hostedStatus = "Decision-1 connection saved.";
-      }, { primary: true, target: "hosted" }),
+      }, {
+        primary: true,
+        target: "hosted",
+        before: () => {
+          captureHostedForm(endpoint, deployment, key);
+          hostedFieldErrors = {};
+        },
+      }),
       actionButton("Test connection", async () => {
+        if (!validateHostedConnection()) return;
         hostedStatus = await api.decision?.test(
-          inputValue(endpoint),
-          inputValue(deployment),
-          inputValue(key) || undefined,
+          hostedEndpoint.trim(),
+          hostedDeployment.trim(),
+          hostedKey.trim() || undefined,
           hostedConfigRevision,
         ) ?? "Decision-1 is not connected.";
-      }, { target: "hosted" }),
+      }, {
+        target: "hosted",
+        before: () => {
+          captureHostedForm(endpoint, deployment, key);
+          hostedFieldErrors = {};
+        },
+      }),
     );
     hosted.append(actions);
     if (hostedStatus) {
@@ -1295,14 +1364,42 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     return outer;
   }
 
+  const captureHostedForm = (
+    endpoint: HTMLElement,
+    deployment: HTMLElement,
+    key: HTMLElement,
+  ) => {
+    hostedEndpoint = queryInput(endpoint)?.value ?? "";
+    hostedDeployment = queryInput(deployment)?.value ?? "";
+    hostedKey = queryInput(key)?.value ?? "";
+  };
+
+  const validateHostedConnection = (): boolean => {
+    hostedFieldErrors = {};
+    if (!hostedEndpoint.trim()) {
+      hostedFieldErrors.endpoint = "Enter an endpoint URL.";
+    }
+    if (!hostedDeployment.trim()) {
+      hostedFieldErrors.deployment = "Enter a deployment name.";
+    }
+    const firstError = Object.keys(hostedFieldErrors)[0];
+    if (firstError) {
+      focus(`decision-model-${firstError}`);
+      return false;
+    }
+    return true;
+  };
+
   const refresh = async () => {
     await Promise.all(controllers.map(controller => controller.refresh()));
     const connection = await api.decision?.load();
-    if (connection) {
-      hostedEndpoint = connection.endpoint;
-      hostedDeployment = connection.deployment;
+    if (!hostedDirty) {
+      hostedEndpoint = connection?.endpoint ?? "";
+      hostedDeployment = connection?.deployment ?? "";
+      hostedKeySaved = connection?.keySaved ?? false;
+      hostedConfigRevision = connection?.configRevision;
+    } else if (connection) {
       hostedKeySaved = connection.keySaved;
-      hostedConfigRevision = connection.configRevision;
     }
     render();
   };
@@ -1318,6 +1415,8 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       hostedKey = "";
       hostedConfigRevision = undefined;
       hostedKeySaved = false;
+      hostedDirty = false;
+      hostedFieldErrors = {};
       hostedStatus = "";
       actionError = "";
       actionErrorRole = null;
