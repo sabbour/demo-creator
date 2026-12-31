@@ -21,6 +21,11 @@ host can read that region with the image. Without either value, the host saves
 the full-surface image with an explicit structure gap. A separate snapshot is a
 fallback for a smaller region after the paired read reports a gap. Do not
 treat a restored state or CSS rule as screenshot evidence.
+Prefer a stable selector shown by `browser_snapshot`; pass its `frame` when
+present. A numbered element ID is valid only for the current snapshot; a
+render profile can change it. For a stale ID, take a fresh snapshot at the
+requested profile or use an observed stable selector. A missing, hidden or
+ambiguous selector needs one visible target; never retry it unchanged.
 
 ## Measure the design system
 

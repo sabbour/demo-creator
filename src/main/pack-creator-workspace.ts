@@ -339,7 +339,8 @@ import {
   planCaptureMasks,
   type CaptureMaskScan,
 } from "./capture-auto-mask.js";
-import { resolveCaptureSurface } from "./capture-surface.js";
+import { resolveCaptureSurface, resolveCaptureTarget } from "./capture-surface.js";
+import { CaptureTargetFailures } from "./capture-target-failures.js";
 import {
   captureFixtureFor,
   captureTextBoxes,
@@ -1504,10 +1505,15 @@ export interface PackCreatorWorkspaceOptions {
     window: ReferenceBrowserWindow,
     selector?: string,
     elementId?: string,
+    frame?: string,
   ): Promise<{ x: number; y: number; width: number; height: number }>;
+  captureTargetState?(
+    window: ReferenceBrowserWindow,
+    target: { selector?: string; elementId?: string; frame?: string },
+  ): Promise<string>;
   capturePairedComponentStructure?<T>(
     window: ReferenceBrowserWindow,
-    target: { selector?: string; elementId?: string },
+    target: { selector?: string; elementId?: string; frame?: string },
     operation: () => Promise<T>,
   ): Promise<{ capture: T; structure: PairedComponentStructure }>;
   readSiteBuildId?(window: ReferenceBrowserWindow): Promise<string | null>;
@@ -1537,6 +1543,7 @@ export interface PackCreatorWorkspaceOptions {
     operation: () => Promise<T>,
     options?: {
       actionSelector?: string | undefined;
+      frame?: string | undefined;
       mode?: "interactive" | "autopilot" | "plan" | undefined;
       signal?: AbortSignal | undefined;
       onManualOpenRequested?: (() => Promise<void> | void) | undefined;
@@ -1548,6 +1555,7 @@ export interface PackCreatorWorkspaceOptions {
     window: ReferenceBrowserWindow,
     selector: string,
     actionSelector?: string,
+    frame?: string,
   ): Promise<{ observedOpen: boolean; signal: string | null }>;
   /** Shows the shared Pack page at a render profile; returns a function that restores the view. */
   applyCaptureProfile?(
@@ -1621,6 +1629,7 @@ export interface PackCreatorWorkspaceOptions {
 }
 
 export class PackCreatorWorkspaceService {
+  private readonly captureTargetFailures = new CaptureTargetFailures();
   private readonly deletingPackIds = new Set<string>();
   private readonly openWorkspaces = new WeakMap<ReferenceBrowserWindow, OpenPackWorkspace>();
   private readonly workspacesById = new Map<string, {
@@ -5406,7 +5415,7 @@ export class PackCreatorWorkspaceService {
     return [{
       name: "pack_capture_evidence",
       description: "Capture masked browser evidence for one Component Pack surface and profile. " +
-        "Pass the exact planned page-pattern or component ID as surfaceId, or as targetId when an actual surface must be explicit. " +
+        "Use a real listed surface ID as surfaceId; pass a planned page-pattern or component ID as targetId. " +
         "Pass selector or a current elementId to pair the image with bounded, redacted structure and measured styles.",
       parameters: {
         type: "object",
@@ -5414,11 +5423,11 @@ export class PackCreatorWorkspaceService {
           referenceId: { type: "string" },
           surfaceId: {
             type: "string",
-            description: "A surface ID of the Pack, or a component or page-pattern ID; the host maps it to its surface.",
+            description: "A real surface ID from the Pack brief. A linked component or page-pattern ID is also accepted.",
           },
           targetId: {
             type: "string",
-            description: "Optional exact planned page-pattern or component ID when surfaceId is an actual brief surface.",
+            description: "Optional exact planned page-pattern or component ID; use with a real surfaceId when the target is unlinked.",
           },
           profileId: { type: "string" },
           stateId: { type: "string" },
@@ -5426,13 +5435,14 @@ export class PackCreatorWorkspaceService {
             type: "string",
             description: "Optional selector accepted directly by Playwright Locator for one element in the top page. " +
               "Do not invent a selector from page content or pass locator code or options such as exact=true. " +
-              "Prefer a current numbered elementId from browser_snapshot whenever available. " +
+              "Prefer a stable selector shown by browser_snapshot; pass its frame when present. " +
               "The capture is cropped to the selected element.",
           },
           elementId: {
             type: "string",
-            description: "Optional numbered element ID from the current browser_snapshot. Use instead of selector.",
+            description: "Optional numbered element ID from the current browser_snapshot. Use instead of selector; a profile change can make it stale.",
           },
+          frame: { type: "string", description: "Optional frame ID from browser_snapshot or a layout read; use with selector to preserve its frame." },
           actionSelector: {
             type: "string",
             description: "Optional selector accepted directly by Playwright Locator for the separate opener control " +
@@ -5473,6 +5483,7 @@ export class PackCreatorWorkspaceService {
             stateId: packIdSchema.optional(),
             selector: z.string().trim().min(1).max(2000).optional(),
             elementId: z.string().trim().min(1).max(64).optional(),
+            frame: z.string().trim().min(1).max(64).optional(),
             actionSelector: z.string().trim().min(1).max(2000).optional(),
             interaction: z.enum(["hover", "focus", "open"]).optional(),
           }).parse(raw);
@@ -5482,17 +5493,19 @@ export class PackCreatorWorkspaceService {
           if (input.actionSelector && !input.selector) {
             throw new Error("Give the region selector when specifying actionSelector.");
           }
+          if (input.selector && input.elementId) throw new Error("Pass selector or elementId, not both.");
+          if (input.frame && !input.selector) throw new Error("Pass frame with selector, not elementId.");
           const workspace = this.requireWorkspace(window);
           let snapshot = workspace.service.currentSnapshot();
           const binding = workspaceBinding(snapshot);
           if (!snapshot.coveragePlan) {
             throw new Error("Save the coverage plan in the Canvas before capturing screenshots.");
           }
-          const surfaceId = resolveCaptureSurface(snapshot, input.surfaceId);
+          const surfaceId = snapshot.brief.surfaces.some((surface) => surface.surfaceId === input.surfaceId)
+            ? input.surfaceId
+            : resolveCaptureSurface(snapshot, input.surfaceId);
           const targetId = input.targetId ?? input.surfaceId;
-          if (resolveCaptureSurface(snapshot, targetId) !== surfaceId) {
-            throw new Error("The capture target does not resolve to the selected Pack surface.");
-          }
+          resolveCaptureTarget(snapshot, surfaceId, targetId);
           const referenceId = input.referenceId ?? snapshot.brief.sourceIds[0];
           if (!referenceId) throw new Error("Add a reference before capturing component evidence.");
           const profileId = input.profileId ??
@@ -5503,6 +5516,16 @@ export class PackCreatorWorkspaceService {
           const renderProfile = snapshot.brief.requestedCompatibility.renderProfiles
             .find((profile) => profile.profileId === profileId);
           if (!renderProfile) throw new Error(`The Pack has no render profile "${profileId}".`);
+          const target = {
+            ...(input.selector ? { selector: input.selector } : {}),
+            ...(input.elementId ? { elementId: input.elementId } : {}),
+            ...(input.frame ? { frame: input.frame } : {}),
+          };
+          const failureKey = JSON.stringify([workspaceId, tabId, referenceId, surfaceId, targetId, profileId,
+            input.stateId, target, input.actionSelector, input.interaction]);
+          return await this.captureTargetFailures.run(failureKey, async () =>
+            this.options.captureTargetState ? this.options.captureTargetState(window, target) : "",
+          async () => {
           const restoreView = this.options.applyCaptureProfile
             ? await this.options.applyCaptureProfile(window, renderProfile, signal)
             : null;
@@ -5524,6 +5547,7 @@ export class PackCreatorWorkspaceService {
                 window,
                 input.selector,
                 input.actionSelector,
+                input.frame,
               );
               observedOpenState = observed.observedOpen;
               checkedReadOnlyOpenState = true;
@@ -5534,7 +5558,7 @@ export class PackCreatorWorkspaceService {
               assertNotStopped();
               if (input.selector || input.elementId) {
                 if (!this.options.captureElementBox) throw new Error("Element captures are not available.");
-                elementBox = await this.options.captureElementBox(window, input.selector, input.elementId);
+                elementBox = await this.options.captureElementBox(window, input.selector, input.elementId, input.frame);
                 assertNotStopped();
               }
               const image = await this.captureBrowserEvidence(window, {
@@ -5565,14 +5589,14 @@ export class PackCreatorWorkspaceService {
             if ((input.selector || input.elementId) && this.options.capturePairedComponentStructure) {
               const paired = await this.options.capturePairedComponentStructure(
                 window,
-                {
-                  ...(input.selector ? { selector: input.selector } : {}),
-                  ...(input.elementId ? { elementId: input.elementId } : {}),
-                },
+                target,
                 captureOperation,
               );
               capture = paired.capture;
               structure = paired.structure;
+              if (structure.targetChanged) {
+                throw new Error("The page changed while the component was captured. Read browser_snapshot and capture once the page is stable.");
+              }
             } else {
               capture = await captureOperation();
               const siteBuildId = this.options.readSiteBuildId
@@ -5596,6 +5620,7 @@ export class PackCreatorWorkspaceService {
               if (!this.options.withComponentState) throw new Error("Interaction captures are not available.");
               await this.options.withComponentState(window, input.selector!, input.interaction, takeCapture, {
                 ...(input.actionSelector ? { actionSelector: input.actionSelector } : {}),
+                ...(input.frame ? { frame: input.frame } : {}),
                 ...(activeRequest?.mode ? { mode: activeRequest.mode } : {}),
                 signal,
                 onManualOpenRequested: () => {
@@ -5661,7 +5686,7 @@ export class PackCreatorWorkspaceService {
                   nextStep: `The requested state "${input.stateId}" was not observably open on the page. ` +
                     "Saved this capture unlinked with no state coverage credit; use the manual link action in Canvas or capture again while the state is open.",
                 }
-              : input.selector
+              : input.selector || input.elementId
                 ? this.recordCapturedState(workspace, evidence.receipt.evidenceId, input.stateId ?? "default", input.interaction)
                 : patternCaptureFollowUp(workspace.service.currentSnapshot(), evidence.receipt.evidenceId, profileId,
                   input.stateId ?? "default");
@@ -5696,6 +5721,7 @@ export class PackCreatorWorkspaceService {
             if (active) active.selfCommitDepth = Math.max(0, (active.selfCommitDepth ?? 1) - 1);
             masking.bytes?.fill(0);
           }
+          });
 
         } catch (error) {
           if (attemptedCapture) {
@@ -5708,8 +5734,10 @@ export class PackCreatorWorkspaceService {
           if (signal?.aborted) throw new Error("The Pack capture stopped.");
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)) +
-              (/matched 0 elements/iu.test(error instanceof Error ? error.message : String(error))
-                ? " Re-run browser_snapshot and use one current elementId, or omit selector and elementId for a full-surface capture."
+              (/matched 0 elements|hidden element|not visible|selector matches in frames|matches \d+ elements|narrow the selector/iu.test(error instanceof Error ? error.message : String(error))
+                ? " Read browser_snapshot and use one current elementId, or narrow the selector to one visible target. Omit the region only for a full-surface image; it does not measure a component."
+                : /numbered browser element|observed browser (?:element|frame)/iu.test(error instanceof Error ? error.message : String(error))
+                  ? " Read browser_snapshot at the requested profile, or pass a stable selector shown there with its frame. Do not reuse the stale ID."
                 : /page changed while the component was captured/iu.test(error instanceof Error ? error.message : String(error))
                   ? " Re-run browser_snapshot and capture the current page once the page is stable."
                   : ""),
@@ -11188,9 +11216,7 @@ export class PackCreatorWorkspaceService {
         "Link the capture to a component through that component's targets.");
     }
     const targetId = request.targetId ?? request.surfaceId;
-    if (resolveCaptureSurface(snapshot, targetId) !== request.surfaceId) {
-      throw new Error("The capture target does not resolve to the selected Pack surface.");
-    }
+    resolveCaptureTarget(snapshot, request.surfaceId, targetId);
     const renderProfile = snapshot.brief.requestedCompatibility.renderProfiles
       .find((profile) => profile.profileId === request.profileId);
     if (!renderProfile) throw new Error("Choose a declared render profile before capture.");

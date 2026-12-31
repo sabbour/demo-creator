@@ -26,13 +26,22 @@ the host's default build contract without asking the author to restate it.
    current. Capture the next gap once with `pack_capture_evidence`; use its
    masked image and paired structure together to write reusable parts and
    synthetic fixtures. Pass one region's `selector` or current `elementId` from
-   `browser_snapshot`; otherwise the tool saves the full-surface image and
+   `browser_snapshot`. Prefer a stable `selector` shown by that snapshot;
+   pass its `frame` when present. A numbered `elementId` is valid only for
+   the current snapshot and can change when a render profile resizes the page.
+   Without a region, the tool saves the full-surface image and
    reports that the structure is missing. Request a separate narrow snapshot
    only when the paired structure reports a concrete gap. Do not count
    image-only evidence as a complete same-state measurement. Do not invent a
-   CSS selector from page text. For a planned page pattern or component, pass
-   its exact ID as `surfaceId`; if an actual brief surface must be explicit,
-   pass that ID as `targetId`. The host records the exact target for retry.
+   CSS selector from page text. Use a real surface ID from the brief as
+   `surfaceId`; pass a planned page pattern or component ID as `targetId`.
+   An unlinked target needs an explicit real surface when several surfaces
+   exist. The host records the exact target for retry.
+   Reuse a successful measurement or evidence ID. After a missing, hidden or
+   ambiguous selector, narrow to one visible target or read `browser_snapshot`
+   for a current ID; do not repeat the same failed selector. After a stale ID,
+   read `browser_snapshot` at the requested profile or use a stable selector
+   shown there with its frame. Do not retry until the target or page changes.
 4. Batch related files with `pack_workspace_write_many`, the expected revision,
    and `pack_component_write`. Build small reusable components, not one page
    component per pattern, with named props and synthetic example data. Use

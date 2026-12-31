@@ -99,4 +99,21 @@ test("component reads find a selector inside one readable frame and refuse unapp
     await assert.rejects(captureComponentStyles(page, "#ad-button", { isFrameAllowed, frame: "2" }),
       /Frame 2 is not available/u);
   });
+
+  test("capture selectors fail closed when top and child frames both match", async () => {
+    await withFramedPage(async (page) => {
+      await page.evaluate(() => {
+        const button = document.createElement("button");
+        button.id = "inner-button";
+        button.textContent = "Top";
+        document.body.append(button);
+      });
+      await assert.rejects(captureComponentStyles(page, "#inner-button", { isFrameAllowed }),
+        /frames main, 1/u);
+      const explicit = JSON.parse(await captureComponentStyles(page, "#inner-button", { isFrameAllowed, frame: "1" }));
+      assert.equal(explicit.frame.id, "1");
+      const top = JSON.parse(await captureComponentStyles(page, "#inner-button", { isFrameAllowed, frame: "main" }));
+      assert.equal(top.frame, undefined);
+    });
+  });
 });

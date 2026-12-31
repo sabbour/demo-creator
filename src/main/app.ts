@@ -1169,10 +1169,12 @@ packWorkspaces = new PackCreatorWorkspaceService({
     getBrowserAgentControl(window as BrowserWindow).applyCaptureProfile(profile, signal),
   withComponentState: (window, selector, state, operation, options) =>
     getBrowserAgentControl(window as BrowserWindow).withComponentState(selector, state, operation, options),
-  observeComponentOpenState: (window, selector, actionSelector) =>
-    getBrowserAgentControl(window as BrowserWindow).observeComponentOpenState(selector, actionSelector),
-  captureElementBox: (window, selector, elementId) =>
-    getBrowserAgentControl(window as BrowserWindow).captureElementBox(selector, elementId),
+  observeComponentOpenState: (window, selector, actionSelector, frame) =>
+    getBrowserAgentControl(window as BrowserWindow).observeComponentOpenState(selector, actionSelector, frame),
+  captureElementBox: (window, selector, elementId, frame) =>
+    getBrowserAgentControl(window as BrowserWindow).captureElementBox(selector, elementId, frame),
+  captureTargetState: (window, target) =>
+    getBrowserAgentControl(window as BrowserWindow).captureTargetState(target),
   capturePairedComponentStructure: (window, target, operation) =>
     getBrowserAgentControl(window as BrowserWindow).capturePairedComponentStructure(target, operation),
   readSiteBuildId: (window) => getBrowserAgentControl(window as BrowserWindow).readSiteBuildId(),

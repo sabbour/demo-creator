@@ -152,8 +152,7 @@ async function infoFor(entry: ReadableFrame): Promise<CaptureFrameInfo | null> {
 
 /**
  * Finds the one frame where the selector applies. With an explicit frame id, only that
- * readable frame is used. Without one, the top page wins when it has a match; otherwise
- * the selector must match in exactly one readable frame.
+ * readable frame is used. Without one, the selector must match in exactly one readable frame.
  */
 export async function resolveCaptureScope(
   page: Page,
@@ -171,20 +170,22 @@ export async function resolveCaptureScope(
     return { target: entry.frame, locator: browserLocator(entry.frame, selector), info: await infoFor(entry) };
   }
   const mainLocator = browserLocator(page, selector);
-  if (frame === "main" || inventory.readable.length < 2 ||
-      await mainLocator.count().catch(() => 0) > 0) {
+  if (frame === "main" || inventory.readable.length < 2) {
     return { target: page, locator: mainLocator, info: null };
   }
+  const topMatches = await mainLocator.count().catch(() => 0) > 0;
   const matches: ReadableFrame[] = [];
   for (const entry of inventory.readable.slice(1)) {
+    if (matches.length > 3) break;
     const count = await browserLocator(entry.frame, selector).count().catch(() => 0);
     if (count > 0) matches.push(entry);
-    if (matches.length > 3) break;
   }
-  if (matches.length > 1) {
-    throw new Error(`The selector matches in frames ${matches.map((entry) => entry.id).join(", ")}. ` +
-      "Pass the frame id from the layout read.");
+  if (matches.length > 1 || (topMatches && matches.length)) {
+    throw new Error(`The selector matches in frames ${[
+      ...(topMatches ? ["main"] : []), ...matches.map((entry) => entry.id),
+    ].join(", ")}. Pass the frame id from the layout read or a current elementId from browser_snapshot.`);
   }
+  if (topMatches) return { target: page, locator: mainLocator, info: null };
   const match = matches[0];
   if (!match) return { target: page, locator: mainLocator, info: null };
   return { target: match.frame, locator: browserLocator(match.frame, selector), info: await infoFor(match) };
