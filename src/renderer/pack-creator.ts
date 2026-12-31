@@ -5968,12 +5968,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     host.append(section);
   }
 
+  function productCaptures(snapshot: PackWorkspaceSnapshotV1) {
+    const selected = snapshot.candidate?.output.selectedEvidenceIds;
+    return snapshot.selectedEvidence.filter((receipt) =>
+      (!selected || selected.includes(receipt.evidenceId)) && receipt.review !== "rejected" &&
+      ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.provenance?.kind === "public-web");
+  }
+
   function captureIdentityReasons(snapshot: PackWorkspaceSnapshotV1): Set<string> {
     const identity = snapshot.captureSession;
     if (!identity) return new Set();
-    const receipts = snapshot.selectedEvidence.filter((receipt) =>
-      ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.provenance?.kind === "public-web" &&
-      receipt.productBuild === "Product build not recorded.");
+    const receipts = productCaptures(snapshot).filter((receipt) => receipt.productBuild === "Product build not recorded.");
     const groups = new Set(receipts.map((receipt) => receipt.groupId ?? receipt.evidenceId));
     return new Set(activeCaptureTuples(identity)
       .filter((tuple) => groups.has(tuple.groupId) && tuple.reason)
@@ -5996,8 +6001,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     heading.append(node("span", String(snapshot.selectedEvidence.length), "pack-muted"));
     section.append(heading);
     const identity = snapshot.captureSession;
-    const productReceipts = snapshot.selectedEvidence.filter((receipt) =>
-      ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.provenance?.kind === "public-web");
+    const productReceipts = productCaptures(snapshot);
     const groups = [...new Set(productReceipts.map((receipt) => receipt.groupId ?? receipt.evidenceId))];
     const siteBuilds = [...new Set(productReceipts.map((receipt) => receipt.productBuild))];
     const sameSite = siteBuilds.length === 1 && siteBuilds[0] !== "Product build not recorded." &&
@@ -6018,8 +6022,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
     }
     if (identity?.changed) section.append(node("p", packCaptureIdentityMessage, "pack-notice-warning"));
-    if (identity?.frozen && !identity.digest) {
-      const gap = captureIdentityGap(identity);
+    if (identity && !identity.digest && !sameSite && groups.length) {
+      const gap = captureIdentityGap({ ...identity, tuples: identity.tuples.filter((tuple) => groups.includes(tuple.groupId)) });
       if (gap && !captureIdentityReasons(snapshot).has(gap)) {
         section.append(node("p", gap, "pack-notice-warning"));
       }

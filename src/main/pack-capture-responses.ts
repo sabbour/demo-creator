@@ -9,13 +9,18 @@ import {
 type Resource = { url: string; hash: string };
 type Navigation = {
   url: string; requestUrl: string; committed: boolean; hash: string | null;
-  resources: Map<string, Set<string>>; gaps: Set<string>; pendingResources: Set<Request>;
-  pending: Set<Promise<void>>;
+  resources: Map<string, Set<string>>; missingResources: boolean;
+  pending: Map<Request, "headers" | "body">; waiters: Set<() => void>;
 };
 type PageObservation = { navigation: Navigation | null; revision: number; monitoring: boolean; ready: Promise<boolean>;
   allowed: (url: string, main: boolean, documentUrl: string) => boolean };
 const captureResponseTimeoutMs = 5_000;
 const withoutFragment = (value: string) => value.split("#", 1)[0]!;
+
+function finishRequest(navigation: Navigation, request: Request): void {
+  navigation.pending.delete(request);
+  if (!navigation.pending.size) for (const finish of navigation.waiters) finish();
+}
 
 export class PackCaptureResponses {
   private readonly pages = new WeakMap<Page, PageObservation>();
@@ -39,11 +44,16 @@ export class PackCaptureResponses {
         const url = sanitizedCaptureUrl(request.url());
         if (url) {
           const redirectedFrom = request.redirectedFrom();
-          const navigation = (redirectedFrom && requests.get(redirectedFrom)) ?? {
-            url: withoutFragment(request.url()), requestUrl: request.url(), committed: false,
-            hash: null,
-            resources: new Map(), gaps: new Set(), pendingResources: new Set(), pending: new Set(),
+          const redirectedNavigation = redirectedFrom && requests.get(redirectedFrom);
+          if (!redirectedNavigation && redirectedFrom) return;
+          const navigation = redirectedNavigation ?? {
+            url: withoutFragment(request.url()), requestUrl: request.url(), committed: false, hash: null,
+            resources: new Map(), missingResources: false, pending: new Map(), waiters: new Set(),
           };
+          if (!permitted(state, request.url(), true, withoutFragment(request.url()))) {
+            state.navigation = null;
+            return;
+          }
           navigation.url = withoutFragment(request.url());
           navigation.requestUrl = request.url();
           navigation.committed = false;
@@ -51,30 +61,24 @@ export class PackCaptureResponses {
           state.navigation = navigation;
           requests.set(request, navigation);
         }
-      } else if (request.resourceType() === "script" || request.resourceType() === "stylesheet") {
+      } else if ((request.resourceType() === "script" || request.resourceType() === "stylesheet") &&
+          request.frame() === page.mainFrame()) {
         const url = sanitizedCaptureUrl(request.url());
         const redirectedFrom = request.redirectedFrom();
         const navigation = redirectedFrom ? requests.get(redirectedFrom) : state.navigation;
-        if (url && navigation) {
-          requests.set(request, navigation);
-          if (redirectedFrom) {
-            navigation.pendingResources.delete(redirectedFrom);
-            const redirectedUrl = sanitizedCaptureUrl(redirectedFrom.url());
-            if (redirectedUrl) navigation.gaps.delete(redirectedUrl);
-          }
-          navigation.pendingResources.add(request);
+        if (!navigation) return;
+        requests.set(request, navigation);
+        if (url && permitted(state, request.url(), false, navigation.url)) {
+          navigation.pending.set(request, "headers");
         }
+        if (redirectedFrom) finishRequest(navigation, redirectedFrom);
       }
     });
     page.on("requestfailed", (request) => {
-      if (request.resourceType() !== "script" && request.resourceType() !== "stylesheet") return;
-      const url = sanitizedCaptureUrl(request.url());
       const navigation = requests.get(request);
-      if (url && navigation) {
-        navigation.pendingResources.delete(request);
-        if (request.redirectedTo()) return;
-        navigation.gaps.add(url);
-      }
+      if (!navigation || request.redirectedTo() || request.isNavigationRequest()) return;
+      if (navigation.pending.get(request) === "body") navigation.missingResources = true;
+      finishRequest(navigation, request);
     });
     page.on("response", (response) => {
       const request = response.request();
@@ -83,31 +87,22 @@ export class PackCaptureResponses {
       if (!main && type !== "script" && type !== "stylesheet") return;
       const url = sanitizedCaptureUrl(request.url());
       const navigation = requests.get(request);
-      if (!url || !navigation) return;
-      try {
-        if (!state.allowed(request.url(), main, navigation.url)) {
-          navigation.pendingResources.delete(request);
-          if (!main) navigation.gaps.add(url);
-          return;
-        }
-      } catch {
-        navigation.pendingResources.delete(request);
-        if (!main) navigation.gaps.add(url);
+      if (!url || !navigation || (!main && !navigation.pending.has(request))) return;
+      if (!permitted(state, request.url(), main, navigation.url)) {
+        finishRequest(navigation, request);
         return;
       }
       if (main && (navigation.url !== withoutFragment(request.url()) ||
           navigation.requestUrl !== request.url())) return;
+      if ([301, 302, 303, 307, 308].includes(response.status()) && response.headers().location) return;
+      if (response.status() < 200 || response.status() >= 300) {
+        if (main) navigation.hash = null;
+        else navigation.missingResources = true;
+        finishRequest(navigation, request);
+        return;
+      }
+      navigation.pending.set(request, "body");
       const read = async () => {
-        if (request.redirectedTo()) {
-          navigation.pendingResources.delete(request);
-          return;
-        }
-        if (response.status() < 200 || response.status() >= 300) {
-          if (main) navigation.hash = null;
-          else navigation.gaps.add(url);
-          navigation.pendingResources.delete(request);
-          return;
-        }
         try {
           const bytes = await response.body();
           const hash = createHash("sha256").update(bytes).digest("hex");
@@ -116,17 +111,15 @@ export class PackCaptureResponses {
             const hashes = navigation.resources.get(url) ?? new Set<string>();
             hashes.add(hash);
             navigation.resources.set(url, hashes);
-            navigation.pendingResources.delete(request);
           }
         } catch {
           if (main) navigation.hash = null;
-          else navigation.gaps.add(url);
-          navigation.pendingResources.delete(request);
+          else navigation.missingResources = true;
+        } finally {
+          finishRequest(navigation, request);
         }
       };
-      const pending = read();
-      navigation.pending.add(pending);
-      void pending.finally(() => navigation.pending.delete(pending));
+      void read();
     });
     return state.ready;
   }
@@ -202,14 +195,15 @@ export class PackCaptureResponses {
         address !== page.url() || withoutFragment(address) !== expected) {
       return { tuple: null, reason: "route-changed" };
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([Promise.all(navigation.pending), new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, captureResponseTimeoutMs);
-      })]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    if (navigation.pending.size) await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        navigation.waiters.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, captureResponseTimeoutMs);
+      navigation.waiters.add(finish);
+    });
     if (state.navigation !== navigation || state.revision !== revision || address !== page.url()) {
       return { tuple: null, reason: "route-changed" };
     }
@@ -222,9 +216,18 @@ export class PackCaptureResponses {
     if (!tuple.documentHash) {
       return { tuple, reason: "document-body-missing" };
     }
-    if (navigation.gaps.size || navigation.pendingResources.size) {
+    if (navigation.missingResources) {
       return { tuple: { ...tuple, missingResources: true }, reason: "resource-body-missing" };
     }
+    if (navigation.pending.size) return { tuple, reason: "resource-pending" };
     return { tuple, reason: null };
+  }
+}
+
+function permitted(state: PageObservation, url: string, main: boolean, documentUrl: string): boolean {
+  try {
+    return state.allowed(url, main, documentUrl);
+  } catch {
+    return false;
   }
 }
