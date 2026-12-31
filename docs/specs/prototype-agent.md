@@ -222,7 +222,9 @@ input, and resulting screen. The model receives the exact pinned manifest's
 allowed catalog and bounded input rules, not the live page or arbitrary
 selectors. For an existing Story, preserve narration, cue order, and cue
 IDs within that Story; preserve existing action IDs when an intent maps
-to an action. Old action descriptions are intent, not executable commands.
+to an action. When the pinned manifest supports a complete Story path,
+give action generation the ordered screen and interaction IDs from that path.
+Old action descriptions are intent, not executable commands.
 Copy legacy cue and action IDs and narration, but omit the legacy
 `componentRef` and action `target` from the new variant; keep their written
 intent in `summary`. Preserve Prototype targets and interactions only when
@@ -238,15 +240,22 @@ Manual editing remains available when generation fails. See the
 transitions that each selected cue needs. It reuses public Pack components
 and keeps their supported controls usable. A cue that calls for typing needs
 a writable field; the agent must not disable it, replace the Pack form, or
-substitute a click. It declares that field and its input in the manifest.
+substitute a click. If the Pack field is read-only, keep the form and add
+a labeled, writable draft field in a supported slot. Declare the field and
+its input in the manifest, even when the cue gives no sample value.
 Use `kind: "type"` for a typing action; `input.type` is `string`, `number`,
 or `boolean`. Start mapping from `initialScreenId`, then check all reachable
 screens, interactions and destinations as one continuous path in Story order.
+The initial request and the single correction list the same steps for
+each cue. A cue that introduces the initial screen needs no extra click.
 For an explicit action mapping, use that exact reachable interaction. For
 an unmapped navigation cue, use both narration and action summaries. Match
 whole words in screen IDs and control targets, ignoring articles and
 punctuation; prefer the most specific named destination, then a matching
-control when no destination is named. If several controls share the selected
+control or an interaction with the Story action ID when no destination is
+named. Follow compatible branches through the remaining cues before
+choosing a path. If none finishes, report the next missing interaction
+and screen on the longest matching path. If several controls share the selected
 destination, prefer the control that matches the cue most closely and retain
 manifest order for ties. A named destination must be reachable from the
 current screen; a weaker match or a later typing cue cannot replace it.
