@@ -3399,7 +3399,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       installSnapshot(updated);
       await refreshEvidence();
       setNotice(decision === "accept"
-        ? "Capture accepted. Run its comparisons again."
+        ? "Capture accepted."
         : "Capture rejected. It no longer counts for coverage or fidelity.");
     } catch (error) {
       if (operationIsCurrent(token)) setNotice(errorText(error), true);

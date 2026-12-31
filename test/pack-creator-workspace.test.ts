@@ -50,7 +50,7 @@ import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackProgress, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
 import { packCaptureCoordinator } from "../src/main/pack-capture-coordinator.js";
-import { componentFidelityInputKey } from "../src/shared/pack-component-coverage.js";
+import { componentFidelityInputKey, requiredCaptureReviewEvidenceIds } from "../src/shared/pack-component-coverage.js";
 import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
@@ -9125,6 +9125,316 @@ test("component evidence tool keeps Pack Chat current and records pending captur
     decision: "accept",
   }), /cannot take that review decision/u);
   harness.destroy();
+});
+
+async function captureReviewAutopilotHarness(
+  mode: "autopilot" | "interactive" | "plan" = "autopilot",
+  pageTarget?: string,
+) {
+  const browserId = "55555555-5555-4555-8555-555555555555";
+  const firstStarted = deferred<void>();
+  const firstRelease = deferred<void>();
+  const secondStarted = deferred<void>();
+  const secondRelease = deferred<void>();
+  const prompts: Array<{ prompt: string; model: string; context: Record<string, unknown>; attachments: number }> = [];
+  let captureIndex = 0;
+  const harness = createHarness(
+    async () => null, true,
+    async () => ({
+      ...makeBrowserCapture(browserId),
+      captureId: `browser-capture-${++captureIndex}`,
+    }),
+    realpathSync("."), undefined,
+    async (prompt, model, attachments, _signal, context) => {
+      prompts.push({ prompt, model, context: JSON.parse(context ?? "{}"), attachments: attachments?.length ?? 0 });
+      if (prompts.length === 1) {
+        firstStarted.resolve();
+        await firstRelease.promise;
+      } else if (prompts.length === 2) {
+        secondStarted.resolve();
+        await secondRelease.promise;
+      }
+      return { message: prompts.length === 1 ? "The captures need local review." : "I continued the Pack.", changeSet: null };
+    },
+    undefined, undefined, undefined, undefined, undefined, undefined, () => browserId,
+  );
+  const created = harness.service.create(harness.window, {
+    ...makeBrief(),
+    sourceIds: ["synthetic-reference"],
+    surfaces: [
+      { surfaceId: "overview", description: "Overview surface" },
+      { surfaceId: "optional", description: "Optional surface" },
+    ],
+  });
+  await harness.store.saveReference(created.workspaceId, "synthetic-reference", "https://example.test/");
+  const candidate = makeCandidate(created);
+  candidate.components[0]!.targets = ["overview"];
+  candidate.components[0]!.evidenceIds = [];
+  candidate.selectedEvidenceIds = [];
+  candidate.findings = [{
+    code: "required-evidence", severity: "warning", message: "The overview needs evidence.",
+    componentId: "overview", path: null,
+  }];
+  const open = (harness.service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  }).openWorkspaces.get(harness.window)!;
+  let snapshot = open.service.replaceCandidate(candidate, makeBinding(created));
+  await harness.service.saveCandidate(harness.window, makeBinding(snapshot));
+  snapshot = harness.service.currentSnapshot(harness.window)!;
+  const plan = harness.service.canvasTools(harness.window).find((tool) => tool.name === "canvas_invoke_action")!;
+  await plan.handler!({
+    action: "set-coverage-plan", expectedRevision: snapshot.revision,
+    input: { plan: {
+      schemaVersion: 1,
+      pages: pageTarget ? { "detail-overview": { status: "planned", patternIds: [pageTarget] } } : {},
+      components: [
+        { componentId: "overview", states: { default: { status: "capture", stateId: "default" } } },
+      ],
+    } },
+  }, {} as never);
+  snapshot = harness.service.currentSnapshot(harness.window)!;
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(snapshot), message: "Finish the overview.", modelId: "model-live", mode,
+  });
+  const send = harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(snapshot), reviewId: review.reviewId,
+  });
+  await firstStarted.promise;
+  const capture = async (surfaceId = "overview", targetId?: string) => {
+    const current = harness.service.currentSnapshot(harness.window)!;
+    const tool = harness.service.componentEvidenceTools(harness.window)[0]!;
+    const result = await tool.handler!({
+      referenceId: "synthetic-reference", surfaceId, stateId: "default",
+      ...(targetId ? { targetId } : {}),
+      profileId: current.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    }, { sessionId: "session", toolCallId: `capture-${captureIndex}`, toolName: "pack_capture_evidence", arguments: {} });
+    assert.equal(typeof result, "string", JSON.stringify(result));
+    return JSON.parse(result as string) as { evidenceId: string; review: string };
+  };
+  const decide = async (evidenceId: string, decision: "accept" | "reject" = "accept") => {
+    const current = harness.service.currentSnapshot(harness.window)!;
+    const receipt = current.selectedEvidence.find((item) => item.evidenceId === evidenceId)!;
+    return harness.service.decideAgentEvidence(harness.window, {
+      schemaVersion: 1, binding: makeBinding(current), evidenceId, sha256: receipt.sha256, decision,
+    });
+  };
+  const stop = () => harness.service.stopPackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!), requestId: review.reviewId,
+  });
+  const waitForPause = async () => {
+    for (let index = 0; index < 200; index++) {
+      const active = harness.service.currentActivePackChatRequest(harness.window);
+      if (active?.status === "waiting-for-review") return active;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail("Autopilot did not pause for local review");
+  };
+  return { harness, prompts, send, firstRelease, secondStarted, secondRelease, capture, decide, stop, review, waitForPause };
+}
+
+test("Autopilot resumes once after the last required local capture and keeps the request private", async () => {
+  const h = await captureReviewAutopilotHarness();
+  try {
+    const first = await h.capture();
+    const last = await h.capture();
+    assert.equal(first.review, "pending");
+    assert.equal(last.review, "pending");
+    h.firstRelease.resolve();
+    assert.equal((await h.waitForPause()).requestId, h.review.reviewId);
+    const paused = await h.harness.service.loadPackChat(h.harness.window,
+      makeBinding(h.harness.service.currentSnapshot(h.harness.window)!));
+    assert.match(paused.messages.at(-1)!.text, /local review|pending captures/u);
+    assert.doesNotMatch(paused.messages.at(-1)!.text, /ask Pack Chat to continue/u);
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window)?.requestId, h.review.reviewId);
+
+    await h.decide(first.evidenceId);
+    assert.equal(h.prompts.length, 1, "an earlier review does not resume the task");
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window)?.requestId, h.review.reviewId);
+    await h.decide(last.evidenceId);
+    await h.secondStarted.promise;
+    assert.equal(h.prompts.length, 2, "the final review starts the next turn without a message");
+    assert.equal(h.prompts[1]!.model, "model-live");
+    assert.equal(h.prompts[1]!.context.executionMode, "autopilot");
+    assert.equal(h.prompts[1]!.attachments, 0, "local review does not authorize model Send");
+    assert.deepEqual(h.prompts[1]!.context.imageEvidenceIds, []);
+    assert.match(h.prompts[1]!.prompt, /Continuing.*Remaining gaps/u);
+    assert.doesNotMatch(h.prompts[1]!.prompt, /pending captures/u);
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window)?.requestId !== h.review.reviewId, true);
+    await assert.rejects(h.decide(last.evidenceId), /cannot take that review decision/u);
+    h.secondRelease.resolve();
+    await h.send;
+    assert.equal(h.prompts.length, 2, "duplicate review cannot start another turn");
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("Stop and capture rejection end an Autopilot review wait without another turn", async () => {
+  for (const decision of ["stop", "reject"] as const) {
+    const h = await captureReviewAutopilotHarness();
+    try {
+      const capture = await h.capture();
+      h.firstRelease.resolve();
+      await h.waitForPause();
+      assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window)?.requestId, h.review.reviewId);
+      if (decision === "stop") await h.stop();
+      else await h.decide(capture.evidenceId, "reject");
+      if (decision === "stop") await h.decide(capture.evidenceId);
+      const state = await h.send;
+      assert.equal(h.prompts.length, 1, decision);
+      assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window), null);
+      if (decision === "stop") assert.equal(state.messages.at(-1)?.status, "stopped");
+      if (decision === "reject") {
+        assert.equal(h.harness.service.currentSnapshot(h.harness.window)!.selectedEvidence
+          .find((item) => item.evidenceId === capture.evidenceId)?.review, "rejected");
+      }
+    } finally {
+      h.firstRelease.resolve();
+      h.secondRelease.resolve();
+      h.harness.destroy();
+    }
+  }
+});
+
+test("an Interactive capture review does not start an automatic continuation", async () => {
+  const h = await captureReviewAutopilotHarness("interactive");
+  try {
+    const capture = await h.capture();
+    h.firstRelease.resolve();
+    await h.send;
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window), null);
+    await h.decide(capture.evidenceId);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.prompts.length, 1);
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("Plan finishes without an automatic continuation", async () => {
+  const h = await captureReviewAutopilotHarness("plan");
+  try {
+    h.firstRelease.resolve();
+    await h.send;
+    assert.equal(h.prompts[0]!.context.executionMode, "plan");
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window), null);
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("a changed owner settles the paused Autopilot request without another turn", async () => {
+  const h = await captureReviewAutopilotHarness();
+  try {
+    await h.capture();
+    h.firstRelease.resolve();
+    await h.waitForPause();
+    h.harness.browserOwners.clear(h.harness.window);
+    await h.send;
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window), null);
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("the final required page review resumes when the capture has no fingerprint change", async () => {
+  const h = await captureReviewAutopilotHarness("autopilot", "overview-page");
+  try {
+    const before = componentPackProgress(h.harness.service.currentSnapshot(h.harness.window)!);
+    const capture = await h.capture("overview", "overview-page");
+    h.firstRelease.resolve();
+    await h.waitForPause();
+    assert.equal(componentPackProgress(h.harness.service.currentSnapshot(h.harness.window)!).fingerprint, before.fingerprint);
+    await h.decide(capture.evidenceId);
+    await h.secondStarted.promise;
+    assert.equal(h.prompts.length, 2);
+    assert.equal(componentPackProgress(h.harness.service.currentSnapshot(h.harness.window)!).fingerprint, before.fingerprint);
+    h.secondRelease.resolve();
+    await h.send;
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("host cancellation settles an Autopilot review wait without another turn", async () => {
+  const h = await captureReviewAutopilotHarness();
+  try {
+    await h.capture();
+    h.firstRelease.resolve();
+    await h.waitForPause();
+    (h.harness.service as unknown as { stopActivePackChat(window: ReferenceBrowserWindow): void })
+      .stopActivePackChat(h.harness.window);
+    await h.send;
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.harness.service.currentActivePackChatRequest(h.harness.window), null);
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("an optional pending capture does not hold up the final required Autopilot review", async () => {
+  const h = await captureReviewAutopilotHarness();
+  try {
+    const required = await h.capture();
+    const optional = await h.capture("optional");
+    h.firstRelease.resolve();
+    await h.waitForPause();
+    await h.decide(required.evidenceId);
+    await h.secondStarted.promise;
+    assert.equal(h.harness.service.currentSnapshot(h.harness.window)!.selectedEvidence
+      .find((item) => item.evidenceId === optional.evidenceId)?.review, "pending");
+    assert.equal(h.prompts.length, 2);
+    h.secondRelease.resolve();
+    await h.send;
+  } finally {
+    h.firstRelease.resolve();
+    h.secondRelease.resolve();
+    h.harness.destroy();
+  }
+});
+
+test("required local review distinguishes a shared surface from an explicit component target", () => {
+  const snapshot = componentPackEditorFixture();
+  const base = snapshot.selectedEvidence[0]!;
+  const component = snapshot.candidate!.output.components[0]!;
+  component.targets = ["storage"];
+  const linked = component.evidenceIds[0]!;
+  const receipt = (evidenceId: string, targetId: string): PackEvidenceReceiptV1 => ({
+    ...base, evidenceId, review: "pending", provenance: {
+      kind: "synthetic-browser-fixture",
+      fixtureId: "component-pack-editor",
+      workspaceId: snapshot.workspaceId, workspaceRevision: 1, workspaceGeneration: 1,
+      browserId: "00000000-0000-4000-8000-000000000000", browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "portal", surfaceId: "storage", targetId, stateId: "default",
+        profileId: "desktop", stateDescription: "default",
+      },
+    },
+  });
+  snapshot.selectedEvidence = [
+    receipt("distinct-target", "optional-target"),
+    receipt("same-target", component.componentId),
+    receipt("explicit-component", component.componentId),
+    receipt("storage", "storage"),
+    { ...receipt(linked, "optional-target"), groupId: "linked-group" },
+  ];
+  assert.deepEqual(requiredCaptureReviewEvidenceIds(snapshot),
+    ["same-target", "explicit-component", "storage", linked]);
 });
 
 test("reopened missing capture groups and standalone references can be rejected and saved without approval", async () => {

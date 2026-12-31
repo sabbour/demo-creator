@@ -1830,6 +1830,7 @@ test("Pack renderer steers an active workspace request without stopping it", asy
     packChoiceResolutionInFlight: false,
     packChatRequestId: "request-active",
     packChatMainActiveRequestId: "request-active",
+    packChatMainActiveRequestPaused: false,
     packChatRequestBinding: { workspaceId: "pack-a" },
     packChatNotice: "",
     chatMessageInput: input,
@@ -1868,6 +1869,51 @@ test("Pack renderer steers an active workspace request without stopping it", asy
   assert.equal(sent.length, 1);
   assert.equal(input.value, "");
   assert.match(JSON.stringify(sent[0]), /steer-turn-id/u);
+});
+
+test("Pack renderer keeps Stop available while local review pauses Autopilot", async () => {
+  const context: Record<string, unknown> = {
+    packChatMainActiveRequestId: null,
+    packChatMainActiveRequestPaused: false,
+    packChatAdoptedRequestId: null,
+    packChatRequestActive: false,
+    packChatAdmissionPending: false,
+    packChatBusy: false,
+    packChatRequestId: null,
+    packChatRequestBinding: null,
+    packChatToolTaskId: null,
+    packChatWorkspaceSnapshot: { workspaceId: "pack-a" },
+    stopPackChatActivityTracking: () => {},
+    renderChatPanel: () => {},
+    packScreen: true,
+    packIntakeRequestActive: false,
+    packLibraryChatRequestActive: false,
+    packChoiceResolutionInFlight: false,
+    localVoiceController: null,
+    chatMessageInput: { value: "Not a steering message" },
+    composerValueBeforeInput: "",
+    parsePackSlashCommand: () => null,
+    isClearChatCommand: () => false,
+    packChatNotice: "",
+    mustGet: () => ({ id: "chat-send" }),
+  };
+  let stopped = 0;
+  let steered = 0;
+  context.stopPackChatRequest = async () => { stopped += 1; };
+  context.steerPackChatMessage = async () => { steered += 1; };
+  const adopt = await packRendererFunction("adoptActivePackChatRequest", context);
+  const send = await packRendererFunction("sendCurrentChatRequest", context);
+  adopt({
+    workspaceId: "pack-a", workspaceKind: "components", requestId: "request-review",
+    startedAt: "2026-12-31T00:00:00.000Z", binding: { workspaceId: "pack-a" },
+    message: "Finish the Pack", mode: "autopilot", status: "waiting-for-review", events: [],
+  });
+  assert.equal(context.packChatMainActiveRequestPaused, true);
+  assert.equal(context.packChatRequestActive, true);
+  assert.equal(context.packChatBusy, false);
+  await send("submit");
+  assert.equal(stopped, 1);
+  assert.equal(steered, 0);
 });
 
 test("late steering ACK does not clear a new Pack owner or mutate its busy state", async () => {

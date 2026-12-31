@@ -285,15 +285,68 @@ export function componentFidelityInputKey(
 }
 
 export function captureReviewBlocker(snapshot: PackWorkspaceSnapshotV1): string | null {
+  return requiredCaptureReviewEvidenceIds(snapshot).length
+    ? "Overview: accept or reject pending captures before the final build."
+    : null;
+}
+
+export function requiredCaptureReviewEvidenceIds(snapshot: PackWorkspaceSnapshotV1): string[] {
+  const plan = snapshot.coveragePlan;
+  const output = snapshot.candidate?.output;
+  const patterns = packPatternsSchemaV1.safeParse(
+    readJson(output?.files.find((file) => file.path === "design/patterns.json")?.content),
+  ).data?.patterns ?? [];
+  const linkedEvidenceIds = new Set<string>();
+  const linkedTargetIds = new Set<string>();
+  const linkedSurfaceIds = new Set<string>();
+  for (const component of output?.components ?? []) {
+    linkedTargetIds.add(component.componentId);
+    component.evidenceIds.forEach((id) => linkedEvidenceIds.add(id));
+    component.targets.forEach((id) => linkedSurfaceIds.add(id));
+  }
+  for (const pattern of patterns) {
+    linkedTargetIds.add(pattern.patternId);
+    pattern.componentIds.forEach((id) => linkedTargetIds.add(id));
+    pattern.evidence.forEach((item) => linkedEvidenceIds.add(item.evidenceId));
+  }
+  for (const page of Object.values(plan?.pages ?? {})) {
+    if (page && "evidenceIds" in page) page.evidenceIds.forEach((id) => linkedEvidenceIds.add(id));
+    if (page?.status === "planned") page.patternIds.forEach((id) => linkedTargetIds.add(id));
+  }
+  for (const block of plan?.buildingBlocks ?? []) {
+    block.evidenceIds.forEach((id) => linkedEvidenceIds.add(id));
+    if (block.status === "supported") {
+      block.componentIds.forEach((id) => linkedTargetIds.add(id));
+      block.patternIds.forEach((id) => linkedTargetIds.add(id));
+    }
+  }
+  for (const component of plan?.components ?? []) {
+    linkedTargetIds.add(component.componentId);
+    for (const state of Object.values(component.states)) {
+      if (state && "evidenceIds" in state) state.evidenceIds.forEach((id) => linkedEvidenceIds.add(id));
+    }
+  }
   const pendingGroups = new Set(snapshot.selectedEvidence
     .filter((item) => item.review === "pending" && (item.representation === "dom" || item.representation === "styles"))
     .map((item) => item.groupId));
-  const pending = snapshot.selectedEvidence.some((item) =>
-    item.representation === "screenshot" && item.review !== "rejected" &&
-    (item.review === "pending" || (item.autoMask && pendingGroups.has(item.groupId ?? item.evidenceId))));
-  return pending
-    ? "Overview: accept or reject pending captures before the final build."
-    : null;
+  return snapshot.selectedEvidence.filter((item) => {
+    if (item.representation !== "screenshot" || item.review === "rejected") return false;
+    const pending = item.review === "pending" ||
+      pendingGroups.has(item.groupId ?? item.evidenceId);
+    if (!pending) return false;
+    if (!plan) return true;
+    const context = item.provenance && item.provenance.kind !== "accepted-pack"
+      ? item.provenance.captureContext
+      : undefined;
+    return linkedEvidenceIds.has(item.evidenceId) ||
+      Boolean(context && (
+        context.targetId && context.targetId !== context.surfaceId
+          ? linkedTargetIds.has(context.targetId)
+          : linkedSurfaceIds.has(context.surfaceId) || linkedTargetIds.has(context.surfaceId)
+      )) ||
+      Boolean(item.groupId && snapshot.selectedEvidence.some((peer) =>
+        peer.groupId === item.groupId && linkedEvidenceIds.has(peer.evidenceId)));
+  }).map((item) => item.evidenceId);
 }
 
 function matchingDurableCapture(

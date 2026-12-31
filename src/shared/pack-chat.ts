@@ -22,6 +22,7 @@ export interface ActivePackChatRequestV1 {
   binding: PackWorkspaceBindingV1;
   message: string;
   mode?: "interactive" | "plan" | "autopilot";
+  status?: "running" | "waiting-for-review";
   events: import("./chat-stream.js").ChatStreamEvent[];
 }
 
