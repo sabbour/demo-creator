@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import dns from "node:dns/promises";
 import { createRequire } from "node:module";
-import { cpSync, existsSync } from "node:fs";
+import { cpSync, existsSync, renameSync } from "node:fs";
 import { lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
@@ -410,6 +410,18 @@ interface StoredIconOwner {
   generation: number;
 }
 
+interface IconDiscoveryRun {
+  signal: AbortSignal | undefined;
+  check(completed?: number): void;
+  mutate(action: () => Promise<unknown>): Promise<void>;
+}
+
+interface IconDiscoveryActions {
+  pending?: Promise<unknown>;
+  signal: AbortSignal | undefined;
+  landed?: string;
+}
+
 interface StoredDiscoveredInventory {
   generation: number;
   browserId: string;
@@ -482,7 +494,7 @@ const actionTimeoutMs = 10_000;
 const connectTimeoutMs = 30_000;
 const pageTitleTimeoutMs = 1_000;
 const toolExecutionTimeoutMs = 60_000;
-const longToolExecutionTimeoutMs = 90_000;
+const iconDiscoveryIdleMs = 90_000;
 // A click or a redirect that loads a new document during a page read destroys the
 // read's execution context. Icon acquisition then opens the category again, at most
 // this many times for each target.
@@ -855,6 +867,7 @@ export class BrowserAgentControl {
   } | null = null;
   private discoveredInventory: StoredDiscoveredInventory | null = null;
   private readonly discoveredInventoriesByScope = new Map<string, StoredDiscoveredInventory>();
+  private readonly discoveryActions = new WeakMap<Page, IconDiscoveryActions>();
   private readonly tabIds = new WeakMap<Page, string>();
   private readonly agentOpenedTabs = new Set<Page>();
   private activeTabId: string | null = null;
@@ -3446,27 +3459,66 @@ export class BrowserAgentControl {
       preferVariants?: string[];
       onProgress?: (completed: number, total: number) => void;
     },
+    invocation?: Pick<IconDiscoveryRun, "signal" | "check">,
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const generation = this.generation;
     const { page, address } = this.currentPage(generation, browserId, options?.tabId);
     const tabId = options?.tabId ?? this.tabId(page);
-    if (options?.source === "linkedFiles") {
-      return this.discoverLinkedFileInventory(generation, browserId, tabId, page, address, options);
+    const origin = new URL(address).origin;
+    const check = (completed?: number) => {
+      invocation?.check(completed);
+      const current = this.currentPage(generation, browserId, tabId);
+      if (current.page !== page || new URL(current.address).origin !== origin) {
+        throw new Error("The shared browser navigated outside the permitted origin during icon discovery.");
+      }
+    };
+    // A browser action already sent to the tab can finish after its caller times out.
+    const previous = this.discoveryActions.get(page);
+    if (previous?.pending) await Promise.allSettled([previous.pending]);
+    check();
+    if (page.url() !== address || (previous?.signal?.aborted && previous.landed === address)) {
+      throw new Error("The previous icon scan stopped on another page. Return to the start of the collection and try again.");
     }
-    const containerSelector = options?.containerSelector?.trim();
-    if (containerSelector && !await page.locator(containerSelector).count().catch(() => 0)) {
-      throw new Error(
-        `The container selector "${containerSelector.slice(0, 200)}" matched no element on this page, so no ` +
-          "category was opened. browser_snapshot shows ARIA roles, such as list and listitem, not HTML tag " +
-          "names. Use browser_icon_candidates to find the icon grid container.",
-      );
-    }
+    if (previous?.signal?.aborted) this.discoveryActions.delete(page);
+    const actions: IconDiscoveryActions = { signal: invocation?.signal };
+    const run: IconDiscoveryRun = {
+      signal: invocation?.signal,
+      check,
+      mutate: async (action) => {
+        check();
+        actions.pending = action();
+        this.discoveryActions.set(page, actions);
+        try {
+          await actions.pending;
+        } finally {
+          delete actions.pending;
+          if (page.url() !== address) actions.landed = page.url();
+          else delete actions.landed;
+        }
+        check();
+      },
+    };
     try {
-      return await this.discoverRenderedIconInventory(generation, browserId, tabId, page, address, options);
+      if (options?.source === "linkedFiles") {
+        return await this.discoverLinkedFileInventory(generation, browserId, tabId, page, address, options, run);
+      }
+      const containerSelector = options?.containerSelector?.trim();
+      if (containerSelector && !await page.locator(containerSelector).count().catch(() => 0)) {
+        throw new Error(
+          `The container selector "${containerSelector.slice(0, 200)}" matched no element on this page, so no ` +
+            "category was opened. browser_snapshot shows ARIA roles, such as list and listitem, not HTML tag " +
+            "names. Use browser_icon_candidates to find the icon grid container.",
+        );
+      }
+      return await this.discoverRenderedIconInventory(generation, browserId, tabId, page, address, options, run);
     } catch (error) {
       // A failed discovery can stop on another category page; return the shared page to where it started.
-      await this.restoreDiscoveryStartPage(generation, browserId, tabId, address);
+      if (options?.source !== "linkedFiles" && page.url() !== address) {
+        await run.mutate(() => this.restoreDiscoveryStartPage(generation, browserId, tabId, address));
+      }
       throw error;
+    } finally {
+      if (!actions.signal?.aborted && this.discoveryActions.get(page) === actions) this.discoveryActions.delete(page);
     }
   }
 
@@ -3515,6 +3567,7 @@ export class BrowserAgentControl {
     page: Page,
     address: string,
     options: Parameters<BrowserAgentControl["discoverIconInventory"]>[1],
+    run: IconDiscoveryRun,
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const rootUrl = new URL(address);
     const rootOrigin = rootUrl.origin;
@@ -3582,27 +3635,31 @@ export class BrowserAgentControl {
     const initialCategoryAddress = page.url();
     const totalMilestones = options?.expectedTotal ?? packLimitsIconCollectionV2.assets;
     const reportProgress = () => {
+      run.check(items.length);
       options?.onProgress?.(Math.min(items.length, totalMilestones), totalMilestones);
     };
+    const click = (locator: Locator) =>
+      run.mutate(() => this.clickWithCursor(locator, actionTimeoutMs, run.check));
     await this.waitForSettledIconGrid({
       page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-      generation, browserId, tabId,
+      generation, browserId, tabId, signal: run.signal,
     });
     const rootGridCount = await page.locator(iconLocatorSelector).count();
     const rootDiscoveryComplete = !automaticCategorySelector && options?.expectedTotal !== undefined &&
       rootGridCount >= options.expectedTotal;
     if (rootDiscoveryComplete) categoryCount = 1;
     for (let categoryIndex = 0; categoryIndex < categoryCount; categoryIndex++) {
+      run.check();
       const visitedAddresses = new Set<string>();
       const categoryIds = new Set<string>();
       const categoryPath: string[] = [];
       if (categorySelector && !rootDiscoveryComplete) {
         try {
           if (automaticCategorySelector && page.url() !== initialCategoryAddress) {
-            await page.goto(initialCategoryAddress, { waitUntil: "domcontentloaded" });
+            await run.mutate(() => page.goto(initialCategoryAddress, { waitUntil: "domcontentloaded" }));
             await this.waitForSettledIconGrid({
               page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-              generation, browserId, tabId,
+              generation, browserId, tabId, signal: run.signal,
             });
           }
           const category = page.locator(categorySelector).nth(categoryIndex);
@@ -3630,15 +3687,16 @@ export class BrowserAgentControl {
           // can start on any category, so the starting grid is not assumed to be the first category.
           await this.waitForSettledIconGrid({
             page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-            generation, browserId, tabId,
+            generation, browserId, tabId, signal: run.signal,
             ...(categoryActive
               ? {}
               : {
                   previousFingerprint: beforeCategory.fingerprint,
-                  click: () => this.clickWithCursor(category, actionTimeoutMs),
+                  click: () => click(category),
                 }),
           });
         } catch (error) {
+          run.check();
           unresolvedTargets.push({
             kind: "category",
             categoryIndex,
@@ -3654,7 +3712,7 @@ export class BrowserAgentControl {
       let previousPageStableIds: Set<string> | null = null;
       for (let pageNumber = 0; pageNumber < maxPages && !inventoryLimitReached; pageNumber++) {
       const pageStableIds = new Set<string>();
-      this.assertCurrentShare(generation, browserId);
+      run.check();
       const current = this.currentPage(generation, browserId, tabId);
       const currentUrl = new URL(current.address);
       if (currentUrl.origin !== rootOrigin) {
@@ -3676,7 +3734,7 @@ export class BrowserAgentControl {
 
       const settledTarget = await this.waitForSettledIconGrid({
         page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-        generation, browserId, tabId,
+        generation, browserId, tabId, signal: run.signal,
       });
       const targetIndex = replayTargets.length;
       replayTargets.push({
@@ -3715,10 +3773,11 @@ export class BrowserAgentControl {
           : {}),
         limitReached: inventoryLimitReached,
       }); scrollRound++) {
+        run.check();
         scrollRoundCount = scrollRound + 1;
         const totalOnPage = await page.locator(iconLocatorSelector).count();
         for (; offset < totalOnPage; offset += packLimitsIconCollectionV2.discoveryPageSize) {
-          this.assertCurrentShare(generation, browserId);
+          run.check();
           const batch = await page.locator(iconLocatorSelector).evaluateAll((elements, range) => {
             const out: Array<{
               stableId: string;
@@ -3935,6 +3994,7 @@ export class BrowserAgentControl {
             nameAttribute: options?.nameAttribute?.trim() || null,
           });
 
+          run.check();
           const activeDiscoveryOwner = this.options.getOwnerToken?.() ?? null;
           const activeDiscoveryScope = this.packScopeKeyForOwner(activeDiscoveryOwner);
           const canRecordAssetOrigin = Boolean(
@@ -4086,7 +4146,7 @@ export class BrowserAgentControl {
           await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector, true)
         ).fingerprint;
         try {
-          await page.evaluate((selector) => {
+          await run.mutate(() => page.evaluate((selector) => {
             const targets: Element[] = [];
             for (const root of [
               selector ? document.querySelector(selector) : null,
@@ -4104,13 +4164,13 @@ export class BrowserAgentControl {
             if (typeof window !== "undefined" && typeof document !== "undefined") {
               window.scrollTo(0, document.body.scrollHeight);
             }
-          }, options?.containerSelector?.trim() ?? null);
+          }, options?.containerSelector?.trim() ?? null));
         } catch {
           throw new Error("Scrolling the shared page failed during icon discovery.");
         }
         const postScroll = await this.waitForSettledIconGrid({
           page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-          generation, browserId, tabId, viewportOnly: true,
+          generation, browserId, tabId, signal: run.signal, viewportOnly: true,
         });
         let afterScrollCount = await page.locator(iconLocatorSelector).count();
         let afterScrollFingerprint = postScroll.fingerprint;
@@ -4120,7 +4180,7 @@ export class BrowserAgentControl {
             afterScrollFingerprint === beforeScrollFingerprint &&
             Date.now() < settleDeadline) {
           await new Promise((resolve) => setTimeout(resolve, 50));
-          this.assertCurrentShare(generation, browserId);
+          run.check();
           afterScrollCount = await page.locator(iconLocatorSelector).count();
           afterScrollFingerprint = (
             await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector, true)
@@ -4132,7 +4192,7 @@ export class BrowserAgentControl {
           ? postScroll
           : await this.waitForSettledIconGrid({
               page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-              generation, browserId, tabId, viewportOnly: true,
+              generation, browserId, tabId, signal: run.signal, viewportOnly: true,
             });
         replayTargets[targetIndex]!.postScrollFingerprints.push(
           settledAfterScroll.fingerprint,
@@ -4193,9 +4253,9 @@ export class BrowserAgentControl {
         try {
           const ready = await this.waitForSettledIconGrid({
             page, iconSelector: iconLocatorSelector, controlSelector: nextSelector,
-            generation, browserId, tabId, previousFingerprint: beforeNext.fingerprint,
+            generation, browserId, tabId, signal: run.signal, previousFingerprint: beforeNext.fingerprint,
             ...(attempt === 0
-              ? { click: () => this.clickWithCursor(nextButton, actionTimeoutMs) }
+              ? { click: () => click(nextButton) }
               : {}),
           });
           const pageIdentity = settledTargetKey(
@@ -4222,6 +4282,7 @@ export class BrowserAgentControl {
           nextError = undefined;
           break;
         } catch (error) {
+          run.check();
           nextError = error;
         }
       }
@@ -4299,6 +4360,7 @@ export class BrowserAgentControl {
     summary.partial = partial;
     summary.findings = findings;
     const duplicateCount = categories.reduce((sum, category) => sum + category.observedCount, 0) - items.length;
+    run.check();
     const owner = this.options.getOwnerToken?.() ?? null;
     const packScopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
     this.observePageSubresources(page, owner);
@@ -4323,9 +4385,7 @@ export class BrowserAgentControl {
       ...(packScopeKey ? { packScopeKey } : {}),
       ...(options ? { discoveryOptions: serializableIconDiscoveryOptions(options) } : {}),
     };
-    this.discoveredInventory = storedInventory;
-    this.discoveredInventoriesByScope.set(packScopeKey ?? "default", storedInventory);
-    await this.persistDiscoveredInventory(packScopeKey);
+    await this.persistDiscoveredInventory(storedInventory, run.check);
     return {
       pageUrl: startUrl.href,
       inventoryHash,
@@ -4369,6 +4429,7 @@ export class BrowserAgentControl {
       preferVariants?: string[];
       onProgress?: (completed: number, total: number) => void;
     },
+    run: IconDiscoveryRun,
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const rootUrl = new URL(address);
     const rootOrigin = rootUrl.origin;
@@ -4399,10 +4460,19 @@ export class BrowserAgentControl {
     const queuedPaths = new Set<string>([rootUrl.pathname.replace(/\/$/u, "")]);
     const visited: Array<FolderTarget & { pageUrl: string; fileCount: number }> = [];
     const unresolvedTargets: IconInventoryUnresolvedTargetV2[] = [];
-    const files = new Map<string, ListedFile>();
+    const files = new Set<string>();
+    const chosen = new Map<string, ListedFile>();
+    const variantRank = (folders: readonly string[]) => {
+      const ranks = folders.map((folder) => variants.indexOf(decodePathSegment(folder).toLowerCase()))
+        .filter((rank) => rank >= 0);
+      return ranks.length ? Math.min(...ranks) : variants.length;
+    };
+    const categoryFolders = (folders: readonly string[]) => folders.filter((folder) =>
+      !variants.includes(decodePathSegment(folder).toLowerCase()));
     let excludedByFilter = 0;
 
     while (queue.length) {
+      run.check();
       const target = queue.shift()!;
       if (visited.length >= maxPages) {
         unresolvedTargets.push({
@@ -4414,15 +4484,17 @@ export class BrowserAgentControl {
         });
         continue;
       }
-      this.assertCurrentShare(generation, browserId);
       if (visited.length > 0) {
-        await page.goto(target.address, { waitUntil: "domcontentloaded", timeout: actionTimeoutMs * 3 });
+        await run.mutate(() => page.goto(target.address, {
+          waitUntil: "domcontentloaded", timeout: actionTimeoutMs * 3,
+        }));
       }
       const landed = this.currentPage(generation, browserId, tabId).address;
       if (new URL(landed).origin !== rootOrigin) {
         throw new Error("The shared browser navigated outside the permitted origin during icon discovery.");
       }
-      await this.waitForStableListing(page, containerSelector);
+      await this.waitForStableListing(page, containerSelector, run);
+      run.check();
       const listing = await page.evaluate((selector) => {
         const roots = selector
           ? Array.from(document.querySelectorAll(selector))
@@ -4474,7 +4546,8 @@ export class BrowserAgentControl {
             excludedByFilter++;
             continue;
           }
-          files.set(link.href, {
+          files.add(link.href);
+          const file = {
             url: link.href,
             fileName,
             base: fileName.slice(0, -(extension.length + 1)),
@@ -4482,7 +4555,16 @@ export class BrowserAgentControl {
             folders: target.folders,
             pageUrl: pageUrl.href,
             targetIndex,
-          });
+          };
+          // Alternate formats and variants of one icon do not extend the idle deadline.
+          const key = `${categoryFolders(file.folders).join("/")}\0${file.base.toLowerCase()}`;
+          const current = chosen.get(key);
+          const preference = current
+            ? variantRank(file.folders) - variantRank(current.folders) ||
+              fileTypes.indexOf(file.extension as typeof fileTypes[number]) -
+                fileTypes.indexOf(current.extension as typeof fileTypes[number])
+            : -1;
+          if (preference < 0) chosen.set(key, file);
           entry.fileCount++;
           continue;
         }
@@ -4503,35 +4585,14 @@ export class BrowserAgentControl {
         }
         queue.push({ address: link.href, folders });
       }
-      options.onProgress?.(files.size, packLimitsIconCollectionV2.assets);
+      run.check(chosen.size);
+      options.onProgress?.(chosen.size, packLimitsIconCollectionV2.assets);
     }
     if (page.url() !== address) {
-      await page.goto(address, { waitUntil: "domcontentloaded", timeout: actionTimeoutMs * 3 });
+      await run.mutate(() => page.goto(address, { waitUntil: "domcontentloaded", timeout: actionTimeoutMs * 3 }));
     }
 
-    // Keep one file per icon: the preferred variant folder, then the preferred file type.
-    const variantRank = (folders: readonly string[]) => {
-      const ranks = folders.map((folder) => variants.indexOf(decodePathSegment(folder).toLowerCase()))
-        .filter((rank) => rank >= 0);
-      return ranks.length ? Math.min(...ranks) : variants.length;
-    };
-    const categoryFolders = (folders: readonly string[]) => folders.filter((folder) =>
-      !variants.includes(decodePathSegment(folder).toLowerCase()));
-    const chosen = new Map<string, ListedFile>();
-    let variantsCollapsed = 0;
-    for (const file of files.values()) {
-      const key = `${categoryFolders(file.folders).join("/")}\0${file.base.toLowerCase()}`;
-      const current = chosen.get(key);
-      if (!current) {
-        chosen.set(key, file);
-        continue;
-      }
-      variantsCollapsed++;
-      const better = variantRank(file.folders) - variantRank(current.folders) ||
-        fileTypes.indexOf(file.extension as typeof fileTypes[number]) -
-          fileTypes.indexOf(current.extension as typeof fileTypes[number]);
-      if (better < 0) chosen.set(key, file);
-    }
+    const variantsCollapsed = files.size - chosen.size;
     const allKept = [...chosen.values()];
     const limitReached = allKept.length > packLimitsIconCollectionV2.assets;
     const kept = allKept.slice(0, packLimitsIconCollectionV2.assets);
@@ -4641,6 +4702,7 @@ export class BrowserAgentControl {
       unresolvedTargets,
       discoveredAt: new Date().toISOString(),
     } satisfies PackBrowserIconInventorySummaryV2;
+    run.check();
     const owner = this.options.getOwnerToken?.() ?? null;
     const packScopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
     this.observePageSubresources(page, owner);
@@ -4674,9 +4736,7 @@ export class BrowserAgentControl {
       ...(packScopeKey ? { packScopeKey } : {}),
       ...(options ? { discoveryOptions: serializableIconDiscoveryOptions(options) } : {}),
     };
-    this.discoveredInventory = storedInventory;
-    this.discoveredInventoriesByScope.set(packScopeKey ?? "default", storedInventory);
-    await this.persistDiscoveredInventory(packScopeKey);
+    await this.persistDiscoveredInventory(storedInventory, run.check);
     options.onProgress?.(items.length, items.length);
     return {
       pageUrl: startUrl.href,
@@ -4721,11 +4781,12 @@ export class BrowserAgentControl {
     };
   }
 
-  private async waitForStableListing(page: Page, containerSelector: string | null): Promise<void> {
+  private async waitForStableListing(page: Page, containerSelector: string | null, run: IconDiscoveryRun): Promise<void> {
     const deadline = Date.now() + 5_000;
     let previous = -1;
     let stableRounds = 0;
     while (Date.now() < deadline) {
+      run.check();
       const count = await page.evaluate((selector) => {
         const roots = selector ? Array.from(document.querySelectorAll(selector)) : [document];
         return roots.reduce((sum, root) => sum + root.querySelectorAll("a[href]").length, 0);
@@ -6224,11 +6285,10 @@ export class BrowserAgentControl {
     return path.join(directory, `${sanitized}.json`);
   }
 
-  private async persistDiscoveredInventory(scopeKeyOverride?: string): Promise<void> {
-    const stored = this.discoveredInventory;
-    if (!stored) return;
+  private async persistDiscoveredInventory(stored: StoredDiscoveredInventory, check: () => void): Promise<void> {
+    check();
     const owner = this.options.getOwnerToken?.() ?? null;
-    const scopeKey = scopeKeyOverride ?? stored.packScopeKey ?? this.packScopeKeyForOwner(owner) ?? undefined;
+    const scopeKey = stored.packScopeKey;
     const value: PersistedIconInventoryV2 = {
       schemaVersion: 2,
       generation: stored.generation,
@@ -6253,19 +6313,15 @@ export class BrowserAgentControl {
     };
     const serialized = JSON.stringify(value);
 
-    const scopeFile = scopeKey ? this.packScopeInventoryFile(scopeKey) : null;
-    if (scopeFile) {
-      await atomicWriteValidatedFile(path.dirname(scopeFile), scopeFile, serialized);
-    }
-
     const directory = owner ? this.options.inventoryDirectory?.(owner) : null;
-    if (directory) {
-      await atomicWriteValidatedFile(
-        directory,
-        path.join(directory, `${stored.inventoryHash}.json`),
-        serialized,
-      );
-    }
+    const scopeFile = scopeKey ? this.packScopeInventoryFile(scopeKey) : null;
+    const targets = [];
+    if (scopeFile) targets.push({ directory: path.dirname(scopeFile), targetPath: scopeFile });
+    if (directory) targets.push({ directory, targetPath: path.join(directory, `${stored.inventoryHash}.json`) });
+    if (targets.length) await writeInventoryFiles(targets, serialized, check);
+    else check();
+    this.discoveredInventory = stored;
+    this.discoveredInventoriesByScope.set(scopeKey ?? "default", stored);
   }
 
   private async promotePersistedIconInventory(fromScopeKey: string, toScopeKey: string): Promise<void> {
@@ -6299,7 +6355,7 @@ export class BrowserAgentControl {
       packScopeKey: toScopeKey,
       ...(loaded.discoveryOptions ? { discoveryOptions: loaded.discoveryOptions } : {}),
     };
-    await atomicWriteValidatedFile(path.dirname(toFile), toFile, JSON.stringify(promoted));
+    await writeInventoryFiles([{ directory: path.dirname(toFile), targetPath: toFile }], JSON.stringify(promoted));
     await unlink(fromFile).catch(() => undefined);
   }
 
@@ -6989,7 +7045,12 @@ export class BrowserAgentControl {
       }>)[key]?.state.replacements ?? 0), observer) : 0;
     const addressBeforeClick = typeof input.page.url === "function" ? input.page.url() : "";
     if (input.click) {
-      await input.click();
+      try {
+        await input.click();
+      } catch (error) {
+        if (observer) await this.disconnectGridObserver(input.page, observer);
+        throw error;
+      }
     }
     const deadline = Math.min(outerDeadline, Date.now() + actionTimeoutMs);
     if (typeof input.page.evaluate !== "function") {
@@ -7957,7 +8018,7 @@ export class BrowserAgentControl {
             type: "string",
             description: "Optional attribute on nameSelector, the icon, or its tile that contains the human name.",
           },
-        }, async (_page, args, invocation) => {
+        }, async (_page, args, invocation, checkDiscovery) => {
           const scopeKey = this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null) ?? "default";
           const previous = this.discoveredInventoriesByScope.get(scopeKey)?.summary ?? null;
           const inventory = await this.discoverIconInventory(this.browserId!, {
@@ -7981,6 +8042,13 @@ export class BrowserAgentControl {
                 `Discovering icons ${completed.toLocaleString()} of ${total.toLocaleString()}`,
               );
               this.options.onToolProgress?.(invocation.toolCallId, completed, total);
+            },
+          }, {
+            signal: invocation.signal,
+            check: (completed) => {
+              checkDiscovery?.(completed);
+              throwIfAborted(invocation.signal, "The browser action was cancelled.");
+              assertOwner();
             },
           });
           // Each discovery replaces the cached inventory. Say so when it came from another page,
@@ -8453,6 +8521,7 @@ export class BrowserAgentControl {
       page: Page,
       args: Record<string, unknown>,
       invocation: ToolInvocation,
+      checkDiscovery?: (completed?: number) => void,
     ) => Promise<BrowserToolResult>,
     generation = this.generation,
     browserId = this.browserId,
@@ -8535,6 +8604,7 @@ export class BrowserAgentControl {
                 onApprovalWait?: { start(): void; end(): void },
                 stopDeadline?: () => void,
                 getRemainingMs?: () => number,
+                checkDiscovery?: (completed?: number) => void,
               ) => {
                   this.activeToolInvocationSignal = signal;
                   const toolInvocation = withInvocationSignal(invocation, signal);
@@ -8545,6 +8615,7 @@ export class BrowserAgentControl {
                     page,
                     args,
                     toolInvocation,
+                    checkDiscovery,
                   );
                   const captureScope = name === "browser_screenshot"
                     ? componentCaptureScope(expectedOwner, this.tabId(page))
@@ -9158,8 +9229,9 @@ export class BrowserAgentControl {
     });
   }
 
-  private async clickWithCursor(locator: Locator, timeout: number): Promise<void> {
+  private async clickWithCursor(locator: Locator, timeout: number, check?: () => void): Promise<void> {
     await this.showCursorAt(locator, "click");
+    check?.();
     await locator.click({ timeout });
   }
 
@@ -11293,10 +11365,9 @@ function isWithinCanonicalDirectory(canonicalRoot: string, canonicalTarget: stri
   return target === root || target.startsWith(prefix);
 }
 
-async function atomicWriteValidatedFile(
+async function validateInventoryTarget(
   directory: string,
   targetPath: string,
-  contents: string,
 ): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const resolvedDir = path.resolve(directory);
@@ -11318,25 +11389,42 @@ async function atomicWriteValidatedFile(
   if (normalizeFilesystemPath(path.dirname(resolvedTarget)) !== normalizeFilesystemPath(resolvedDir)) {
     throw new Error("The Pack inventory file is outside the inventory directory.");
   }
-  const temporaryPath = `${targetPath}.${randomUUID()}.tmp`;
-  let committed = false;
+}
+
+async function writeInventoryFiles(
+  targets: { directory: string; targetPath: string }[],
+  contents: string,
+  check?: () => void,
+): Promise<void> {
+  const staged = new Map<string, string>();
   try {
-    await writeFile(temporaryPath, contents, { flag: "wx", mode: 0o600, encoding: "utf8" });
+    for (const { directory, targetPath } of targets) {
+      await validateInventoryTarget(directory, targetPath);
+      check?.();
+      const temporaryPath = `${targetPath}.${randomUUID()}.tmp`;
+      staged.set(temporaryPath, targetPath);
+      await writeFile(temporaryPath, contents, { flag: "wx", mode: 0o600, encoding: "utf8" });
+    }
     for (let attempt = 0; attempt < 5; attempt++) {
+      check?.();
       try {
-        await rename(temporaryPath, targetPath);
-        committed = true;
+        // Both files can restore the inventory. Publish them in one turn after the last cancellation check.
+        for (const [temporaryPath, targetPath] of staged) {
+          if (check) renameSync(temporaryPath, targetPath);
+          else await rename(temporaryPath, targetPath);
+          staged.delete(temporaryPath);
+        }
         return;
       } catch (error) {
         const code = typeof error === "object" && error !== null && "code" in error
           ? String((error as NodeJS.ErrnoException).code)
           : "";
-        if (!["EPERM", "EACCES", "EBUSY"].includes(code) || attempt === 4) throw error;
+        if (staged.size !== targets.length || !["EPERM", "EACCES", "EBUSY"].includes(code) || attempt === 4) throw error;
         await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
       }
     }
   } finally {
-    if (!committed) {
+    for (const temporaryPath of staged.keys()) {
       await unlink(temporaryPath).catch(() => undefined);
     }
   }
@@ -11369,7 +11457,7 @@ function withInvocationSignal(
 }
 
 function browserToolExecutionTimeoutMs(name: string): number {
-  if (name === "browser_discover_icon_inventory") return longToolExecutionTimeoutMs;
+  if (name === "browser_discover_icon_inventory") return iconDiscoveryIdleMs;
   if (name === "browser_screenshot") return 10_000;
   if (name.startsWith("browser_component_")) return 15_000;
   if (name === "browser_snapshot") return toolExecutionTimeoutMs;
@@ -11391,6 +11479,7 @@ async function runToolWithDeadline<T>(
     onApprovalWait: { start(): void; end(): void },
     stopDeadline: () => void,
     getRemainingMs: () => number,
+    checkDiscovery?: (completed?: number) => void,
   ) => Promise<T>,
 ): Promise<T> {
   throwIfAborted(signal, "The browser action was cancelled.");
@@ -11400,6 +11489,9 @@ async function runToolWithDeadline<T>(
   let deadlineStopped = false;
   let remainingMs = timeoutMs;
   let startedAt = Date.now();
+  const discoveryDeadline = name === "browser_discover_icon_inventory"
+    ? startedAt + iconDiscoveryScrollBudgetMs() : undefined;
+  let discovered = 0;
   let pausedAt: number | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cancelCleanup = () => {};
@@ -11409,9 +11501,12 @@ async function runToolWithDeadline<T>(
         reject(effectiveSignal.reason);
         return;
       }
-      reject(new Error(timedOut
+      const timeoutMessage = discoveryDeadline === undefined
         ? `The browser action "${name}" timed out after ${timeoutMs / 1000} seconds.`
-        : "The browser action was cancelled."));
+        : Date.now() >= discoveryDeadline
+          ? "Icon discovery timed out after 10 minutes."
+          : "Icon discovery timed out after 90 seconds without new icons.";
+      reject(new Error(timedOut ? timeoutMessage : "The browser action was cancelled."));
     };
     if (effectiveSignal?.aborted) {
       onAbort();
@@ -11466,10 +11561,23 @@ async function runToolWithDeadline<T>(
     if (pausedAt !== null) return Math.max(0, remainingMs);
     return Math.max(0, remainingMs - Math.max(0, Date.now() - startedAt));
   };
+  const checkDiscovery = discoveryDeadline === undefined ? undefined : (completed = 0) => {
+    if (effectiveSignal?.aborted) return;
+    const now = Date.now();
+    if (now >= discoveryDeadline || getRemainingMs() <= 0) {
+      timedOut = true;
+      deadlineController.abort();
+    } else if (completed > discovered) {
+      discovered = completed;
+      startedAt = now;
+      remainingMs = Math.min(timeoutMs, discoveryDeadline - now);
+      scheduleTimer();
+    }
+  };
   try {
     scheduleTimer();
     const operation = Promise.resolve().then(() =>
-      run(effectiveSignal, onApprovalWait, stopDeadline, getRemainingMs));
+      run(effectiveSignal, onApprovalWait, stopDeadline, getRemainingMs, checkDiscovery));
     return await Promise.race([operation, cancel]);
   } finally {
     if (timer) clearTimeout(timer);
