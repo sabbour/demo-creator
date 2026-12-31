@@ -467,6 +467,7 @@ export interface PackCreatorOptions {
   packExchange?: DesktopApi["packExchange"];
   getCopilotState(): PackCreatorCopilotState;
   getPackIntakeState?(): PackIntakeStateV1 | null;
+  isPackIntakeWorkspaceRolledBack?(workspaceId: string): boolean;
   getPackChatState?(): PackChatStateV1 | null;
   isPackChatActive?(): boolean;
   onPackChatStateChange?(state: PackChatStateV1): void;
@@ -783,6 +784,7 @@ export type PackCreatorDisposer = (() => void) & {
   refresh(): void;
   startNew(kind?: PackIntakeStateV1["kind"]): Promise<boolean>;
   openIntake(): void;
+  restoreIntake(workspaceId: string): void;
   openList(): Promise<boolean>;
   openAccepted(record: PackLibraryRecordV1 & {
     name?: string;
@@ -2037,6 +2039,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   function installIconSnapshot(
     snapshotValue: PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2,
   ): void {
+    if (options.isPackIntakeWorkspaceRolledBack?.(snapshotValue.workspaceId)) return;
     const inventoryChanged = !iconSnapshot ||
       !("inventoryHash" in snapshotValue) ||
       snapshotValue.inventoryHash !== iconSnapshot.inventoryHash;
@@ -2131,7 +2134,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function receiveIconSnapshot(snapshot: PackIconCollectionBrowserSnapshotV2): void {
-    if (!mounted) return;
+    if (!mounted || options.isPackIntakeWorkspaceRolledBack?.(snapshot.workspaceId)) return;
     if (iconSnapshot) {
       if (iconSnapshot.workspaceId !== snapshot.workspaceId) return;
     } else if (current || !options.getPackIntakeState?.()) {
@@ -7694,8 +7697,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     iconMode = intake.kind === "icons";
     render();
   };
+  dispose.restoreIntake = (workspaceId: string) => {
+    if (iconSnapshot?.workspaceId !== workspaceId) return;
+    iconSnapshot = null;
+    resetWorkspaceEphemeralState();
+    createOpen = true;
+    selectedKind = options.getPackIntakeState?.()?.kind ?? "icons";
+    iconMode = selectedKind === "icons";
+    render();
+  };
   dispose.openWorkspace = (snapshot: PackWorkspaceSnapshotV1 |
     PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2) => {
+    if (snapshot.schemaVersion === 2 && options.isPackIntakeWorkspaceRolledBack?.(snapshot.workspaceId)) return;
     acceptedPackOpenGeneration += 1;
     acceptedPackLoadingId = null;
     acceptedPackPendingRecord = null;

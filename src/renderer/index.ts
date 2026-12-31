@@ -3563,6 +3563,8 @@ let packEditorPanel: HTMLElement | null = null;
 let packChatState: PackChatStateV1 | null = null;
 const usedPackChatA2UIActions = new Set<string>();
 let packIntakeState: PackIntakeStateV1 | null = null;
+let packIntakeWorkspaceId: string | null = null;
+const rolledBackPackIntakeWorkspaces = new Set<string>();
 let packIntakeReview: PackIntakeReviewV1 | null = null;
 let packIntakeRequestId: string | null = null;
 let packIntakeRequestActive = false;
@@ -4389,13 +4391,54 @@ function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; reques
 }
 
 window.demoCreator.referenceBrowser.onStateChangedV3(receiveM1dReferenceBrowserState);
-window.demoCreator.onPackIntakeChanged((state) => {
+window.demoCreator.onPackIntakeChanged(receivePackIntakeState);
+
+function receivePackIntakeState(state: PackIntakeStateV1, rolledBackWorkspaceId?: string): void {
+  if (rolledBackWorkspaceId) {
+    rolledBackPackIntakeWorkspaces.add(rolledBackWorkspaceId);
+    if (!packScreen) return;
+    const knownWorkspace = packIntakeWorkspaceId === rolledBackWorkspaceId ||
+      packChatWorkspaceSnapshot?.workspaceId === rolledBackWorkspaceId ||
+      packIntakeState?.intakeId === state.intakeId;
+    if (packIntakeWorkspaceId === rolledBackWorkspaceId) packIntakeWorkspaceId = null;
+    const snapshot = packChatWorkspaceSnapshot;
+    if (snapshot && snapshot.workspaceId !== rolledBackWorkspaceId ||
+        packIntakeState && packIntakeState.intakeId !== state.intakeId || !knownWorkspace) return;
+    if (snapshot?.workspaceId === rolledBackWorkspaceId) {
+      clearRolledBackPackIntakeWorkspace();
+    }
+    if (packIntakeState?.intakeId === state.intakeId && state.revision < packIntakeState.revision) return;
+    packIntakeState = state;
+    disposePackCreator?.restoreIntake(rolledBackWorkspaceId);
+    disposePackCreator?.refresh();
+    render();
+    return;
+  }
   if (!packScreen || packIntakeState?.intakeId !== state.intakeId ||
       state.revision < packIntakeState.revision) return;
   packIntakeState = state;
   disposePackCreator?.refresh();
   render();
-});
+}
+
+function clearRolledBackPackIntakeWorkspace(): void {
+  packReferenceGeneration += 1;
+  packChatWorkspaceSnapshot = null;
+  packChatState = null;
+  packChatWorkspaceId = "";
+  packChatReview = null;
+  packChatToolStatus = null;
+  packChatToolTaskId = null;
+  packSnapshot = null;
+  packOwner = null;
+  packReferences = [];
+  packChatDraftGeneration += 1;
+  if (packChatDraftSaveTimer !== null) {
+    window.clearTimeout(packChatDraftSaveTimer);
+    packChatDraftSaveTimer = null;
+  }
+  bindPackConversationWorkspace(null);
+}
 
 function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
   const previous = m1dReferenceBrowserState;
@@ -10572,21 +10615,33 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
       ? { state: completed, error: null as unknown }
       : await outcome;
     if (settled.error) throw settled.error;
-    const state = settled.state!;
     const remainingIntake = await window.demoCreator.getPackIntake();
-    const promoted = packChatWorkspaceSnapshot !== null || remainingIntake === null;
-    if (!promoted) {
-      packIntakeState = state;
-      activityOutcome = packChatActivityOutcome(review.reviewId, state.messages);
-    } else {
+    if (remainingIntake?.intakeId === review.intakeId) {
+      if (!packChatWorkspaceSnapshot || packChatWorkspaceSnapshot.workspaceId === packIntakeWorkspaceId) {
+        if (packChatWorkspaceSnapshot) clearRolledBackPackIntakeWorkspace();
+        packIntakeState = remainingIntake;
+        if (packIntakeWorkspaceId) {
+          disposePackCreator?.restoreIntake(packIntakeWorkspaceId);
+          packIntakeWorkspaceId = null;
+        }
+        activityOutcome = packChatActivityOutcome(review.reviewId, remainingIntake.messages);
+      }
+    } else if (remainingIntake) {
+      if (packIntakeState?.intakeId === remainingIntake.intakeId || !packIntakeState &&
+          !packChatWorkspaceSnapshot) packIntakeState = remainingIntake;
+    } else if (packChatWorkspaceSnapshot && (!packIntakeWorkspaceId ||
+        packIntakeWorkspaceId === packChatWorkspaceSnapshot.workspaceId)) {
       packIntakeState = null;
       packIntakeReview = null;
-      if (packChatWorkspaceSnapshot) {
-        packChatState = await window.demoCreator.loadPackChat(
-          packChatWorkspaceBinding(packChatWorkspaceSnapshot));
-        packChatWorkspaceId = packChatState.workspaceId;
-        activityOutcome = packChatActivityOutcome(review.reviewId, packChatState.messages);
-      }
+      packIntakeWorkspaceId = null;
+      packChatState = await window.demoCreator.loadPackChat(
+        packChatWorkspaceBinding(packChatWorkspaceSnapshot));
+      packChatWorkspaceId = packChatState.workspaceId;
+      activityOutcome = packChatActivityOutcome(review.reviewId, packChatState.messages);
+    } else if (!packChatWorkspaceSnapshot) {
+      packIntakeState = null;
+      packIntakeReview = null;
+      packIntakeWorkspaceId = null;
     }
   } catch (error) {
     if (!admitted && !preserveDraft && chatMessageInput.value === "") {
@@ -17948,6 +18003,7 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
   if (packIntakeState && !liveBrowserId) {
     await window.demoCreator.cancelPackIntake(packIntakeState.intakeId);
     packIntakeState = null;
+    packIntakeWorkspaceId = null;
     packIntakeReview = null;
     packIntakeRequestActive = false;
     packIntakeRequestId = null;
@@ -17984,6 +18040,7 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
   }
   packChatState = null;
   packChatWorkspaceSnapshot = null;
+  packIntakeWorkspaceId = null;
   bindPackConversationWorkspace(null);
   packChatWorkspaceId = "";
   packMentionChoices = [];
@@ -18369,6 +18426,7 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
 async function updateIconPackChat(
   snapshot: PackIconCollectionWorkspaceSnapshotV2 | null,
 ): Promise<void> {
+  if (snapshot && rolledBackPackIntakeWorkspaces.has(snapshot.workspaceId)) return;
   const generation = ++packReferenceGeneration;
   const target = snapshot ? `workspace:${snapshot.workspaceId}` : "";
   const draftBeforeLoad = chatMessageInput.value;
@@ -18387,6 +18445,7 @@ async function updateIconPackChat(
   }
   bindPackConversationWorkspace(snapshot.workspaceId);
   if (packIntakeState) {
+    if (packIntakeRequestActive) packIntakeWorkspaceId = snapshot.workspaceId;
     packIntakeState = null;
     packIntakeReview = null;
     packIntakeRequestActive = false;
@@ -18583,6 +18642,7 @@ function renderContent(): void {
         onPackIconAcceptanceProgress: (listener) =>
           window.demoCreator.onPackIconAcceptanceProgress(listener),
         getPackIntakeState: () => packIntakeState,
+        isPackIntakeWorkspaceRolledBack: (workspaceId) => rolledBackPackIntakeWorkspaces.has(workspaceId),
         getPackChatState: () => packChatState,
         isPackChatActive: () => packChatRequestActive,
         onPackChatStateChange: (state) => {

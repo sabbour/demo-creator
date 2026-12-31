@@ -376,7 +376,10 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Pro
   ): Promise<import("./pack-library-chat.js").PackLibraryChatStateV1>;
   /** `persisted` is true when the saved workspace on disk matches the snapshot revision. */
   onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1, persisted?: boolean) => void): () => void;
-  onPackIntakeChanged(listener: (state: import("./pack-intake.js").PackIntakeStateV1) => void): () => void;
+  onPackIntakeChanged(listener: (
+    state: import("./pack-intake.js").PackIntakeStateV1,
+    rolledBackWorkspaceId?: string,
+  ) => void): () => void;
   packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;
   browserAgent: BrowserAgentApi;
