@@ -175,6 +175,28 @@ unchanged inputs returns the same short reason and a next step, not a
 new capture. Follow the [retry rules](#failure-and-recovery) for transient
 errors.
 
+For [issue #135](https://github.com/sabbour/demo-creator/issues/135), apply
+the existing profile before resolving an evidence target. The Pack tool must
+not reinterpret a stale numbered ID as another control. Prefer a stable,
+unambiguous selector observed on the approved page; a numbered ID remains
+valid only for the current shared snapshot and target. The snapshot must
+identify stable selectors it actually observed so the agent can reuse them
+when the profile changes the page. Do not expose a positional selector as
+stable. A selector must match one visible control or region; ambiguity across
+readable frames, missing matches, and hidden targets stop the read. A target
+that changes while an image or paired structure is captured must not receive
+paired or state coverage. Keep successful evidence and continue independent
+work; do not repeat the same failed target without a material change.
+
+When a planned component or page pattern has no linked surface and the Pack
+has several surfaces, the agent must first use a real surface ID from the
+brief and then pass the planned ID as `targetId`. Validate a known but unlinked
+planned target against the coverage plan and do not require that target to
+resolve independently. The existing single-surface fallback stays compatible.
+Keep the tool loop guard and its limits unchanged. The capture tool also
+remembers deterministic target failures without repeating expensive work;
+changed target or page observations allow a fresh attempt.
+
 Run independent read-only captures in parallel within the existing host
 limits. Captures that change viewport, scroll, or focus, or that navigate
 or write, remain serialized on the affected tab. Honor queue limits,
@@ -356,6 +378,7 @@ pass or any quality or permission check regresses.
 | 2. Final builds wait for real coverage and reuse exact comparisons. | Leave a required example missing. Verify no compilation or consumer check and the exact next gap. Supply the example and complete the checks. Rebuild unchanged cases, then change source evidence, a dependency, and the policy in separate trials. Verify selective reruns, identical cached and fresh verdicts, and that mismatches still block completion. | Planned |
 | 3. Compact Canvas and batch writes preserve the draft. | Perform a Canvas action and read one record. Verify no unrelated state is returned, a repeated capabilities read returns no schema, and a permission or schema change refreshes it. Submit a multi-file change and count one save. Submit a stale or invalid batch and verify no files or revision change. | Planned |
 | 4. Browser reuse returns current evidence within host limits. | Read a region twice and verify it uses the numbered snapshot's IDs. Navigate or change the document and verify shared invalidation clears snapshot and capture reuse together. Change region, viewport, or sharing and verify no stale result is returned. Compare targeted styles and CSS with a fresh read. Run independent reads together and assert the host cap. Interleave a viewport change or Stop and verify stale results are discarded. | Planned |
+| 4a. Capture recovery in #135 does not repeat a failed target. | With a local browser fixture, change the viewport after observing an element and verify an old ID fails closed while an observed stable selector in its original frame succeeds. Verify that missing, hidden, multiple, cross-frame ambiguous, changed, and unapproved targets do not produce a paired capture, state coverage, or a substitute control. Count expensive work: identical failures run it once, while a changed target can proceed. Verify an unlinked planned ID with multiple surfaces is accepted only with an explicit listed surface and that successful measurements can be reused. | Planned |
 | 5. Explorer results and model defaults reduce work without moving the cost out of sight. | Exercise both driver modes with recording fixtures. Verify the summary bounds, targeted evidence lookup, and visible fallback. Set different eligible defaults and verify dispatch by role. Remove a model or revoke access and verify the existing fallback or denial, with no replay to a new endpoint. | Planned |
 | 6. Both Pack agents follow the same efficiency rules. | Run a Component fixture with a missing example, a pinned Pack, and an unpinned reference. Verify targeted reads, reuse of the pinned export, and no early final build. Inject a deterministic failure, a transient timeout, and an uncertain Browser action. Verify no repeat for the deterministic failure, one retry after a state check for the transient timeout, and re-observation without a duplicate action when the first action took effect. Run an Icon download fixture and verify no tool calls follow the host handoff. | Planned |
 | 7. Programs reduce work without hiding failures or changing permissions. | Run the off-versus-on benchmark and verify its thresholds. On create and cold resume, verify the setting and read allowlist. Force a child failure under a successful `run_program`; verify the partial result, remaining coverage gap, and separate correlated diagnostics. Compare direct and child approval, denial, and hook behavior in manual mode and Autopilot. Attempt a program write and build, exceed the child-call cap, and stop a pending program. Verify no forbidden operation, no extra call after the cap or Stop, and no raw data in logs. | Planned |

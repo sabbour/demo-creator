@@ -27,6 +27,10 @@ fields, such as `text` or `value`, at the same level. IDs are valid only against
 the current snapshot; read `browser_snapshot` again when an action reports a
 stale element. Never append locator options such as `exact=true` to `target`;
 use a stable CSS selector or an `elementId` instead.
+For evidence, prefer a stable `selector` shown in the snapshot and pass its
+`frame` when present. A render profile can invalidate a numbered ID; do not
+reuse it after a stale response. Read the current snapshot at the requested
+profile or use an observed stable selector in its frame.
 Supported legacy role selectors include
 `link[name="Resource groups"]:visible`. `:visible` filters hidden matches, and
 `name` is matched exactly. Prefer the `elementId` returned by the current

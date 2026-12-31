@@ -558,6 +558,12 @@ class BrowserElementSnapshotStaleError extends Error {
   }
 }
 
+function stableCaptureSelector(selector: string): boolean {
+  return /^#[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(selector) &&
+    !/(?:account|resource|tenant|subscription|directory|user|email|token|secret|password|credential|session|url|guid|uuid|https?|[0-9]{6,})/iu.test(selector) &&
+    !scrubSnapshotText(selector).replaced;
+}
+
 const hiddenViewportMessage = "The shared browser is hidden, so it cannot draw a viewport image. " +
   "Use browser_snapshot to read the page instead.";
 const settledQuietPeriodMs = 1500;
@@ -578,6 +584,7 @@ export interface BrowserElementObservation {
   checked?: boolean;
   expanded?: boolean;
   frame?: string;
+  selector?: string;
 }
 
 export interface BrowserElementSnapshot {
@@ -1706,6 +1713,7 @@ export class BrowserAgentControl {
           text: string;
           targetType: "click" | "text" | "select" | "option";
           selector: string;
+          stableSelector?: string;
           fingerprint: string;
           optionValue?: string;
           selectIndex?: number;
@@ -1794,6 +1802,11 @@ export class BrowserAgentControl {
             text: text.replace(/\s+/gu, " ").trim().slice(0, 160),
             targetType,
             selector,
+            ...(element.id && !/[@\\]/u.test(element.id) ? (() => {
+              const stable = `#${CSS.escape(element.id)}`;
+              try { return document.querySelectorAll(stable).length === 1 ? { stableSelector: stable } : {}; }
+              catch { return {}; }
+            })() : {}),
             ...(selected ? { selected } : {}),
             ...(currentState ? { current: currentState } : {}),
             ...(pressed ? { pressed } : {}),
@@ -1917,6 +1930,7 @@ export class BrowserAgentControl {
           elementKey: createHash("sha256").update(`${row.frame}\u001f${row.selector}`)
             .digest("hex").slice(0, 16),
           ...(row.frame !== "main" ? { frame: row.frame } : {}),
+          ...(row.stableSelector && stableCaptureSelector(row.stableSelector) ? { selector: row.stableSelector } : {}),
           ...(row.optionValue !== undefined ? { optionValue: row.optionValue } : {}),
           ...(selectId ? { selectId } : {}),
           ...(row.selected ? { selected: true } : {}),
@@ -8467,6 +8481,9 @@ export class BrowserAgentControl {
             revision: resolved.snapshot.revision,
           },
           selector: resolved.selector,
+          frame: target.frame ?? (target.elementId
+            ? this.browserElementSnapshots.get(page)?.frameById.get(target.elementId)
+            : undefined),
           viewport: resolved.viewport,
           scopeKey: resolved.scopeKey,
         };
@@ -9551,6 +9568,7 @@ export class BrowserAgentControl {
   async captureElementBox(
     selector?: string,
     elementId?: string,
+    frame?: string,
   ): Promise<{ x: number; y: number; width: number; height: number }> {
     const owner = this.options.getOwnerToken?.() ?? null;
     if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
@@ -9571,6 +9589,7 @@ export class BrowserAgentControl {
         );
     } else {
       const scope = await resolveCaptureScope(page, requireText(selector, "selector"), {
+        ...(frame ? { frame } : {}),
         isFrameAllowed: (frameOrigin, topOrigin) =>
           this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
       });
@@ -9579,8 +9598,38 @@ export class BrowserAgentControl {
     const count = await locator.count();
     if (count !== 1) throw new Error(`The selector matches ${count} elements. Use a selector for exactly one element.`);
     const box = await locator.boundingBox({ timeout: actionTimeoutMs });
-    if (!box || box.width < 1 || box.height < 1) throw new Error("The element is not visible.");
+    if (!box || box.width < 1 || box.height < 1 ||
+        (typeof locator.isVisible === "function" && !await locator.isVisible())) {
+      throw new Error("The element is not visible. Choose one visible region from browser_snapshot.");
+    }
     return box;
+  }
+
+  async captureTargetState(target: { selector?: string; elementId?: string; frame?: string }): Promise<string> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack" || !this.browser || !this.browserId) return "";
+    const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId ?? undefined);
+    const cached = this.browserElementSnapshots.get(page);
+    const key = [owner.id, owner.generation, this.browserId, this.tabId(page), address,
+      this.browserElementSnapshotRevisions.get(page) ?? 0, cached?.snapshot.documentKey];
+    if (target.elementId) {
+      return JSON.stringify([...key, cached?.snapshot.revision, cached?.snapshot.documentKey,
+        cached?.fingerprintById.get(target.elementId), cached?.frameById.get(target.elementId)]);
+    }
+    if (!target.selector) return JSON.stringify(key);
+    try {
+      const scope = await resolveCaptureScope(page, target.selector, {
+        ...(target.frame ? { frame: target.frame } : {}),
+        isFrameAllowed: (frameOrigin, topOrigin) =>
+          this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
+      });
+      const count = await scope.locator.count();
+      return JSON.stringify([...key, scope.info?.id ?? "main", count,
+        count === 1 && typeof scope.locator.isVisible === "function" ? await scope.locator.isVisible() : null,
+        count === 1 && typeof scope.locator.boundingBox === "function" ? await scope.locator.boundingBox() : null]);
+    } catch (error) {
+      return JSON.stringify([...key, error instanceof Error ? error.message : String(error)]);
+    }
   }
 
   async readSiteBuildId(): Promise<string | null> {
@@ -9613,7 +9662,7 @@ export class BrowserAgentControl {
   }
 
   async capturePairedComponentStructure<T>(
-    target: { selector?: string; elementId?: string },
+    target: { selector?: string; elementId?: string; frame?: string },
     operation: () => Promise<T>,
     readTimeoutMs?: number,
   ): Promise<{
@@ -9631,6 +9680,7 @@ export class BrowserAgentControl {
       target,
       ...(readTimeoutMs === undefined ? {} : { readTimeoutMs }),
       frameOptions: {
+        ...(target.frame ? { frame: target.frame } : {}),
         isFrameAllowed: (frameOrigin, topOrigin) =>
           this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
       },
@@ -9649,6 +9699,9 @@ export class BrowserAgentControl {
             revision: resolved.snapshot.revision,
           },
           selector: resolved.selector,
+          frame: observedTarget.frame ?? (observedTarget.elementId
+            ? this.browserElementSnapshots.get(activePage)?.frameById.get(observedTarget.elementId)
+            : undefined),
           viewport: resolved.viewport,
           scopeKey: resolved.scopeKey,
         };
@@ -9668,6 +9721,7 @@ export class BrowserAgentControl {
     operation: () => Promise<T>,
     options?: {
       actionSelector?: string | undefined;
+      frame?: string | undefined;
       mode?: "interactive" | "autopilot" | "plan" | undefined;
       signal?: AbortSignal | undefined;
       onManualOpenRequested?: (() => Promise<void> | void) | undefined;
@@ -9704,6 +9758,7 @@ export class BrowserAgentControl {
       state,
       options?.actionSelector ? requireText(options.actionSelector, "actionSelector") : undefined,
       {
+        ...(options?.frame ? { frame: options.frame } : {}),
         isFrameAllowed: (frameOrigin, topOrigin) =>
           this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
       },
@@ -9720,6 +9775,7 @@ export class BrowserAgentControl {
   async observeComponentOpenState(
     selector: string,
     actionSelector?: string,
+    frame?: string,
   ): Promise<{ observedOpen: boolean; signal: string | null }> {
     const owner = this.options.getOwnerToken?.() ?? null;
     if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
@@ -9734,6 +9790,7 @@ export class BrowserAgentControl {
       requireText(selector, "selector"),
       actionSelector ? requireText(actionSelector, "actionSelector") : undefined,
       {
+        ...(frame ? { frame } : {}),
         isFrameAllowed: (frameOrigin, topOrigin) =>
           this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
       },

@@ -89,6 +89,7 @@ test("paired component capture keeps its image but reports stale, failed, and tr
     });
     assert.equal(stale.capture.bytes, "image-stale");
     assert.equal(stale.structure.status, "gap");
+    assert.equal(stale.structure.targetChanged, true);
     assert.match(stale.structure.gap ?? "", /changed/u);
 
     const truncated = await capturePairedComponentSnapshot({
@@ -97,6 +98,7 @@ test("paired component capture keeps its image but reports stale, failed, and tr
       observe: observe(() => 2),
       capture: async () => ({ bytes: "image-truncated" }),
     });
+
     assert.equal(truncated.structure.status, "gap");
     assert.equal(truncated.structure.data?.truncated, true);
     assert.match(truncated.structure.gap ?? "", /limit/u);
@@ -129,6 +131,42 @@ test("paired component capture keeps its image but reports stale, failed, and tr
   } finally {
     await browser.close();
   }
+});
+
+test("identical failing measurements do not repeat expensive work; changed observations and targets proceed", async () => {
+  const page = {} as import("playwright-core").Page;
+  let revision = 1;
+  let calls = 0;
+  let missing = true;
+  const observe = async () => ({
+    snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision },
+    selector: "#region", viewport: { width: 800, height: 600, scale: 1 }, scopeKey: "pack:test",
+  });
+  const read = (selector = "#region") => captureReusedComponentRead({
+    page, readType: "snapshot", target: { selector }, options: {}, observe, compact: (value) => value,
+    capture: async () => {
+      calls++;
+      if (missing) throw new Error("The component selector must match exactly one visible region (matched 0 elements).");
+      return JSON.stringify({ measured: true });
+    },
+  });
+  await assert.rejects(read(), /matched 0/u);
+  await assert.rejects(read(), /matched 0/u);
+  assert.equal(calls, 1);
+  missing = false;
+  revision++;
+  assert.equal(JSON.parse(await read()).measured, true);
+  assert.equal(calls, 2);
+  assert.equal(JSON.parse(await read("#another")).measured, true);
+  assert.equal(calls, 3);
+});
+
+test("a single hidden selector is not measured", async () => {
+  await fixture(async (page) => {
+    await page.setContent(`<section id="hidden" style="visibility:hidden">Hidden</section>`);
+    await assert.rejects(captureComponentStyles(page, "#hidden"), /hidden element/u);
+    await assert.rejects(captureComponentSnapshot(page, "#hidden"), /hidden element/u);
+  });
 });
 
 test("paired component capture stores complete structure above the agent output limit", async () => {

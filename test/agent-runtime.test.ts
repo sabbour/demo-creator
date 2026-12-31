@@ -47,6 +47,7 @@ test("Pack efficiency prompts require compact reuse and bounded retries", async 
     readFile(path.join(runtime, "tasks", "director-coordinate.md"), "utf8"),
     readFile(path.join(runtime, "skills", "pack-shared-browser", "SKILL.md"), "utf8"),
     readFile(path.join(runtime, "skills", "pack-canvas-protocol", "SKILL.md"), "utf8"),
+    readFile(path.join(runtime, "skills", "pack-component-extract", "SKILL.md"), "utf8"),
   ]);
   const prompt = files.join("\n");
   assert.match(prompt, /browser_explore/u);
@@ -59,6 +60,23 @@ test("Pack efficiency prompts require compact reuse and bounded retries", async 
   assert.match(prompt, /In\s+Autopilot, do not ask: set `choice` to null and continue/u);
   assert.doesNotMatch(prompt, /request the next gap|Request the next\s+missing/u);
   assert.doesNotMatch(prompt, /Fluent UI|Material UI|Chakra UI/u);
+});
+
+test("Component capture prompts describe the bounded whole-page fallback consistently", async () => {
+  const runtime = resolveAgentRuntimeDirectory();
+  const task = await readFile(path.join(runtime, "tasks", "pack-component-chat.md"), "utf8");
+  const skill = await readFile(path.join(runtime, "skills", "pack-component-extract", "SKILL.md"), "utf8");
+  for (const text of [task, skill]) {
+    assert.match(text, /bounded read of page structure and styles/u);
+    assert.match(text, /smaller region/u);
+    assert.doesNotMatch(text, /reports that the structure is missing|image with an explicit structure gap/u);
+  }
+  assert.equal((task.match(/complete same-state measurement/gu) ?? []).length, 1);
+  assert.equal((task.match(/invent a\s+CSS selector from page text/gu) ?? []).length, 1);
+  assert.match(task, /real surface ID from the brief as `surfaceId`/u);
+  assert.match(task, /planned page\s+pattern or component ID as `targetId`/u);
+  assert.match(task, /An unlinked target needs an explicit real surface when several surfaces\s+exist/u);
+  assert.doesNotMatch(task, /pass\s+its exact ID as `surfaceId`/u);
 });
 
 class InspectableClient implements DraftClient {
