@@ -539,6 +539,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   }
   const plan = snapshot.coveragePlan;
   const output = snapshot.candidate?.output;
+  const components = new Map((output?.components ?? []).map((item) => [item.componentId, item]));
   const profiles = output?.compatibility.renderProfiles ?? [];
   const file = (path: string) => readJson(output?.files.find((item) => item.path === path)?.content);
   const patterns = packPatternsSchemaV1.safeParse(file("design/patterns.json")).data?.patterns ?? [];
@@ -726,7 +727,6 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     blockers.push("Add at least one measured design value linked to reviewed evidence.");
   }
 
-  const components = new Map((output?.components ?? []).map((item) => [item.componentId, item]));
   const buildingBlockEntries = new Map(
     (plan?.buildingBlocks ?? []).map((entry) => [entry.blockId, entry]),
   );
