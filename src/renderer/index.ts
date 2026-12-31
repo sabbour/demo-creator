@@ -3089,7 +3089,7 @@ const customModelsPane = customModelSettings({
       updateM1dReferenceBrowserPanel();
       if (packScreen) renderChatPanel();
       return {
-        keySaved: decisionConnectionReady,
+        keySaved: status.keyStatus.configured,
         ...(status.connection?.configRevision
           ? { configRevision: status.connection.configRevision }
           : {}),
@@ -17113,6 +17113,7 @@ function openSettings(
   renderSettingsProjectList();
   if (!settingsDialog.open) {
     settingsDialog.showModal();
+    void customModelsPane.refresh().catch((error) => setNotice(rendererErrorText(error), true));
   }
   if (projectFilePath) {
     void selectProjectSettings(projectFilePath);

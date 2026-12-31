@@ -327,6 +327,17 @@ agents share a compact Browser snapshot to reduce repeated reads.
   the next run. If the active binding is edited or removed, cancel its
   pending work and approval prompt. Discard its result and return control to
   the main model. Recheck the binding before sending Browser input.
+
+  In **Foundry Decision-1** Settings, **Save connection** and **Test
+  connection** keep the entered endpoint and deployment through a redraw,
+  a failed request, and an immediate switch between actions. If either field
+  is blank or contains only whitespace, show an error beside that field and
+  do not send the action. A successful Save clears only the key input; Test
+  keeps a draft key for later Save. A saved key is reported separately from
+  tested readiness: a saved connection before its first passing test shows a saved key and
+  does not enable the browser driver. Closing Settings discards unsaved
+  drafts; reopening it restores the saved endpoint and deployment and the
+  saved-key status, without displaying the key.
 - **CHAT-108 — Explore and check Pack pages.** Give Pack agents a goal-based
   Browser tool, proposed name `browser_explore`. On a tab already authorized
   for the run, the selected Decision model uses the numbered snapshot to
@@ -5866,6 +5877,7 @@ Failure and recovery checks remain Planned.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Settings edits and switches preserve other connections (CHAT-103, CHAT-105, CHAT-107). | Add multiple models across two endpoints. Use distinct Chat and Browser decision credentials for one URL. Switch providers in both roles, rename a connection, cancel an edit, restart, and then remove one connection. Observe that surviving choices and credentials stay with their original roles. Compare narrow and wide layouts; use the keyboard to open and close the form and read errors at the affected fields. The picker contains the hosted and compatible options, with no Foundry Local entry. | Planned |
+| Foundry Decision-1 Settings preserves inputs and separates a saved key from tested readiness (CHAT-107). | Use real Fluent inputs and a fake store. Save with populated fields, wait for a delayed save, and immediately Test without retyping the key. Close and reopen Settings. Submit each action with either or both required fields blank or whitespace-only; expect field errors and no request. Fail Save and Test separately and check that all drafts remain. A saved key is shown as saved before the first passing test, and the browser driver remains unavailable until Test passes. | Planned |
 | Test and dispatch use secrets for the full binding (CHAT-103, CHAT-104, CHAT-107). | Use distinct keys and header values for both roles. Change the host, base path, provider type, authentication, API format, and effective route separately in drafts for the same endpoint ID. With **Keep** selected, expect a prompt to replace or clear the affected secrets and no request with saved values. Test with replacements, then save and dispatch. The recording endpoint receives the values for the new binding. Exercise **Keep**, **Replace**, and **Clear** independently for keys and headers. Chat and Canvas show connection status without secret values; model context, settings metadata, renderer replies, and diagnostics contain no secrets. | Planned |
 | Invalid input and storage failures leave settings safe (CHAT-103, CHAT-104, CHAT-106). | Submit malformed or oversized headers, case variants of a duplicate, and overrides for `Host`, `Authorization`, `Content-Length`, and `Cookie`. Observe a field error and no request or save. Make protected storage unreadable or unwritable. An authenticated binding does not dispatch without its credentials, and failure to save or remove keeps the previous connection and selection. | Planned |
 | Test uses the selected protocol and recognizes completed replies (CHAT-104, CHAT-107). | For each OpenAI-compatible route and role, send synthetic input to a recording endpoint with no key and no custom headers. Inspect the route, model, request format, and absence of work data and credentials. Return a valid completed response, arbitrary JSON, an incomplete reply, and an oversized body. Expect success for the completed response and actionable errors for failures. Exercise unknown deployments, bad credentials, unavailable sign-in, rate limits, timeouts, redirects, and forbidden destinations. Deliver an old success after a model, wire format, or credential edit and after closing the editor; neither marks the new binding ready. | Planned |
