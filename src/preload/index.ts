@@ -493,6 +493,7 @@ const api: DesktopApi = {
   generateDemoVideoSpeech: (id) => ipcRenderer.invoke(demoVideoChannels.speech, id),
   selectDemoVideo: (selection) => ipcRenderer.invoke(demoVideoChannels.select, selection),
   captureDemoVideoFrame: (request) => ipcRenderer.invoke(demoVideoChannels.frame, request),
+  markDemoVideoCue: (request) => ipcRenderer.invoke(demoVideoChannels.cue, request),
   stageDemoVideo: (request) => ipcRenderer.invoke(demoVideoChannels.stage, request),
   finishDemoVideo: (id) => ipcRenderer.invoke(demoVideoChannels.finish, id),
   cancelDemoVideo: (id) => ipcRenderer.invoke(demoVideoChannels.cancel, id),

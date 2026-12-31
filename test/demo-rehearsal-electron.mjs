@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
 import { _electron as electron } from "playwright-core";
@@ -144,6 +145,33 @@ try {
   }
   await page.locator("#demo-rehearse").waitFor();
   await page.waitForFunction(() => !document.querySelector("#demo-rehearse")?.disabled);
+  if (process.env.DEMO_VIDEO_PACKAGED_PROOF) {
+    const output = process.env.DEMO_VIDEO_PACKAGED_PROOF;
+    await mkdir(path.dirname(output), { recursive: true });
+    await rm(output, { force: true });
+    const executable = process.env.DEMO_VIDEO_FFMPEG ?? "C:\\Users\\asabbour\\AppData\\Local\\Microsoft\\WinGet\\Links\\ffmpeg.exe";
+    await page.evaluate(async (file) => {
+      const status = await window.demoCreator.selectVideoTools(file);
+      if (status.state !== "ready") throw new Error(status.reason);
+    }, executable);
+    await app.evaluate(({ dialog }, destination) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: destination });
+    }, output);
+    await page.locator("#demo-export-video").click();
+    await page.locator(".demo-video-panel").getByRole("button", { name: "Save MP4" }).click();
+    await page.waitForFunction(() => document.querySelector(".demo-video-status")?.textContent?.startsWith("Saved:"), undefined, { timeout: 120_000 });
+    const probe = spawnSync(path.join(path.dirname(executable), "ffprobe.exe"), ["-v", "error", "-show_streams", "-show_format", "-of", "json", output], { encoding: "utf8" });
+    assert.equal(probe.status, 0, probe.stderr);
+    const metadata = JSON.parse(probe.stdout);
+    assert.equal(metadata.streams.length, 1);
+    assert.equal(metadata.streams[0].codec_name, "h264");
+    assert.equal(metadata.streams[0].width, 1280);
+    assert.equal(metadata.streams[0].height, 720);
+    assert.ok(Number(metadata.streams[0].nb_frames) > 30);
+    const decoded = spawnSync(executable, ["-v", "error", "-xerror", "-i", output, "-f", "null", "-"]);
+    assert.equal(decoded.status, 0, decoded.stderr.toString());
+    console.log(`Packaged MP4 proof: ${output}`);
+  }
   await page.locator("#demo-rehearse").click();
   try {
     await page.waitForFunction(() => document.querySelector(".demo-rehearsal-status")?.textContent?.includes("Ready"), { timeout: 15_000 });

@@ -69,9 +69,10 @@ export async function videoPreflight(edition: Edition, manifest: DemoManifest, f
 export async function captureVideoFrames(options: {
   edition: Edition; manifest: DemoManifest; job: DemoVideoJob; choices: VideoChoices;
   stage: VideoStage; capture(frame: number): Promise<void>; progress(state: DemoVideoProgress): void;
+  cue?(cueId: string, frame: number): Promise<void>;
   signal: AbortSignal;
 }): Promise<{ frames: number; actions: { cueId: string; actionId: string; start: number; end: number }[] }> {
-  const { edition, manifest, job, choices, stage, capture, progress, signal } = options;
+  const { edition, manifest, job, choices, stage, capture, progress, signal, cue: markCue } = options;
   const steps = rehearsalSteps(edition, manifest);
   let frame = 0;
   const actions: { cueId: string; actionId: string; start: number; end: number }[] = [];
@@ -101,7 +102,7 @@ export async function captureVideoFrames(options: {
     if (failure) throw new Error(`Action ${step.actionIndex + 1} in cue ${step.cueIndex + 1}: ${failure instanceof Error ? failure.message : String(failure)}`);
     if (!result?.settled || (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) ||
       (!interaction.destinationScreenId && result.activeScreenId !== step.cue.prototypeScreenId)) {
-      throw new Error(`Action ${step.actionIndex + 1} in cue ${step.cueIndex + 1}: the stage did not settle on the expected screen.`);
+      throw new Error(`Action ${step.actionIndex + 1} in cue ${step.cueIndex + 1}: the stage did not settle on the expected screen (${JSON.stringify(result)}).`);
     }
     actions.push({ cueId: step.cue.id, actionId: step.action.id, start, end: frame });
   };
@@ -110,11 +111,14 @@ export async function captureVideoFrames(options: {
   await wait(30);
   for (const [cueIndex, cue] of edition.story.cues.entries()) {
     progress({ phase: "capture", cue: cueIndex + 1 });
+    await markCue?.(cue.id, frame);
     const clip = job.clips?.find((item) => item.cueId === cue.id);
     if (job.mode === "narration" && !clip) throw new Error(`Cue ${cueIndex + 1} has no audio.`);
     const cueStart = frame;
     const cueSteps = steps.filter((step) => step.cue.id === cue.id);
-    for (const step of cueSteps) {
+    for (const [actionIndex, action] of cue.actions.entries()) {
+      if (action.kind === "hold") { if (!clip) await wait(30); continue; }
+      const step = cueSteps.find((item) => item.action.id === action.id)!;
       if (clip) {
         const selected = choices.find((choice) => choice.cueId === cue.id && choice.actionId === step.action.id);
         const word = selected ? clip.words[selected.wordIndex] : undefined;
@@ -126,15 +130,15 @@ export async function captureVideoFrames(options: {
         }
 
         await wait(target - (frame - cueStart));
-      } else if (step.actionIndex > 0 && cue.actions[step.actionIndex - 1]?.kind === "hold") await wait(30);
-      progress({ phase: "capture", cue: cueIndex + 1, action: step.actionIndex + 1, frame });
+      }
+      progress({ phase: "capture", cue: cueIndex + 1, action: actionIndex + 1, frame });
       await dispatch(step);
       if (!clip) await wait(30);
     }
     if (clip) {
       const length = Math.ceil(clip.durationMs / demoVideoFrameMs);
       if (frame - cueStart < length) await wait(length - (frame - cueStart));
-    } else if (!cueSteps.length) await wait(30);
+    } else if (!cue.actions.length) await wait(30);
   }
   return { frames: frame, actions };
 }

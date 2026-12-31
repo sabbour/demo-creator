@@ -25409,6 +25409,11 @@ async function openDemoVideo(edition: Edition): Promise<void> {
       begin.hidden = true;
       if (job.mode === "narration") {
         status.textContent = `Azure Speech will receive this Story narration and may charge for synthesis. Resource: ${job.speech?.resourceId}. Voice: ${job.speech?.voice}. Region: ${job.speech?.region}.`;
+        for (const [index, cue] of job.cues.entries()) {
+          const group = document.createElement("fieldset");
+          group.append(textElement("legend", `Cue ${index + 1}`), textElement("p", cue.narration));
+          choices.append(group);
+        }
         generate.hidden = false;
       } else await run();
     } catch (error) { status.textContent = rendererErrorText(error); } finally { setBusy(false); }
@@ -25432,6 +25437,7 @@ async function openDemoVideo(edition: Edition): Promise<void> {
       const stage = demoVideoStage(window.demoCreator, job.jobId);
       const result = await captureVideoFrames({ edition, manifest, job, choices: selected, stage,
         capture: (frame) => window.demoCreator.captureDemoVideoFrame({ jobId: job!.jobId, frame }),
+        cue: (cueId, frame) => window.demoCreator.markDemoVideoCue({ jobId: job!.jobId, cueId, frame }),
         progress: (state) => { status.textContent = state.action ? `Cue ${state.cue} · Action ${state.action}` : `Cue ${state.cue ?? 1} · Capturing`; },
         signal: controller.signal });
       status.textContent = `Checking ${result.frames} frames…`;

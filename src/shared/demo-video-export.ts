@@ -3,7 +3,7 @@ import { prototypeStageDispatchSchemaV1 } from "./prototype-stage.js";
 
 export const demoVideoChannels = {
   start: "demo-video:start", speech: "demo-video:speech", select: "demo-video:select",
-  frame: "demo-video:frame", cancel: "demo-video:cancel", stage: "demo-video:stage", finish: "demo-video:finish",
+  frame: "demo-video:frame", cancel: "demo-video:cancel", stage: "demo-video:stage", finish: "demo-video:finish", cue: "demo-video:cue",
 } as const;
 
 const id = z.string().min(1).max(128);
@@ -17,6 +17,7 @@ export const demoVideoSelectionSchema = z.strictObject({
 export type DemoVideoSelection = z.infer<typeof demoVideoSelectionSchema>;
 export const demoVideoFrameSchema = z.strictObject({ jobId: id, frame: z.number().int().nonnegative() });
 export type DemoVideoFrame = z.infer<typeof demoVideoFrameSchema>;
+export const demoVideoCueSchema = z.strictObject({ jobId: id, cueId: id, frame: z.number().int().nonnegative() });
 export const demoVideoStageSchema = z.strictObject({ jobId: id, operation: z.enum(["ready", "dispatch", "clock"]),
   frame: z.number().int().nonnegative().optional(), action: prototypeStageDispatchSchemaV1.optional() });
 export type DemoVideoStage = z.infer<typeof demoVideoStageSchema>;
@@ -36,6 +37,7 @@ export interface DemoVideoApi {
   generateDemoVideoSpeech(jobId: string): Promise<DemoVideoClip[]>;
   selectDemoVideo(selection: DemoVideoSelection): Promise<void>;
   captureDemoVideoFrame(request: DemoVideoFrame): Promise<void>;
+  markDemoVideoCue(request: z.infer<typeof demoVideoCueSchema>): Promise<void>;
   finishDemoVideo(jobId: string): Promise<string>;
   stageDemoVideo(request: DemoVideoStage): Promise<import("./prototype-stage.js").PrototypeStageSnapshotV1 | undefined>;
   cancelDemoVideo(jobId: string): Promise<void>;
