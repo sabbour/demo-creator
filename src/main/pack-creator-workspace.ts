@@ -322,6 +322,7 @@ import {
   type TextRun,
   decodeRgbaPng,
   encodeRgbaPng,
+  pairedComponentStructureDataGap,
   type ComponentScreenshotComparison,
   type PairedComponentStructure,
 } from "./component-capture-tools.js";
@@ -5711,7 +5712,9 @@ export class PackCreatorWorkspaceService {
             const paired = structure as PairedComponentStructure | null;
             const { evidence, hasPairedPayloads } = this.synthesizeDraftEvidence(window, capture, masking, geometry, paired, identityRead);
             const captureGap = [
-              paired?.gap ?? (paired && !hasPairedPayloads ? pairedCaptureSizeGap : null),
+              paired?.gap ?? (paired && !hasPairedPayloads
+                ? pairedComponentStructureDataGap(paired.data) ?? pairedCaptureSizeGap
+                : null),
               capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity &&
                 !sanitizeSiteBuildId(paired?.siteBuildId) ? captureBuildGap(identityRead) : null,
             ].filter(Boolean).join(" ");
@@ -6557,6 +6560,7 @@ export class PackCreatorWorkspaceService {
     stylesBytes: Uint8Array;
   } | null {
     if (!structure || structure.status !== "paired" || !structure.data) return null;
+    if (pairedComponentStructureDataGap(structure.data)) return null;
     const domPayload = {
       schemaVersion: 1,
       selector: structure.data.selector ?? null,
@@ -11449,7 +11453,9 @@ export class PackCreatorWorkspaceService {
           ? captureRead(null)
           : undefined;
       const captureGap = [
-        structure?.gap ?? (structure && !pairedPayloads ? pairedCaptureSizeGap : null),
+        structure?.gap ?? (structure && !pairedPayloads
+          ? pairedComponentStructureDataGap(structure.data) ?? pairedCaptureSizeGap
+          : null),
         !options?.runOwnedWrite && captured.origin.kind === "public-web" && !siteBuildId &&
           this.options.bindCaptureResponseIdentity ? captureBuildGap(identityRead) : null,
       ].filter(Boolean).join(" ");

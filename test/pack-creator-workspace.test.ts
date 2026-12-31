@@ -14243,7 +14243,7 @@ test("real Pack Chat capture handler persists exact second-tab evidence and dist
 test("pack_capture_evidence saves a redacted capture group with site build ID and requires group text review", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   const secretValue = "TopSecret-Value-9988";
-  let pairedMode: "paired" | "truncated" | "changed" = "paired";
+  let pairedMode: "paired" | "truncated" | "changed" | "empty" = "paired";
   const harness = createHarness(
     async () => null,
     true,
@@ -14265,6 +14265,15 @@ test("pack_capture_evidence saves a redacted capture group with site build ID an
       }
       if (pairedMode === "changed") {
         return { capture, structure: { status: "gap", gap: "Observation changed." } };
+      }
+      if (pairedMode === "empty") {
+        return {
+          capture,
+          structure: {
+            status: "paired",
+            data: { nodes: [], styles: [] },
+          },
+        };
       }
       return {
         capture,
@@ -14396,6 +14405,15 @@ test("pack_capture_evidence saves a redacted capture group with site build ID an
     serviceWithPaired.listEvidence(harness.window).filter((item) => item.receipt.groupId === truncSaved.receipt.evidenceId).length,
     0,
   );
+
+  pairedMode = "empty";
+  const emptyPreview = await serviceWithPaired.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(serviceWithPaired.currentSnapshot(harness.window)!, browserId, referenceId),
+  );
+  assert.equal(emptyPreview.domPreview, undefined);
+  assert.equal(emptyPreview.stylesPreview, undefined);
+  assert.match(emptyPreview.captureGroupGap ?? "", /could not read the selected element/u);
 });
 
 test("full-page pack_capture_evidence pairs the viewport and reports missing build evidence", async () => {

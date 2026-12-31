@@ -684,6 +684,14 @@ reader for bounded page regions. If a read is truncated or the observation
 changes between reads, show the affected region, state, and profile as an
 evidence gap. Do not save a passing group from that attempt.
 
+Count depth from the selected region: the selected region is depth zero, and
+its descendants use the existing depth limit. A node's parent index points
+to its nearest retained ancestor, never to a filtered node, itself, or a
+later node. A paired capture must retain the selected root and provide a
+nonempty computed style for every retained node. Empty or unusable structure
+or styles are a capture gap: keep the screenshot for review and tell the
+author to select a visible region with content and capture it again.
+
 The author reviews the three representations together. Show the captured page
 text and element and style-set counts with the masked screenshot. Raw DOM and
 style data stay local and are not shown. Approving the screenshot alone
@@ -3542,7 +3550,7 @@ late result after Stop, owner replacement, or window close.
 | --- | --- | --- |
 | Both entry points prepare the same saved candidate. | Start with a successful build, complete coverage, and no smoke result. In both entry points, verify validation and save before smoke. Leave evidence or isolation blocked and verify smoke runs on the buildable saved package without a library write. Pass all six checks but supply no passing smoke result for the saved package; verify no write. With both requirements met, verify the binding and hash recheck, one library write, and the Autopilot message “Autopilot accepted and saved version N to the Pack library.” | Planned |
 | Validation preserves current fidelity and is safe to retry. | Validate with passing component and pattern comparisons. Check that matching reports, artifacts, and cases survive. Retry with unchanged inputs and check the package bytes, hash, and revision. Change a case input and verify that the affected comparison must run again. | Planned |
-| Capture groups require one complete, reviewed observation. | Capture an element and use full-page and manual capture for bounded regions. Check the three receipt IDs, hashes, and shared observation fields. Change the page during the read, truncate a read, and leave one text payload unreviewed. Verify that none of those attempts yields a passing group. | Planned |
+| Capture groups require one complete, reviewed observation. | Capture an element and use full-page and manual capture for bounded regions. Check the three receipt IDs, hashes, and shared observation fields. Change the page during the read, truncate a read, and leave one text payload unreviewed. Verify that none of those attempts yields a passing group. Select a leaf with more than seven external ancestors; check its style, a root with filtered descendants, and empty or unusable evidence. Verify saved parent indexes and screenshot-only recovery. | Planned |
 | Selected groups share one build identity. | Use a stable site build ID across two pages. Change the ID between captures and verify a gap. Remove the ID and verify the **Fingerprint** label. Keep the HTML and URLs unchanged but change the script bytes between captures in one session, then repeat with stylesheet bytes. Verify a gap in both cases. Mix sessions and verify a gap. With neither identity, verify **Build not recorded**. | Planned |
 | Pack capture preserves redirect evidence and precise gaps. | In the packaged Windows app and its embedded WebView2 browser, share a local page, navigate from another page through a 302 redirect to a 200 document with a script and stylesheet, and capture through the app. Verify the saved group contains the final 200 document hash and each applicable resource hash, matching distinct fixture response bodies, without a site build ID. Repeat with an already-loaded page, a changed route, a different owner or tab, and missing response bodies. Verify each returns a concrete safe reason and that a large capture result keeps valid JSON with the gap and next action before structure. | Planned |
 | A capture session persists and a new capture invalidates its frozen results. | Capture in a draft with no site build ID. Restart the app and verify the session and inventory persist. Freeze through validation and save a passing smoke result. Restart and verify the freeze persists. Add a capture with the same response bytes. Verify the app asks for validation again, the old fingerprint and its validation and smoke results cannot be reused, and a new validation and smoke run are required before acceptance. | Planned |
