@@ -1393,6 +1393,16 @@ function listedCoverageActions(snapshot: PackWorkspaceSnapshotV1, gaps: readonly
   return actions.length ? ` Next actions: ${actions.slice(0, 3).join(" ")}` : "";
 }
 
+function samePackDependencyPin(
+  left: PackCandidateOutputV1["dependencies"][number] | undefined,
+  right: PackCandidateOutputV1["dependencies"][number] | undefined,
+): boolean {
+  return left?.packId === right?.packId &&
+    left?.version === right?.version &&
+    left?.contentHash === right?.contentHash &&
+    (left?.kind ?? "icons") === (right?.kind ?? "icons");
+}
+
 /**
  * Autopilot accepts a pinned dependency edit and a capture setup without the author. A capture
  * setup only records which page state to capture; the capture itself still follows site access.
@@ -3145,7 +3155,8 @@ export class PackCreatorWorkspaceService {
         window, binding, active.review.modelId,
         active.review.message, active.controller.signal, active.mode);
       const proposed = [...continued.changeSets].reverse()
-        .find((item) => item.status === "proposed" && "candidate" in item);
+        .find((item) => item.status === "proposed" && "candidate" in item &&
+          !(active.mode === "interactive" && item.packReferences?.length));
       if (proposed) {
         await this.acceptPackChatChangeSetCore(window, {
           binding: this.bindingForPackChatWorkspace(
@@ -4441,9 +4452,10 @@ export class PackCreatorWorkspaceService {
             mode: active.mode,
             packReferences: nextReferences,
           };
-          if (!active.dependencyBaseline) {
+          if (active.dependencyBaseline === undefined) {
             active.dependencyBaseline = snapshot.candidate!.output.dependencies;
           }
+          changeSet.dependencyBaseline = active.dependencyBaseline;
           await this.mutatePackChat(window, snapshot.workspaceId, (state) => {
             this.assertPackChatWorkspaceCurrent(window, {
               kind: "component",
@@ -9493,7 +9505,7 @@ export class PackCreatorWorkspaceService {
     if (this.acceptingPackChatChangeSets.has(window)) {
       throw new Error("Wait for the current Pack Chat approval to finish.");
     }
-    const operation = this.acceptPackChatChangeSetCore(window, requestValue);
+    const operation = this.acceptPackChatChangeSetCore(window, requestValue, undefined, undefined, true);
     this.acceptingPackChatChangeSets.set(window, operation);
     try {
       return await operation;
@@ -9516,6 +9528,7 @@ export class PackCreatorWorkspaceService {
     requestValue: unknown,
     ownedChoiceId?: string,
     guardedRequest?: ActivePackChatRequest,
+    manualApproval = false,
   ): Promise<PackChatStateV1> {
     const requestGuard = guardedRequest
       ? {
@@ -9537,6 +9550,7 @@ export class PackCreatorWorkspaceService {
       contentHash: (requestValue as { contentHash?: unknown } | null)?.contentHash,
     };
     const workspace = this.requirePackChatWorkspace(window, request.binding, true);
+    const suppliedBinding = request.binding;
     request.binding = this.bindingForPackChatWorkspace(window, workspace);
     this.assertPackChatMigrationComplete(window, request.binding.workspaceId);
     const state = await this.options.store.loadChat(
@@ -9554,16 +9568,36 @@ export class PackCreatorWorkspaceService {
       message.choice?.changeSetId === changeSet.changeSetId)) {
       throw new Error("Resolve the Pack choice card before applying this change.");
     }
+    const dependencyBaseline = "candidate" in changeSet
+      ? changeSet.dependencyBaseline ?? (
+          requestGuard?.active.mode === "autopilot"
+            ? requestGuard.active.dependencyBaseline
+            : undefined
+        )
+      : undefined;
     const guardedPinRebase = Boolean(
-      requestGuard &&
       "candidate" in changeSet &&
-      requestGuard.active.mode === "autopilot" &&
-      requestGuard.active.dependencyBaseline &&
-      changeSet.packReferences?.length,
+      dependencyBaseline &&
+      changeSet.packReferences?.length &&
+      (
+        (!requestGuard && manualApproval && changeSet.mode === "interactive" && changeSet.dependencyBaseline) ||
+        (requestGuard?.active.mode === "autopilot")
+      ),
+    );
+    const currentCandidate = workspace.kind === "component"
+      ? workspace.workspace.service.currentSnapshot().candidate
+      : undefined;
+    const pinTargetStale = guardedPinRebase && "candidate" in changeSet && (
+      !currentCandidate ||
+      changeSet.binding.candidateId !== currentCandidate.candidateId ||
+      changeSet.binding.candidateId !== request.binding.candidateId ||
+      changeSet.candidate.identity.packId !== currentCandidate.output.identity.packId
     );
     const stale = changeSet.binding.workspaceId !== request.binding.workspaceId ||
       !hasCurrentContentHash(request, packChatStoredContentHash(changeSet)) ||
-      (!guardedPinRebase && !samePackChatBinding(changeSet.binding, request.binding)) ||
+      (guardedPinRebase
+        ? !samePackChatBinding(suppliedBinding, request.binding) || pinTargetStale
+        : !samePackChatBinding(changeSet.binding, request.binding)) ||
       ("brief" in changeSet && changeSet.briefHash !== packBriefHash(changeSet.brief)) ||
       ("change" in changeSet && changeSet.changeHash !== packChatChangeHash(changeSet.change));
     if (stale) {
@@ -9758,7 +9792,7 @@ export class PackCreatorWorkspaceService {
       const current = workspace.workspace.service.currentSnapshot();
       let candidateToApply = candidate;
       if (guardedPinRebase) {
-        const baseline = new Map(requestGuard!.active.dependencyBaseline!.map((pin) =>
+        const baseline = new Map(dependencyBaseline!.map((pin) =>
           [pin.packId, pin]));
         const currentPins = new Map(
           (current.candidate?.output.dependencies ?? []).map((pin) => [pin.packId, pin]),
@@ -9768,8 +9802,8 @@ export class PackCreatorWorkspaceService {
           const before = baseline.get(reference.packId);
           const now = currentPins.get(reference.packId);
           const proposed = proposedPins.get(reference.packId);
-          const same = JSON.stringify(before) === JSON.stringify(now);
-          const alreadyApplied = JSON.stringify(now) === JSON.stringify(proposed);
+          const same = samePackDependencyPin(before, now);
+          const alreadyApplied = samePackDependencyPin(now, proposed);
           if (!same && !alreadyApplied) {
             throw new Error(
               `The ${reference.name} dependency changed while its pin proposal was being applied.`,
@@ -9777,15 +9811,20 @@ export class PackCreatorWorkspaceService {
           }
         }
         const pinnedIds = new Set(changeSet.packReferences?.map((reference) => reference.packId));
+        const currentDependencies = current.candidate?.output.dependencies ?? [];
         candidateToApply = validatePackCandidateOutput({
           ...current.candidate!.output,
           dependencies: [
-            ...(current.candidate?.output.dependencies ?? []).filter((pin) => !pinnedIds.has(pin.packId)),
-            ...candidate.dependencies.filter((pin) => pinnedIds.has(pin.packId)),
+            ...currentDependencies.map((pin) =>
+              pinnedIds.has(pin.packId) ? proposedPins.get(pin.packId)! : pin),
+            ...candidate.dependencies.filter((pin) =>
+              pinnedIds.has(pin.packId) && !currentPins.has(pin.packId)),
           ],
         }, candidateSelection(current));
       }
-      workspace.workspace.service.replaceCandidate(candidateToApply, workspaceBinding(current));
+      const candidateChanged = current.candidate?.contentHash !==
+        computePackCandidateHash(candidateToApply, sha256);
+      if (candidateChanged) workspace.workspace.service.replaceCandidate(candidateToApply, workspaceBinding(current));
       const appliedHash = computePackCandidateHash(
         workspace.workspace.service.currentSnapshot().candidate!.output,
         sha256,
@@ -9807,7 +9846,7 @@ export class PackCreatorWorkspaceService {
           );
         } catch (error) {
           const currentWorkspace = this.openWorkspaces.get(window);
-          if (currentWorkspace === workspace.workspace && previousCandidate) {
+          if (candidateChanged && currentWorkspace === workspace.workspace && previousCandidate) {
             const current = currentWorkspace.service.currentSnapshot();
             if (current.candidate?.contentHash === appliedHash) {
               currentWorkspace.service.replaceCandidate(
@@ -10263,7 +10302,7 @@ export class PackCreatorWorkspaceService {
           binding,
           changeSetId: change.changeSetId,
           contentHash: card.contentHash,
-        }, card.choiceId);
+        }, card.choiceId, undefined, true);
       }
     } catch (error) {
       await this.markWorkspaceChoiceStale(window, binding.workspaceId, card.choiceId,

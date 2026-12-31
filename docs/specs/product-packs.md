@@ -1737,6 +1737,20 @@ keeps the existing review where required. **Plan** never writes pins.
 **Autopilot** uses the existing validated save and acceptance rules. Do not
 add a confirmation or change tool permissions.
 
+**Dependency approval after draft edits — Proposed.** In **Interactive**
+mode, a proposal from the exact dependency-pin tool applies only its reviewed
+Pack IDs, versions, and content hashes to the current draft. It keeps later
+component, file, and unrelated dependency edits, including edits made in the
+same request. The proposal stores the original pins so approval can compare
+the current values after a reload. An edit to a targeted dependency that
+differs from both its original value and the proposed exact pin rejects the
+proposal and preserves the current draft. The same exact pin already present
+is safe to accept again. Approval still checks the current workspace and
+candidate target, the saved proposal hash, the original request and exact
+Library version, and the existing owner and save guards. A missing baseline
+does not authorize a stale proposal. Other proposal types keep their existing
+binding and replacement rules; **Autopilot** keeps its current approval flow.
+
 Search a newly requested version through the pinned-dependency tool after
 the host saves its exact pin. While the request is pending, do not return
 results from the old version in its place. If the author selects **Stop**,
@@ -3683,6 +3697,7 @@ late result after Stop, owner replacement, or window close.
 | Component and icon setup require connected Copilot under CHAT-73 without making local checks or packaging model-dependent. | Disconnect before setup, during intake, and with a saved draft; assert blocked setup advancement, the connection-required message, preserved answers/references, and no host-authored offline fallback. Reconnect and require deliberate continuation with current readiness and approval bindings. Keep local draft editing/saving, deterministic validation, and icon packaging available under their existing guards, with no artificial model call or replayed creation/acceptance. | Planned |
 | PACK-48 selects the Component Pack profile and keeps the current Pack conversation. | Start each Pack type in shared intake. Confirm that component generation gets its three specialist skills and icon generation retains its existing profile. Verify that handoff and reopen preserve the same Chat, Canvas scope, unsent text, and site approval. | Offline agent-runtime tests verify the `pack-component` profile, its three specialist skills, capture-only tool list, unchanged icon tools, and task-text/tool consistency. Live handoff, reopen, and approval preservation remain Planned. |
 | PACK-48 applies the complete Component Pack workflow from a short request. | Send a short request that references an Icon Pack. Verify that the assembled profile and task prompt require all captures in the Pack's profile matrix, automatic masking, blocking repairs under PACK-59, percentage reports, automatic Icon Pack reuse, and no protected action without the author. | Planned |
+| PACK-55 Interactive approval keeps later draft edits. | Select an exact Icon Pack with `@`, propose its pin, and write a component and file in the same request. Accept after completion, including after reload. Verify the component and file remain, the exact pin is saved, and the proposal is accepted. Change a targeted pin to a conflicting version or hash and verify rejection preserves the current draft. | Local focused tests: 38 passed. Live app: Planned. |
 | PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Local Chromium fixture tests cover bounded values, fonts, filtered structure, hover/focus/open restoration, responsive widths, viewport restoration, and redaction of form values. Unapproved-site, stale-share, Stop, live privacy, and over-limit integration cases remain Planned. |
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
 | Autopilot continues after the final required capture review. | Start an authorized workspace Autopilot run that produces a required local review. Accept an earlier capture and then the final capture; check that the final decision alone starts the next turn, without another author message, and that it uses current gaps and suggested actions. Repeat the event and verify no duplicate turn. Exercise Stop, rejection, stale workspace and owner, permission scope, Send privacy, outstanding choices and turn limits. Verify optional gaps do not block completion and Interactive and Plan stay unchanged. | Planned |
