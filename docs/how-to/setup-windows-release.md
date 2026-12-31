@@ -56,7 +56,7 @@ a temporary folder and deletes it afterward. It does not open a normal app
 profile or accept vendor terms. The check follows GitHub's redirect and
 compares both complete archive hashes.
 
-The output is `release-public\Demo-Creator-0.1.2-win-x64.zip`. The package
+The output is `release-public\Demo-Creator-0.1.3-win-x64.zip`. The package
 command checks the unpacked output and ZIP inventory. The local
 `npm run package:win` command keeps its existing bundled layout.
 
