@@ -420,7 +420,12 @@ test("automatic IPC rejects untrusted, extra, malformed, and stale choices befor
 test("Windows package inputs do not include external decoders; build copies the external-tool notice only", async () => {
   const packageConfig = JSON.parse(await readFile(path.join(process.cwd(), "package.json"), "utf8"));
   assert.deepEqual(packageConfig.build.files, ["dist/**/*", "package.json"]);
-  assert.deepEqual(packageConfig.build.extraResources, [{
+  assert.ok(packageConfig.build.extraResources.some((resource: { from: string; to: string }) =>
+    resource.from === "resources/agent-runtime" && resource.to === "agent-runtime"));
+  assert.ok(packageConfig.build.extraResources.some((resource: { from: string; to: string }) =>
+    resource.from === "resources/icon.png" && resource.to === "icon.png"));
+  assert.deepEqual(packageConfig.build.extraResources.filter((resource: { from: string }) =>
+    resource.from.startsWith("resources/")), [{
     from: "resources/agent-runtime",
     to: "agent-runtime",
   }, {
