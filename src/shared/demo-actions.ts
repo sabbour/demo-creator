@@ -170,12 +170,15 @@ export function prototypeGoalRequirements(story: Story) {
     for (const action of cue.actions) {
       const kind = action.prototypeInteraction ? action.kind : goalIntent(action.summary) ?? action.kind;
       if (kind !== "hold") steps.push({ kind, actionId: action.id,
-        navigation: kind === "click" && (goalNavigation(action.summary) || goalNavigation(cue.narration)) });
+        navigation: kind === "click" && !action.prototypeInteraction && goalNavigation(action.summary) });
     }
     const intent = goalIntent(cue.narration);
     if (intent && !steps.some((step) => step.kind === intent) && !cue.actions.some((action) => action.prototypeInteraction)) {
       steps.push({ kind: intent, navigation: intent === "click" && goalNavigation(cue.narration) });
     }
+    const last = steps.at(-1);
+    if (last?.kind === "click" && goalNavigation(cue.narration) &&
+        !cue.actions.find((action) => action.id === last.actionId)?.prototypeInteraction) last.navigation = true;
     return { cue: index + 1, cueId: cue.id, steps };
   });
 }
@@ -194,7 +197,18 @@ function namedDestinations(manifest: DemoManifest, position: string, tokens: str
   return destinations;
 }
 
-type GoalRoute = { screen: string; navigated: boolean; interactions: Interaction[] };
+type GoalTie = { cue: number; choices: Set<string>; destination: string };
+type GoalRoute = { screen: string; navigated: boolean; interactions: Interaction[]; ties: GoalTie[]; ambiguous?: number };
+
+// When equal choices rejoin, both can finish every suffix that the preferred route can finish.
+function mergeRoutes(preferred: GoalRoute, other: GoalRoute): GoalRoute {
+  for (const tie of preferred.ties) {
+    if (other.ties.some((peer) => peer.choices === tie.choices && peer.destination !== tie.destination)) {
+      return { ...preferred, ambiguous: Math.min(preferred.ambiguous ?? tie.cue, tie.cue) };
+    }
+  }
+  return preferred;
+}
 
 function initialRoutes(route: GoalRoute, outgoing: Map<string, Interaction[]>): GoalRoute[] {
   const queue = [route];
@@ -203,7 +217,7 @@ function initialRoutes(route: GoalRoute, outgoing: Map<string, Interaction[]>): 
     for (const item of outgoing.get(current.screen) ?? []) {
       if (!item.destinationScreenId || seen.has(item.destinationScreenId)) continue;
       seen.add(item.destinationScreenId);
-      queue.push({ screen: item.destinationScreenId, navigated: true, interactions: [...current.interactions, item] });
+      queue.push({ ...current, screen: item.destinationScreenId, navigated: true, interactions: [...current.interactions, item] });
     }
   }
   return queue;
@@ -219,7 +233,7 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
     controls.push(item);
     outgoing.set(item.screenId, controls);
   }
-  let routes: GoalRoute[] = [{ screen: manifest.initialScreenId, navigated: false, interactions: [] }];
+  let routes: GoalRoute[] = [{ screen: manifest.initialScreenId, navigated: false, interactions: [], ties: [] }];
   for (const { cue: number, steps } of prototypeGoalRequirements(story)) {
     const cue = story.cues[number - 1]!;
     const start = cue.prototypeScreenId;
@@ -230,7 +244,7 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
         if (route.screen === start) return [route];
         const transition = outgoing.get(route.screen)?.filter((item) => item.destinationScreenId === start)
           .sort((a, b) => goalMatch(tokens, b.target) - goalMatch(tokens, a.target))[0];
-        return transition ? [{ screen: start, navigated: true, interactions: [...route.interactions, transition] }] : [];
+        return transition ? [{ ...route, screen: start, navigated: true, interactions: [...route.interactions, transition] }] : [];
       });
       if (!routes.length) return { interactions: previous.interactions,
         problem: `Cue ${number} needs a reachable transition to screen "${start}".` };
@@ -256,22 +270,32 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
         for (const current of implicit ? initialRoutes(route, outgoing) : [route]) {
           const controls = outgoing.get(current.screen) ?? [];
           const choices = controls.filter((item) => available(item) &&
+            (action?.target === undefined || item.target === action.target) &&
             (!navigation || item.destinationScreenId && item.destinationScreenId !== current.screen) &&
             (!destinations.length || item.destinationScreenId && destinations.includes(item.destinationScreenId)) &&
-            (!mapping || item.interactionId === mapping.interactionId &&
-              (action?.target === undefined || item.target === action.target)));
-          const ranked = choices.map((item) => ({ item, score: item.target === action?.target ? Infinity :
-            item.interactionId === action?.id ? Number.MAX_SAFE_INTEGER : goalMatch(tokens, item.target) }))
+            (!mapping || item.interactionId === mapping.interactionId));
+          const ranked = choices.map((item) => ({ item, score: item.interactionId === action?.id
+            ? Number.MAX_SAFE_INTEGER : goalMatch(tokens, item.target) }))
             .sort((a, b) => b.score - a.score);
+          const destinationsByScore = new Map<number, Set<string>>();
+          if (navigation) for (const { item, score } of ranked) {
+            const group = destinationsByScore.get(score) ?? new Set<string>();
+            group.add(item.destinationScreenId!);
+            destinationsByScore.set(score, group);
+          }
           for (const { item, score } of ranked) {
-            if (!mapping && navigation && !destination && !score &&
-                (destinationTokens.length || choices.length !== 1 || action?.target !== undefined)) continue;
+            if (navigation && !destination && !score && action?.target === undefined &&
+                (destinationTokens.length || choices.length !== 1)) continue;
             if (!score && ranked[0]?.score && !destination) continue;
             const screen = item.destinationScreenId ?? current.screen;
             const navigated = current.navigated || Boolean(item.destinationScreenId);
-            // Routes at the same step and screen have identical remaining choices. Keep the best prefix.
+            const group = destinationsByScore.get(score);
+            const ties = group && group.size > 1
+              ? [...current.ties, { cue: number, choices: group, destination: screen }] : current.ties;
+            const candidate = { ...current, screen, navigated, ties, interactions: [...current.interactions, item] };
             const key = `${screen}:${navigated}`;
-            if (!next.has(key)) next.set(key, { screen, navigated, interactions: [...current.interactions, item] });
+            const preferred = next.get(key);
+            next.set(key, preferred ? mergeRoutes(preferred, candidate) : candidate);
           }
         }
         problem ??= navigation
@@ -283,7 +307,10 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
       routes = [...next.values()];
     }
   }
-  return { interactions: routes[0]!.interactions };
+  const best = routes.reduce(mergeRoutes);
+  if (best.ambiguous) return { interactions: [],
+    problem: `Cue ${best.ambiguous} has multiple reachable destinations. Identify the intended transition.` };
+  return { interactions: best.interactions };
 }
 
 export function demoActionDestination(cue: Cue, action: PlannedAction, manifest: DemoManifest): string | undefined {
@@ -342,6 +369,9 @@ export function normalizeDemoProposal(before: Story, after: Story, manifest: Dem
       }),
     };
   });
+  const path = preserveMappings && !rewrite ? prototypeGoalPath(before, manifest) : undefined;
+  const required = path && !path.problem ? path.interactions : [];
+  let matched = 0;
   let expectedScreen = manifest.initialScreenId;
   for (const cue of cues) {
     if (cue.componentRef) throw new Error(`Cue "${cue.id}" cannot use a Pack component in a Prototype demo.`);
@@ -362,11 +392,16 @@ export function normalizeDemoProposal(before: Story, after: Story, manifest: Dem
       if (!demoInputValid(action.prototypeInteraction?.input, mapping.input)) {
         throw new Error(`Action "${action.id}" in cue "${cue.id}" has invalid or missing input.`);
       }
+      if (mapping === required[matched]) matched++;
       if (mapping.destinationScreenId && mapping.destinationScreenId !== cue.prototypeScreenId) {
         if (index !== cue.actions.length - 1) throw new Error(`Action "${action.id}" in cue "${cue.id}" changes screen and must end the cue.`);
         expectedScreen = mapping.destinationScreenId;
       }
     }
+  }
+  const missing = required[matched];
+  if (missing) {
+    throw new Error(`The proposal needs the ${missing.kind} interaction "${missing.interactionId}" on screen "${missing.screenId}" in Story order.`);
   }
   return { cues };
 }
