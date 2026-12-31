@@ -914,11 +914,50 @@ navigation: use the final committed document and its response body, and retain
 responses for scripts and styles from that navigation. Do not include URLs,
 query strings, bodies, browser details, or raw errors in the gap.
 
+Keep each failed tuple's safe reason in the draft, separate from its
+`documentHash` and `missingResources` fields. Keep the existing null tuple
+fields for old drafts; a missing optional reason is not a new capture
+failure. A failed read without an observed committed navigation is not a
+missing document body. Preserve the distinction between a page that loaded
+before observation and a page that changed, and between an unavailable
+observer and a lost owner or tab. Keep an observer on each selected Pack tab
+and on a replacement page acquired for a tab. A replacement starts without
+evidence from the old page; a navigation observed after replacement can
+provide new evidence. A fresh agent turn must not reset an active
+observation or treat an earlier observation as a new page load.
+
+When a capture has no site build ID, show the saved reason and a concrete
+next action in the Pack Canvas, even when Chat did not repeat the tool
+result. Use the same reason and recovery wording in the tool and Canvas.
+For an unavailable observer or a page loaded before observation, keep
+sharing on and open the target from another page using the address bar. For
+a route change, capture again after the page is stable. For an owner or tab
+change, capture the current tab again. For a missing document body, keep
+sharing on and open the target from another page using the address bar.
+For a missing script or stylesheet body, resolve the page load error before
+capturing again. If the target changes during a paired capture, return the
+diagnostic as a failure and do not attach new evidence. Keep a real save
+failure or capture timeout as an error; do not replace it with a
+capture-identity gap.
+
 Put capture gaps before structure in the `pack_capture_evidence` tool result.
 Keep the result valid JSON under the agent's readable size limit. If it must
 omit structure, keep the evidence ID, review state, gap, and next action and
 mark the omitted data. The agent must report the concrete gap and its next
 action rather than repeat a capture that has not changed the condition.
+The normal agent loop guard must preserve that JSON and recovery fields.
+The real agent handler must record the same safe reason that manual capture
+review records. Reopening a draft must preserve the reason, not just its
+null document hash.
+
+Verify this path with two local browser tabs, the second selected, sharing
+on, and navigation away to another origin and back. Exercise the real
+`pack_capture_evidence` handler through the normal loop guard across separate
+agent turns. Verify exact saved hashes on success; separately verify an
+unobserved load persists its reason and owner or tab loss fails without
+attaching evidence.
+Also exercise the packaged Windows browser with two tabs. Keep the local
+browser fixture and packaged browser results distinct.
 
 Before validation, Main explicitly freezes the inventory and closes it to
 further captures. Sort the tuples by their JSON text in ordinal order.

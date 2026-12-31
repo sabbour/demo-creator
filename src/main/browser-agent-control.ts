@@ -1042,8 +1042,11 @@ export class BrowserAgentControl {
 
   state(): BrowserAgentState {
     if (this.browserId && this.browser && this.activeTabId) {
-      const page = this.browser.contexts().flatMap((context) => context.pages())
-        .find((candidate) => !candidate.isClosed());
+      const pages = this.browser.contexts().flatMap((context) => context.pages())
+        .filter((candidate) => !candidate.isClosed());
+      const page = pages.find((candidate) => this.tabIds.get(candidate) === this.activeTabId) ??
+        (pages.length === 1 && (!this.tabIds.has(pages[0]!) ||
+          !this.logicalTabs.has(this.tabIds.get(pages[0]!)!)) ? pages[0] : undefined);
       const active = this.logicalTabs.get(this.activeTabId);
       if (page) this.tabIds.set(page, this.activeTabId);
       if (page && active) active.address = page.url();
@@ -1089,6 +1092,7 @@ export class BrowserAgentControl {
     }
     if (this.browser && this.browserId === browserId) return this.state();
     if (this.browserAuthority.signal.aborted) this.browserAuthority = new AbortController();
+    const owner = this.options.getOwnerToken?.() ?? null;
     this.error = null;
     const generation = ++this.generation;
     await this.disconnect(null);
@@ -1132,7 +1136,11 @@ export class BrowserAgentControl {
       await this.keepPageActive(current.page);
       this.approveOrigin(current.address, this.options.getOwnerToken?.() ?? null);
       this.activeTabId = this.tabId(current.page);
-      this.observePackNavigation(current.page);
+      await this.observePackNavigation(current.page);
+      if (generation !== this.generation || this.browser !== browser || this.browserId !== browserId ||
+          (owner && !sameBrowserOwner(owner, this.options.getOwnerToken?.() ?? null))) {
+        throw new Error("This browser sharing request is no longer current.");
+      }
       this.logicalTabs.set(this.activeTabId, {
         address: current.address,
         agentOpened: false,
@@ -1493,6 +1501,7 @@ export class BrowserAgentControl {
     agentOpened: boolean,
     isCurrent: () => boolean,
   ): Promise<BrowserAgentState> {
+    const owner = this.options.getOwnerToken?.() ?? null;
     let browser = this.connections.get(target.browserId);
     if (browser && !browser.isConnected()) browser = undefined;
     if (!browser) {
@@ -1548,7 +1557,12 @@ export class BrowserAgentControl {
       (this.logicalTabs.has(pageTabId) ? `tab-${this.nextTabNumber++}` : pageTabId);
     this.tabIds.set(current.page, nextLogicalTabId);
     this.activeTabId = nextLogicalTabId;
-    this.observePackNavigation(current.page);
+    await this.observePackNavigation(current.page);
+    if (!isCurrent() || this.browser !== browser || this.browserId !== target.browserId ||
+        this.activeTabId !== nextLogicalTabId ||
+        (owner && !sameBrowserOwner(owner, this.options.getOwnerToken?.() ?? null))) {
+      throw new Error("The browser request was stopped.");
+    }
     this.logicalTabs.set(this.activeTabId, {
       address: current.address,
       agentOpened,
@@ -1583,7 +1597,14 @@ export class BrowserAgentControl {
       this.browserId = tab.browserId;
     }
     this.activeTabId = tabId;
+    const browser = this.browser;
+    const browserId = this.browserId;
     const selected = this.currentPage(this.generation, this.browserId!);
+    await this.observePackNavigation(selected.page);
+    if (this.browser !== browser || this.browserId !== browserId || this.activeTabId !== tabId ||
+        (owner && !sameBrowserOwner(owner, this.options.getOwnerToken?.() ?? null))) {
+      throw new Error("The browser workspace owner changed.");
+    }
     await this.keepPageActive(selected.page);
     this.emit();
     return this.state();
@@ -7750,6 +7771,7 @@ export class BrowserAgentControl {
           this.clearLiveActivity();
           try {
             const current = this.currentPage(this.generation, this.browserId!, requested);
+            await this.observePackNavigation(current.page);
             await this.updateLiveActivity(current.page, expectedOwner, { captureThumbnail: true });
           } catch {
             // Live activity thumbnail is best-effort.
@@ -8965,7 +8987,8 @@ export class BrowserAgentControl {
     const pages = this.pages(generation, browserId);
     if (!pages.length) throw new Error("The shared browser has no page.");
     const effectiveTabId = requestedTabId ?? this.activeTabId ?? undefined;
-    const logical = effectiveTabId ? this.logicalTabs.get(effectiveTabId) : undefined;
+    const recorded = effectiveTabId ? this.logicalTabs.get(effectiveTabId) : undefined;
+    const logical = recorded?.browserId === browserId ? recorded : undefined;
     if (requestedTabId && !logical) {
       throw new Error("The requested browser tab is not attached to this browser.");
     }
@@ -8973,16 +8996,17 @@ export class BrowserAgentControl {
       throw new Error("The requested browser tab is not attached to this browser.");
     }
     let page = logical
-      ? pages.find((candidate) => this.tabId(candidate) === effectiveTabId) ??
-          (requestedTabId ? undefined : pages[0])
+      ? pages.find((candidate) => this.tabIds.get(candidate) === effectiveTabId)
       : requestedTabId
-        ? pages.find((candidate) => this.tabId(candidate) === requestedTabId)
-        : pages.find((candidate) => this.tabId(candidate) === this.activeTabId) ?? pages[0]!;
-    if (!page && requestedTabId && logical) {
-      const replacement = pages.find((candidate) => candidate.url() === logical.address) ??
-        this.sameSiteReplacement(pages, logical.address);
+        ? pages.find((candidate) => this.tabIds.get(candidate) === requestedTabId)
+        : pages.find((candidate) => this.tabIds.get(candidate) === this.activeTabId) ?? pages[0]!;
+    if (!page && effectiveTabId && logical) {
+      const replacement = pages.find((candidate) => candidate.url() === logical.address &&
+        (!this.tabIds.has(candidate) || this.tabIds.get(candidate) === effectiveTabId)) ??
+        this.sameSiteReplacement(pages, logical.address, effectiveTabId);
       if (replacement) {
-        this.tabIds.set(replacement, requestedTabId);
+        this.tabIds.set(replacement, effectiveTabId);
+        this.observePackNavigation(replacement);
         page = replacement;
       }
     }
@@ -9055,7 +9079,7 @@ export class BrowserAgentControl {
    * and the tab's recorded address can be older than the page address. Only one candidate on
    * the same origin is accepted.
    */
-  private sameSiteReplacement(pages: Page[], address: string): Page | undefined {
+  private sameSiteReplacement(pages: Page[], address: string, expectedTabId?: string): Page | undefined {
     let origin: string;
     try {
       origin = new URL(address).origin;
@@ -9065,7 +9089,7 @@ export class BrowserAgentControl {
     const candidates = pages.filter((candidate) => {
       // Page lookups give every page an ID, so only a page that holds another open tab is excluded.
       const candidateTabId = this.tabIds.get(candidate);
-      if (candidateTabId && this.logicalTabs.has(candidateTabId)) return false;
+      if (candidateTabId && candidateTabId !== expectedTabId && this.logicalTabs.has(candidateTabId)) return false;
       try {
         return new URL(candidate.url()).origin === origin;
       } catch {
@@ -9166,7 +9190,7 @@ export class BrowserAgentControl {
       const page = survivingPages.find((candidate) =>
         this.tabIds.get(candidate) === stored.tabId) ??
         survivingPages.find((candidate) => candidate.url() === stored.startAddress) ??
-        this.sameSiteReplacement(survivingPages, stored.startAddress);
+        this.sameSiteReplacement(survivingPages, stored.startAddress, stored.tabId);
       if (!page) throw new Error("The requested browser tab is no longer open.");
       const address = page.url();
       const parsed = new URL(address);
@@ -9657,12 +9681,14 @@ export class BrowserAgentControl {
       return async () => ({ tuple: null, reason: "owner-or-tab-changed" as const });
     }
     const read = this.captureResponses.bind(page);
+    const ready = this.captureResponses.ready(page);
     const isCurrent = () => this.generation === generation && this.browser === browser &&
       this.browserId === browserId && this.activeTabId === tabId && !page.isClosed() &&
       sameBrowserOwner(owner, this.options.getOwnerToken?.() ?? null) &&
       !this.unapprovedOriginFor(page.url(), owner);
     return async (groupId: string, url: string) => {
       if (!isCurrent()) return { tuple: null, reason: "owner-or-tab-changed" as const };
+      await ready;
       const result = await read(groupId, url);
       return isCurrent() ? result : { tuple: null, reason: "owner-or-tab-changed" as const };
     };
@@ -9975,12 +10001,12 @@ export class BrowserAgentControl {
     return [...allowed];
   }
 
-  private observePackNavigation(page: Page): void {
+  private observePackNavigation(page: Page): Promise<boolean> | undefined {
     const currentUrl = typeof page.url === "function" ? page.url() : "";
     this.lastObservedUrlByPage.set(page, currentUrl);
     this.observePageDiagnostics(page);
-    if (this.options.getOwnerToken?.()?.kind === "pack") void this.captureResponses.observe(page);
-    if (this.observedNavigationPages.has(page) || typeof page.on !== "function") return;
+    const ready = this.options.getOwnerToken?.()?.kind === "pack" ? this.captureResponses.observe(page) : undefined;
+    if (this.observedNavigationPages.has(page) || typeof page.on !== "function") return ready;
     this.observedNavigationPages.add(page);
     page.on("close", () => {
       const tabId = this.tabIds.get(page);
@@ -10025,6 +10051,7 @@ export class BrowserAgentControl {
         }
       }
     });
+    return ready;
   }
 
   private observePageDiagnostics(page: Page): void {

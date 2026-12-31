@@ -42,7 +42,8 @@ import {
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 import { shouldCollapsePackChatFailure } from "../src/renderer/pack-chat-request.js";
 import { summarizePackCaptureGroup } from "../src/renderer/pack-capture-group-summary.js";
-import { captureIdentityGap, packCaptureIdentityMessage } from "../src/shared/pack-capture-identity.js";
+import { activeCaptureTuples, captureIdentityGap, captureIdentityReasonMessage, captureIdentityTupleReason,
+  packCaptureIdentityMessage } from "../src/shared/pack-capture-identity.js";
 
 test("renderer source does not create CSP-blocked inline style attributes", async () => {
   const pending = ["src/renderer"];
@@ -488,6 +489,9 @@ class MockElement {
       if (selector.startsWith("#")) return element.id === selector.slice(1);
       if (selector.startsWith(".")) return element.className.split(/\s+/u).includes(selector.slice(1));
       if (selector === "[data-pack-focus]") return Boolean(element.dataset.packFocus);
+      const tagClass = selector.match(/^([a-z]+)\.([a-z-]+)$/u);
+      if (tagClass) return element.tagName === tagClass[1] &&
+        element.className.split(/\s+/u).includes(tagClass[2] ?? "");
       if (selector === "input[data-mask-coordinate]") {
         return element.tagName === "input" && "maskCoordinate" in element.dataset;
       }
@@ -518,6 +522,13 @@ class MockElement {
       right: this.rect.left + this.rect.width,
       bottom: this.rect.top + this.rect.height,
     };
+  }
+
+  closest(selector: string): MockElement | null {
+    if (!selector.startsWith(".")) return null;
+    let parent = this.parentElement;
+    while (parent && !parent.className.split(/\s+/u).includes(selector.slice(1))) parent = parent.parentElement;
+    return parent;
   }
 
   remove(): void {
@@ -803,7 +814,9 @@ before(async () => {
         };
       }
       if (specifier === "../shared/pack-component-coverage.js") return { componentPackCoverage };
-      if (specifier === "../shared/pack-capture-identity.js") return { captureIdentityGap, packCaptureIdentityMessage };
+      if (specifier === "../shared/pack-capture-identity.js") return {
+        activeCaptureTuples, captureIdentityGap, captureIdentityReasonMessage, captureIdentityTupleReason, packCaptureIdentityMessage,
+      };
       throw new Error(`Unexpected renderer import: ${specifier}`);
     },
   };
@@ -4771,6 +4784,34 @@ test("the Component Pack editor skips hidden legacy authoring panels in normal r
   );
   assert.equal(mounted.root.querySelector(".pack-candidate-editor"), null);
   assert.equal(mounted.root.querySelector(".pack-component-coverage"), null);
+  mounted.dispose();
+});
+
+test("the visible Pack Canvas shows persisted capture recovery without a Chat tool result", async () => {
+  const snapshot = makeSnapshot("workspace-capture-reason", 3, null);
+  const receipt = makeReviewedFixtureEvidence().receipt;
+  snapshot.selectedEvidence = [{
+    ...receipt, evidenceId: "evidence-failed", groupId: "evidence-failed",
+    productBuild: "Product build not recorded.",
+    provenance: { kind: "public-web", url: "https://example.test/", workspaceId: snapshot.workspaceId,
+      workspaceRevision: 3, workspaceGeneration: 1, browserId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      browserOwnerGeneration: 1, navigationGeneration: 1 },
+  }, {
+    ...receipt, evidenceId: "evidence-built", groupId: "evidence-built", productBuild: "site-build-1",
+  }];
+  snapshot.captureSession = { sessionId: "session-one", origin: "https://example.test", frozen: false, digest: null,
+    tuples: [{ groupId: "evidence-failed", documentUrl: "https://example.test/", documentHash: null,
+      resources: [], reason: "page-already-loaded" },
+      { groupId: "evidence-built", documentUrl: "https://example.test/", documentHash: null,
+        resources: [], reason: "document-body-missing" }] };
+  const mounted = createMounted({ getPackWorkspace: async () => snapshot, showLegacyAuthoringDetails: false });
+  await flushPromises();
+  const visible = mounted.root.querySelectorAll("p.pack-notice-warning")
+    .find((item) => item.textContent === captureIdentityReasonMessage("page-already-loaded"));
+  assert.ok(visible);
+  assert.equal(visible.closest(".component-pack-authoring-details"), null);
+  assert.equal(mounted.root.querySelectorAll("p.pack-notice-warning")
+    .some((item) => item.textContent === captureIdentityReasonMessage("document-body-missing")), false);
   mounted.dispose();
 });
 

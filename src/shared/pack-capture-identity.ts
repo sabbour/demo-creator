@@ -2,6 +2,10 @@ import { z } from "zod";
 const packHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const packIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z][A-Za-z0-9._-]*$/);
 const packTextSchema = z.string().min(1).max(4096).refine((s) => s.trim().length > 0);
+const captureReasonSchema = z.enum([
+  "observation-unavailable", "page-already-loaded", "route-changed", "owner-or-tab-changed",
+  "document-body-missing", "resource-body-missing",
+]);
 
 export const packCaptureIdentitySchema = z.strictObject({
   sessionId: packIdSchema, digest: packHashSchema,
@@ -11,16 +15,10 @@ export const packCaptureResourceSchema = z.strictObject({ url: packTextSchema, h
 const captureTupleSchema = z.strictObject({
   groupId: packIdSchema, documentUrl: packTextSchema, documentHash: packHashSchema.nullable(),
   resources: z.array(packCaptureResourceSchema).max(4096), missingResources: z.boolean().optional(),
-  obsolete: z.boolean().optional(),
+  obsolete: z.boolean().optional(), reason: captureReasonSchema.optional(),
 });
 export type PackCaptureTuple = z.infer<typeof captureTupleSchema>;
-export type PackCaptureResponseReason =
-  | "observation-unavailable"
-  | "page-already-loaded"
-  | "route-changed"
-  | "owner-or-tab-changed"
-  | "document-body-missing"
-  | "resource-body-missing";
+export type PackCaptureResponseReason = z.infer<typeof captureReasonSchema>;
 export type PackCaptureResponseRead = {
   tuple: PackCaptureTuple | null;
   reason: PackCaptureResponseReason | null;
@@ -33,6 +31,30 @@ export const packCaptureSessionSchema = z.strictObject({
 });
 export type PackCaptureSession = z.infer<typeof packCaptureSessionSchema>;
 export const packCaptureIdentityMessage = "Capture evidence changed. Validate candidate again.";
+
+const captureReasonMessages: Record<PackCaptureResponseReason, string> = {
+  "observation-unavailable":
+    "Capture response observation is unavailable. Keep sharing on, open the target from another page using the address bar, then capture again.",
+  "page-already-loaded":
+    "The page was already loaded before capture response observation. Keep sharing on, open the target from another page using the address bar, then capture again.",
+  "route-changed":
+    "The page route changed during capture. Capture again after the page is stable.",
+  "owner-or-tab-changed":
+    "The browser owner or tab changed during capture. Capture the current tab again.",
+  "document-body-missing":
+    "Build evidence is missing. The committed document response body was not captured. Keep sharing on, open the target from another page using the address bar, then capture again.",
+  "resource-body-missing":
+    "A script or stylesheet response body is missing. Resolve the page load error before capturing again.",
+};
+
+export function captureIdentityReasonMessage(reason: PackCaptureResponseReason): string {
+  return captureReasonMessages[reason];
+}
+
+export function captureIdentityTupleReason(tuple: PackCaptureTuple): PackCaptureResponseReason | null {
+  return tuple.reason ?? (!tuple.documentHash ? "document-body-missing"
+    : tuple.missingResources ? "resource-body-missing" : null);
+}
 
 export function sanitizedCaptureUrl(value: string): string | null {
   try {
@@ -67,6 +89,7 @@ export function captureIdentityGap(session: Pick<PackCaptureSession, "origin" | 
   const resourceLists = new Map<string, string>();
   const resources = new Map<string, string>();
   for (const tuple of tuples) {
+    if (tuple.reason) return captureIdentityReasonMessage(tuple.reason);
     if (!tuple.documentHash) return "Build not recorded: a navigation response body is missing.";
     if (tuple.missingResources) return "Build not recorded: a resource response body is missing.";
     if (sanitizedCaptureUrl(tuple.documentUrl) !== tuple.documentUrl ||
@@ -95,7 +118,7 @@ export function captureIdentityGap(session: Pick<PackCaptureSession, "origin" | 
 
 export function captureIdentityDigest(session: PackCaptureSession, sha256: (bytes: Uint8Array) => string): string | null {
   if (captureIdentityGap(session)) return null;
-  const tuples = activeCaptureTuples(session).sort((a, b) =>
+  const tuples = activeCaptureTuples(session).map(({ reason: _reason, ...tuple }) => tuple).sort((a, b) =>
     ordinal(JSON.stringify(a), JSON.stringify(b)));
   return sha256(new TextEncoder().encode(JSON.stringify([session.origin, tuples])));
 }
