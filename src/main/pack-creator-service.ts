@@ -1523,7 +1523,7 @@ export class PackCreatorService {
           return selected ? (receipt.schemaVersion === 3
             ? format3Reference(selected)
             : { ...selected, schemaVersion: 1 }) as typeof receipt : receipt;
-        }, captureSession), this.draftPackage.files, this.sha256)
+        }, captureSession, this.sha256), this.draftPackage.files, this.sha256)
         : buildDraftPackage(nextCandidate.output, nextCandidate.candidateId, nextCandidate.revision,
           this.evidenceMaterials, this.sha256, captureSession);
       this.draftPackage = retainFidelityEvidence(this.draftPackage, next,
