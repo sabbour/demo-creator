@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { EventEmitter } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import {
+  lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, unlink, writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 import type { CreateSessionOptions, GetAuthStatusResponse, Model, Tool } from "@microsoft/copilot-sdk";
@@ -60,7 +63,12 @@ import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collec
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
 import { PackCreatorService, type PackCreatorModel } from "../src/main/pack-creator-service.js";
 import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
-import { PackStore, type PackDraftPackageV1, type PackStoredWorkspaceV1 } from "../src/main/pack-store.js";
+import {
+  PackStore,
+  type PackDraftPackageV1,
+  type PackStoreFileSystem,
+  type PackStoredWorkspaceV1,
+} from "../src/main/pack-store.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import {
   evidenceBytes,
@@ -9125,6 +9133,423 @@ test("component evidence tool keeps Pack Chat current and records pending captur
     decision: "accept",
   }), /cannot take that review decision/u);
   harness.destroy();
+});
+
+async function realPackCaptureReviewHarness(t: TestContext) {
+  const directory = await mkdtemp(path.join(realpathSync("."), ".pack-review-regression-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const browserId = "77777777-7777-4777-8777-777777777777";
+  const address = "https://example.test/heading";
+  const png = new Uint8Array(encodeRgbaPng(4, 4, new Uint8Array([
+    20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255,
+    20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255,
+    20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255,
+    20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255, 20, 40, 60, 255,
+  ])));
+  let captureIndex = 0;
+  let maskNextCapture = false;
+  let failWorkspacePointer = false;
+  const base = createHarness(async () => null, true);
+  const fileSystem: PackStoreFileSystem = {
+    mkdir,
+    readdir,
+    lstat,
+    readFile,
+    writeFile,
+    rename: async (from, to) => {
+      if (failWorkspacePointer && to.endsWith(`${path.sep}workspace.json`)) {
+        failWorkspacePointer = false;
+        throw new Error("The workspace pointer could not be replaced.");
+      }
+      await rename(from, to);
+    },
+    unlink,
+    rm,
+    realpath,
+  };
+  const disk = new PackStore(directory, fileSystem);
+  const service = new PackCreatorWorkspaceService({
+    ...(base.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
+    store: disk,
+    getSharedBrowserId: () => browserId,
+    decodeImage: (bytes) => {
+      const image = decodeRgbaPng(bytes);
+      return { width: image.width, height: image.height };
+    },
+    captureElementBox: async () => ({ x: 0, y: 0, width: 2, height: 2 }),
+    captureBrowser: async () => ({
+      ...makeBrowserCapture(browserId, new Uint8Array(png)),
+      origin: { kind: "public-web" as const, url: address },
+      captureId: `browser-capture-review-${++captureIndex}`,
+      pixelWidth: 4,
+      pixelHeight: 4,
+    }),
+    capturePairedComponentStructure: async (_window, _target, operation) => {
+      const capture = await operation();
+      return {
+        capture,
+        structure: {
+          status: "paired" as const,
+          siteBuildId: "heading-build-2026.12.31",
+          data: {
+            selector: "body",
+            nodes: [{
+              parentIndex: null,
+              tag: "h1",
+              attributes: {},
+              text: captureIndex === 1 ? "Old heading" : "New heading",
+              styleIndex: 0,
+            }],
+            styles: [{ color: captureIndex === 1 ? "rgb(20, 40, 60)" : "rgb(10, 20, 30)" }],
+            truncated: false,
+          },
+        },
+      };
+    },
+    scanCaptureMasks: async () => ({
+      address,
+      viewport: { width: 4, height: 4 },
+      scroll: { x: 0, y: 0 },
+      framesChecked: 1,
+      candidates: maskNextCapture ? [{
+        kind: "field" as const,
+        rect: { x: 0, y: 0, width: 2, height: 2 },
+        value: "alex@contoso.example",
+        shape: "email" as const,
+        placeholder: "[email]",
+      }] : [],
+      failure: null,
+    }),
+  });
+  const created = service.create(base.window, {
+    ...makeBrief(),
+    surfaces: [{ surfaceId: "overview", description: "Overview heading" }],
+  });
+  await disk.saveReference(created.workspaceId, "source-main", address);
+  const open = (service as unknown as {
+    openWorkspaces: WeakMap<ReferenceBrowserWindow, { service: PackCreatorService }>;
+  }).openWorkspaces.get(base.window)!;
+  const candidate = makeCandidate(created);
+  candidate.components[0]!.targets = ["overview"];
+  candidate.components[0]!.evidenceIds = [];
+  candidate.selectedEvidenceIds = [];
+  candidate.findings = [{
+    code: "required-evidence",
+    severity: "warning",
+    message: "The overview needs evidence.",
+    componentId: "overview",
+    path: null,
+  }];
+  let snapshot = open.service.replaceCandidate(candidate, makeBinding(created));
+  snapshot = open.service.updateCoveragePlan({
+    schemaVersion: 1,
+    pages: {},
+    components: [{
+      componentId: "overview",
+      states: { default: { status: "capture", stateId: "default" } },
+    }],
+  }, makeBinding(snapshot));
+  await service.saveCandidate(base.window, makeBinding(snapshot));
+
+  const capture = async (masked: boolean) => {
+    maskNextCapture = masked;
+    const current = service.currentSnapshot(base.window)!;
+    const raw = await service.componentEvidenceTools(base.window)[0]!.handler!({
+      referenceId: "source-main",
+      surfaceId: "overview",
+      targetId: "overview",
+      profileId: current.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+      stateId: "default",
+      selector: "#heading",
+    }, {
+      sessionId: "capture-review-regression",
+      toolCallId: `capture-${captureIndex + 1}`,
+      toolName: "pack_capture_evidence",
+      arguments: {},
+    });
+    maskNextCapture = false;
+    assert.equal(typeof raw, "string", JSON.stringify(raw));
+    return JSON.parse(raw as string) as { evidenceId: string; review: string };
+  };
+  const accept = async (evidenceId: string) => {
+    const current = service.currentSnapshot(base.window)!;
+    const receipt = current.selectedEvidence.find((item) => item.evidenceId === evidenceId)!;
+    return service.decideAgentEvidence(base.window, {
+      schemaVersion: 1,
+      binding: makeBinding(current),
+      evidenceId,
+      sha256: receipt.sha256,
+      decision: "accept",
+      groupTextReviewed: true,
+    });
+  };
+
+  const oldCapture = await capture(false);
+  await accept(oldCapture.evidenceId);
+  snapshot = service.currentSnapshot(base.window)!;
+  assert.ok(snapshot.candidate!.output.selectedEvidenceIds.includes(oldCapture.evidenceId),
+    JSON.stringify({
+      selected: snapshot.candidate!.output.selectedEvidenceIds,
+      receipts: snapshot.selectedEvidence,
+    }));
+  const output = structuredClone(snapshot.candidate!.output);
+  output.files = [
+    ...output.files,
+    {
+      path: "DESIGN.md",
+      role: "design",
+      content: "# Design\n\n## Page and form patterns\n\n- Overview heading.",
+    },
+    {
+      path: "design/patterns.json",
+      role: "design",
+      content: JSON.stringify({
+        schemaVersion: 1,
+        patterns: [{
+          patternId: "overview-pattern",
+          name: "Overview",
+          type: "detail-overview",
+          componentIds: ["overview"],
+          tokenIds: [],
+          evidence: [{
+            sourceUrl: address,
+            evidenceId: oldCapture.evidenceId,
+            profileId: "desktop-light",
+            stateId: "default",
+          }],
+          layouts: [{
+            profileId: "desktop-light",
+            stateId: "default",
+            breakpoint: { minWidth: 320, maxWidth: 1280 },
+            regions: [],
+            placements: [],
+            form: null,
+          }],
+        }],
+      }),
+    },
+  ];
+  snapshot = open.service.replaceCandidate(output, makeBinding(snapshot));
+  await service.saveCandidate(base.window, makeBinding(snapshot));
+
+  const comparison = {
+    status: "differences-found" as const,
+    threshold: 0.05,
+    colorThreshold: 0.1,
+    width: 4,
+    height: 4,
+    comparedPixels: 10,
+    differingPixels: 2,
+    differingPixelRatio: 0.2,
+    maskedPixels: 1,
+    maskedPixelRatio: 0.1,
+    dimensionDelta: { width: 0, height: 0 },
+    gap: "The heading changed.",
+    overlayPng: null,
+  };
+  snapshot = await open.service.recordFidelityComparison(makeBinding(service.currentSnapshot(base.window)!), {
+    evidenceId: oldCapture.evidenceId,
+    componentId: "overview",
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array(png),
+    comparison: {
+      ...comparison,
+      textDifferences: [{ text: "Heading", property: "missing", source: "Old heading", preview: null }],
+    },
+  });
+  snapshot = await open.service.recordPatternFidelityComparison(makeBinding(snapshot), {
+    evidenceId: oldCapture.evidenceId,
+    patternId: "overview-pattern",
+    profileId: "desktop-light",
+    stateId: "default",
+    status: "differences-found",
+    previewPng: new Uint8Array(png),
+    comparison,
+    structureDifferences: [{ field: "text", expected: "Old heading", actual: "New heading" }],
+  });
+  await service.saveCandidate(base.window, makeBinding(snapshot));
+  const savedWithComparisons = (await disk.loadWorkspace(snapshot.workspaceId))!;
+  const comparisonPaths = [
+    ...snapshot.fidelity!.flatMap((item) => item.evidencePaths),
+    ...snapshot.patternFidelity!.flatMap((item) => item.evidencePaths),
+  ].filter((file) => file.endsWith("-comparison.json"));
+  assert.equal(comparisonPaths.length, 2);
+
+  const newCapture = await capture(true);
+  return {
+    base,
+    disk,
+    service,
+    open,
+    oldCapture,
+    newCapture,
+    savedWithComparisons,
+    comparisonPaths,
+    accept,
+    failNextWorkspacePointer: () => { failWorkspacePointer = true; },
+  };
+}
+
+function assertSavedFidelityComparisonArtifacts(
+  stored: PackStoredWorkspaceV1,
+  comparisonPaths: string[],
+): void {
+  const paths = new Set(comparisonPaths);
+  assert.equal(paths.size, 2);
+  for (const filePath of paths) {
+    const file = stored.draftPackage!.files.find((item) => item.path === filePath);
+    const record = stored.draftPackage!.manifest.files.find((item) => item.path === filePath);
+    assert.ok(file, filePath);
+    assert.ok(record, filePath);
+    assert.equal(record.byteCount, file.bytes.byteLength);
+    assert.equal(record.sha256, sha256(file.bytes));
+    const comparison = JSON.parse(new TextDecoder().decode(file.bytes)) as {
+      evidenceId: string; status: string;
+    };
+    assert.equal(comparison.evidenceId, stored.snapshot.fidelity![0]!.evidenceId);
+    assert.equal(comparison.status, "differences-found");
+  }
+  assert.equal(stored.snapshot.fidelity![0]!.status, "differences-found");
+  assert.equal(stored.snapshot.patternFidelity![0]!.status, "differences-found");
+}
+
+test("real PackStore retains two fidelity comparisons and links a masked accepted capture group", async (t) => {
+  const h = await realPackCaptureReviewHarness(t);
+  const pending = h.service.currentSnapshot(h.base.window)!;
+  assert.equal(pending.selectedEvidence.find((item) =>
+    item.evidenceId === h.newCapture.evidenceId)?.autoMask?.status, "masked");
+  const pendingGroup = pending.selectedEvidence.filter((item) =>
+    item.groupId === h.newCapture.evidenceId);
+  assert.equal(pendingGroup.length, 3);
+  assert.equal(pendingGroup.filter((item) =>
+    item.representation === "dom" || item.representation === "styles").every((item) =>
+    item.review === "pending"), true);
+
+  const accepted = await h.accept(h.newCapture.evidenceId);
+  const linked = accepted.candidate!.output.components.find((item) => item.componentId === "overview")!;
+  const acceptedGroup = accepted.selectedEvidence.filter((item) =>
+    item.groupId === h.newCapture.evidenceId);
+  assert.equal(acceptedGroup.length, 3);
+  assert.ok(acceptedGroup.every((item) => item.review === "reviewed"));
+  assert.ok(acceptedGroup.every((item) => linked.evidenceIds.includes(item.evidenceId)));
+  assert.ok(accepted.selectedEvidence.every((item) =>
+    accepted.candidate!.output.selectedEvidenceIds.includes(item.evidenceId)));
+
+  const stored = (await h.disk.loadWorkspace(accepted.workspaceId))!;
+  assert.deepEqual(
+    stored.snapshot.fidelity,
+    h.savedWithComparisons.snapshot.fidelity,
+  );
+  assert.deepEqual(
+    stored.snapshot.patternFidelity,
+    h.savedWithComparisons.snapshot.patternFidelity,
+  );
+  assertSavedFidelityComparisonArtifacts(stored, h.comparisonPaths);
+
+  h.service.close(h.base.window);
+  await h.service.load(h.base.window, stored.snapshot.workspaceId);
+  const reopened = h.service.currentSnapshot(h.base.window)!;
+  assert.deepEqual(reopened.fidelity, stored.snapshot.fidelity);
+  assert.deepEqual(reopened.patternFidelity, stored.snapshot.patternFidelity);
+  assert.ok(reopened.selectedEvidence.filter((item) =>
+    item.groupId === h.newCapture.evidenceId).every((item) => item.review === "reviewed"));
+  h.base.destroy();
+});
+
+test("real PackStore rolls back a failed review save and retries once from pending evidence", async (t) => {
+  const h = await realPackCaptureReviewHarness(t);
+  const current = h.service.currentSnapshot(h.base.window)!;
+  const receipt = current.selectedEvidence.find((item) => item.evidenceId === h.newCapture.evidenceId)!;
+  const saveDraft = h.disk.saveDraft.bind(h.disk);
+  let saves = 0;
+  h.disk.saveDraft = (async (...args: Parameters<typeof saveDraft>) => {
+    saves += 1;
+    return saveDraft(...args);
+  }) as typeof saveDraft;
+  h.failNextWorkspacePointer();
+
+  await assert.rejects(h.service.decideAgentEvidence(h.base.window, {
+    schemaVersion: 1,
+    binding: makeBinding(current),
+    evidenceId: receipt.evidenceId,
+    sha256: receipt.sha256,
+    decision: "accept",
+    groupTextReviewed: true,
+  }), /workspace pointer could not be replaced/u);
+  const afterFailure = h.service.currentSnapshot(h.base.window)!;
+  assert.equal(afterFailure.revision, current.revision);
+  assert.deepEqual(afterFailure.fidelity, current.fidelity);
+  assert.equal(afterFailure.selectedEvidence.find((item) =>
+    item.evidenceId === h.newCapture.evidenceId)?.review, "auto-masked");
+  assert.ok(afterFailure.selectedEvidence.filter((item) =>
+    item.groupId === h.newCapture.evidenceId &&
+    (item.representation === "dom" || item.representation === "styles"))
+    .every((item) => item.review === "pending"));
+  assert.ok(h.service.listEvidence(h.base.window).filter((item) =>
+    item.receipt.groupId === h.newCapture.evidenceId &&
+    (item.receipt.representation === "dom" || item.receipt.representation === "styles"))
+    .every((item) => item.receipt.review === "pending"));
+  const diskPending = (await h.disk.loadWorkspace(current.workspaceId))!;
+  assert.ok(diskPending.snapshot.selectedEvidence.filter((item) =>
+    item.groupId === h.newCapture.evidenceId &&
+    (item.representation === "dom" || item.representation === "styles"))
+    .every((item) => item.review === "pending"));
+
+  await h.accept(h.newCapture.evidenceId);
+  assert.equal(saves, 2);
+  const stored = (await h.disk.loadWorkspace(current.workspaceId))!;
+  assert.ok(stored.snapshot.selectedEvidence.filter((item) =>
+    item.groupId === h.newCapture.evidenceId).every((item) => item.review === "reviewed"));
+  assertSavedFidelityComparisonArtifacts(stored, h.comparisonPaths);
+  h.base.destroy();
+});
+
+test("real PackStore rejects a review when a fidelity comparison artifact was changed", async (t) => {
+  const h = await realPackCaptureReviewHarness(t);
+  const snapshot = h.service.currentSnapshot(h.base.window)!;
+  const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === h.newCapture.evidenceId)!;
+  const draft = (h.open.service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
+  const comparison = draft.files.find((item) => item.path === h.comparisonPaths[0])!;
+  comparison.bytes = new TextEncoder().encode("{\"tampered\":true}");
+
+  await assert.rejects(h.service.decideAgentEvidence(h.base.window, {
+    schemaVersion: 1,
+    binding: makeBinding(snapshot),
+    evidenceId: receipt.evidenceId,
+    sha256: receipt.sha256,
+    decision: "accept",
+    groupTextReviewed: true,
+  }), (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    assert.match(message, new RegExp(h.comparisonPaths[0]!.replaceAll("/", "\\/"), "u"));
+    assert.match(message, /missing or changed|File size or SHA-256 mismatch/u);
+    return true;
+  });
+  const afterFailure = h.service.currentSnapshot(h.base.window)!;
+  assert.deepEqual(afterFailure.selectedEvidence, snapshot.selectedEvidence);
+  assert.deepEqual(afterFailure.fidelity, snapshot.fidelity);
+  assert.deepEqual(afterFailure.patternFidelity, snapshot.patternFidelity);
+  h.base.destroy();
+});
+
+test("an affected saved draft reopens with recorded comparisons before review", async (t) => {
+  const h = await realPackCaptureReviewHarness(t);
+  const current = (await h.disk.loadWorkspace(h.service.currentSnapshot(h.base.window)!.workspaceId))!;
+  h.service.close(h.base.window);
+  const reopened = (await h.service.load(h.base.window, current.snapshot.workspaceId))!;
+  assert.deepEqual(reopened.fidelity, current.snapshot.fidelity);
+  assert.deepEqual(reopened.patternFidelity, current.snapshot.patternFidelity);
+  assert.equal(reopened.fidelity?.[0]?.evidenceId, h.oldCapture.evidenceId);
+  assert.equal(reopened.fidelity?.[0]?.status, "differences-found");
+  assert.equal(reopened.patternFidelity?.[0]?.status, "differences-found");
+  assertSavedFidelityComparisonArtifacts({
+    ...current, snapshot: reopened,
+  }, h.comparisonPaths);
+  await h.accept(h.newCapture.evidenceId);
+  const accepted = (await h.disk.loadWorkspace(current.snapshot.workspaceId))!;
+  assertSavedFidelityComparisonArtifacts(accepted, h.comparisonPaths);
+  h.base.destroy();
 });
 
 async function captureReviewAutopilotHarness(

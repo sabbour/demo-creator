@@ -760,8 +760,22 @@ export class PackStore {
       ...(persistedDirectorCreation ? { directorCreation: persistedDirectorCreation } : {}),
     }), "utf8");
     assertOwnerCurrent?.();
-    await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true, assertOwnerCurrent);
-    await this.pruneCandidateSnapshots(snapshot.workspaceId);
+    try {
+      await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true, assertOwnerCurrent);
+    } catch (error) {
+      if (!existingDraft) {
+        try {
+          const staged = await this.readRegularFile(draftPath);
+          if (staged?.equals(storedDraft)) await this.fileSystem.unlink(draftPath);
+        } catch (cleanupError) {
+          console.error("Pack candidate staging cleanup failed:", cleanupError);
+        }
+      }
+      throw error;
+    }
+    await this.pruneCandidateSnapshots(snapshot.workspaceId).catch((error) => {
+      console.error("Pack candidate snapshot pruning failed:", error);
+    });
   }
 
   private async commitBrief(

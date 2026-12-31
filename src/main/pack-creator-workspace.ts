@@ -11819,23 +11819,21 @@ export class PackCreatorWorkspaceService {
       throw new Error("This capture changed or cannot take that review decision.");
     }
     const review = decision.decision === "accept" ? "reviewed" : "rejected";
-    const updated = workspace.service.setDraftEvidenceReview(
+    const updated = await workspace.service.saveDraftEvidenceReview(
       decision.evidenceId, review, workspaceBinding(snapshot),
       decision.groupTextReviewed !== undefined
         ? { groupTextReviewed: decision.groupTextReviewed }
-        : undefined);
-    workspace.evidenceStore.updateReview(decision.evidenceId, review);
-    if (review === "rejected" || decision.groupTextReviewed) {
-      const groupKey = receipt.groupId ?? receipt.evidenceId;
-      for (const item of snapshot.selectedEvidence) {
-        if (item.groupId === groupKey && (item.representation === "dom" || item.representation === "styles") &&
-            item.review !== "rejected") {
-          workspace.evidenceStore.updateReview(item.evidenceId, review);
+        : undefined,
+      () => this.assertSaveOwnerCurrent(window, workspace, workspaceBinding(snapshot)),
+      (committed) => {
+        for (const item of committed.selectedEvidence) {
+          const previous = snapshot.selectedEvidence.find((receipt) => receipt.evidenceId === item.evidenceId);
+          if (previous && previous.review !== item.review &&
+              (item.review === "reviewed" || item.review === "rejected")) {
+            workspace.evidenceStore.updateReview(item.evidenceId, item.review);
+          }
         }
-      }
-    }
-    if (updated.candidate) await workspace.service.saveDraft(workspaceBinding(updated));
-    else await workspace.service.saveBrief(workspaceBinding(updated));
+      });
     const current = workspace.service.currentSnapshot();
     const continuation = this.componentContinuations.get(window);
     const pause = continuation?.waitingForReview;

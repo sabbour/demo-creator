@@ -60,6 +60,7 @@ class MemoryFileSystem implements PackStoreFileSystem {
   readonly readCounts = new Map<string, number>();
   workspaceReads = 0;
   failNextWorkspaceRename = false;
+  failNextWorkspaceReaddir = false;
   renameFailures = new Map<string, string[]>();
   readonly renameAttempts = new Map<string, number>();
   blockCandidateRead: (() => Promise<void>) | null = null;
@@ -86,6 +87,10 @@ class MemoryFileSystem implements PackStoreFileSystem {
 
   async readdir(directory: string) {
     const root = path.resolve(directory);
+    if (this.failNextWorkspaceReaddir && path.basename(path.dirname(root)) === "pack-workspaces") {
+      this.failNextWorkspaceReaddir = false;
+      throw new Error("Synthetic workspace pruning failure.");
+    }
     if (!this.directories.has(root)) throw Object.assign(new Error("Missing directory."), { code: "ENOENT" });
     const names = new Set<string>();
     for (const candidate of this.directories) {
@@ -1996,6 +2001,33 @@ test("draft saves prune snapshots to the current candidate and retention limit",
       ))}.json`),
     true,
   );
+});
+
+test("candidate pruning failure does not fail a committed workspace save", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-store-pruning-failure-root", fileSystem);
+  const workspace = makeWorkspace();
+  const candidate = makeCandidate(workspace);
+  const service = new PackCreatorService(workspace, {
+    model: { isModelAvailable: () => true, async generatePackCandidate() { return candidate; } },
+    evidenceReader: {
+      async read(receipt) { return makeEvidenceMap(workspace.selectedEvidence).get(receipt.evidenceId)!; },
+    },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service);
+  await service.saveDraft(makeBinding(generated));
+  const next = service.replaceCandidate({
+    ...candidate, files: candidate.files.map((file) => file.path === "src/Overview.tsx"
+      ? { ...file, content: 'export default function Overview() { return <main>Next</main>; }' } : file),
+  }, makeBinding(generated));
+  fileSystem.failNextWorkspaceReaddir = true;
+  await service.saveDraft(makeBinding(next));
+  assert.equal(service.isPersisted(), true);
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(loaded?.snapshot.candidate?.contentHash, next.candidate?.contentHash);
+  assert.equal(loaded?.snapshot.revision, next.revision);
 });
 
 test("active readers protect the candidate they are loading until the read finishes", async () => {
