@@ -461,41 +461,39 @@ export async function runElectronStartupSmoke(window: BrowserWindow, projectFile
 }
 
 async function runProviderSettingsSmoke(window: BrowserWindow): Promise<void> {
-  await evaluate(window, `return window.demoCreator.saveCustomModelEndpoint({
-    endpoint: {
-      id: "saved-fixture",
-      name: "Saved fixture",
-      type: "openai",
-      role: "chat",
-      wireApi: "completions",
-      baseUrl: "https://fixture.example.test/v1",
-      auth: "none",
-      models: [{
-        id: "fixture-model",
-        deployment: "fixture-model",
-        label: "Fixture model",
-        capabilities: {
-          structuredOutput: false,
-          toolCalling: false,
-          vision: { enabled: false },
-          reasoningEfforts: []
-        },
-        limits: {
-          maxPromptTokens: 1000,
-          maxContextWindowTokens: 2000,
-          maxOutputTokens: 500
-        }
-      }]
-    },
-    keyAction: "clear",
-    customHeadersAction: "clear"
-  });`);
   await waitFor(window, 'document.querySelector("#settings-button")', "Settings command");
   await clickSelectorByPointer(window, "#settings-button");
   await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "Settings dialog");
-  await waitFor(window, 'document.querySelector("#chat-edit-saved-fixture")',
-    "saved endpoint Edit action");
-  await clickSelectorByPointer(window, "#chat-edit-saved-fixture");
+  await clickSelector(window, "#chat-add-endpoint");
+  await evaluate(window, `
+    const setInput = (id, value) => {
+      const host = document.querySelector("#" + id);
+      const input = host?.matches("input") ? host : host?.querySelector("input");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    setInput("chat-endpoint-name", "Saved fixture");
+    setInput("chat-endpoint-url", "https://fixture.example.test/v1");
+    setInput("chat-model-0-id", "fixture-model");
+    setInput("chat-model-0-label", "Fixture model");
+    setInput("chat-model-0-deployment", "fixture-model");
+    setInput("chat-model-0-modelId", "gpt-4.1");
+    const form = document.querySelector("#chat-endpoint-name")?.closest("form");
+    [...form.querySelectorAll("button")].find(button =>
+      button.textContent?.trim() === "Save endpoint")?.click();
+    return true;
+  `);
+  await waitFor(window,
+    'document.querySelector(".custom-model-endpoint-group[aria-label=\'Saved fixture\']")',
+    "saved endpoint row");
+  const editId = await evaluate<string>(window, `
+    const group = document.querySelector(".custom-model-endpoint-group[aria-label='Saved fixture']");
+    const edit = [...group.querySelectorAll("button")]
+      .find(button => button.textContent?.trim() === "Edit");
+    edit.id ||= "chat-edit-saved-fixture";
+    return edit.id;
+  `);
+  await clickSelector(window, `#${editId}`);
   await waitFor(window, 'document.querySelector("#chat-endpoint-name")', "saved endpoint editor");
   await evaluate(window, `
     const form = document.querySelector("#chat-endpoint-name")?.closest("form");
@@ -503,7 +501,7 @@ async function runProviderSettingsSmoke(window: BrowserWindow): Promise<void> {
       button.textContent?.trim() === "Cancel")?.click();
     return true;
   `);
-  await waitFor(window, 'Boolean(document.activeElement?.closest("#chat-edit-saved-fixture"))',
+  await waitFor(window, `document.activeElement?.id === ${JSON.stringify(editId)}`,
     "saved endpoint Edit focus restoration");
   for (const width of [1280, 640]) {
     window.setContentSize(width, 900);
@@ -550,13 +548,31 @@ async function runProviderSettingsSmoke(window: BrowserWindow): Promise<void> {
         `return Boolean(document.activeElement?.closest("#${role}-endpoint-name"))`),
         true, "Validation must focus the field.");
       await captureSmokeScreenshot(window, `provider-settings-${role}-${width}.png`);
+      if (role === "chat" && width === 1280) {
+        const savedCopy = await evaluate<{ height: number; width: number }>(window, `
+          const group = document.querySelector(
+            ".custom-model-endpoint-group[aria-label='Saved fixture']");
+          const heading = group?.querySelector(".settings-row-label");
+          const copy = heading?.closest(".settings-connection-copy");
+          const rect = heading?.getBoundingClientRect();
+          const copyRect = copy?.getBoundingClientRect();
+          return { height: rect?.height ?? 0, width: copyRect?.width ?? 0 };
+        `);
+        assert.ok(savedCopy.height <= 40 && savedCopy.width >= 150,
+          "Saved endpoint name must remain readable in the wide list.");
+      }
       assert.deepEqual(await evaluate(window, `
         const dialog = document.querySelector("#settings-dialog");
+        const content = document.querySelector(".settings-content");
+        const custom = document.querySelector("#custom-model-settings");
         return {
           page: document.documentElement.scrollWidth > innerWidth,
-          dialog: dialog.scrollWidth > dialog.clientWidth + 1
+          dialog: dialog.scrollWidth > dialog.clientWidth + 1,
+          content: content.scrollWidth > content.clientWidth + 1,
+          custom: custom.scrollWidth > custom.clientWidth + 1
         };
-      `), { page: false, dialog: false }, `${role} form must fit ${width}px.`);
+      `), { page: false, dialog: false, content: false, custom: false },
+      `${role} form must fit ${width}px.`);
       await evaluate(window, `
         const form = document.querySelector("#${role}-endpoint-name")?.closest("form");
         [...form.querySelectorAll("button")]
