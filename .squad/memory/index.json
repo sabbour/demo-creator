@@ -88,5 +88,25 @@
     "status": "active",
     "createdAt": "2026-12-03T10:12:24.277Z",
     "updatedAt": "2026-12-03T10:12:24.277Z"
+  },
+  {
+    "id": "59e5f5f6-d967-402c-964f-b1b5d6d64dd7",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "Fit content to the canvas pane",
+    "path": ".squad\\decisions\\inbox\\user-via-copilot-fit-content-to-the-canvas-pane-59e5f5f6.md",
+    "status": "active",
+    "createdAt": "2026-12-30T22:14:27.631Z",
+    "updatedAt": "2026-12-30T22:14:27.631Z"
+  },
+  {
+    "id": "a2b629a6-02f9-474e-9f1b-046400ae23f5",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "Use Impeccable across canvases",
+    "path": ".squad\\decisions\\inbox\\user-via-copilot-use-impeccable-across-canvases-a2b629a6.md",
+    "status": "active",
+    "createdAt": "2026-12-30T22:17:28.921Z",
+    "updatedAt": "2026-12-30T22:17:28.921Z"
   }
 ]
