@@ -2328,7 +2328,7 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
-    void demoVideoExport.closeOwner(window.webContents.id).catch(() => undefined);
+    void demoVideoExport.closeOwner(windowContents.id).catch(() => undefined);
     packWorkspaces.closeForWindow(window as ReferenceBrowserWindow);
     agentCursorOverlays.get(window.id)?.dispose();
     agentCursorOverlays.delete(window.id);
