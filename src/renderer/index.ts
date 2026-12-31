@@ -3062,6 +3062,7 @@ const customModelsPane = customModelSettings({
       ok: result.ok,
       ready: result.ready ?? result.ok,
       message: result.message,
+      ...(result.field ? { field: result.field } : {}),
     };
   },
   decision: {

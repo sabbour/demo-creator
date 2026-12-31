@@ -282,6 +282,8 @@ agents share a compact Browser snapshot to reduce repeated reads.
   secret from the old binding.
   Show a specific next action for validation, storage, authentication,
   deployment, response, rate limit, timeout, or service errors.
+  Distinguish a first missing key from a saved key that must be re-entered.
+  Show safe, actionable messages instead of raw provider errors or stacks.
   Bind the result to the tested credential binding, model, capabilities,
   and credential revision.
   Changing any of these clears readiness for that binding. Discard late
@@ -332,7 +334,8 @@ agents share a compact Browser snapshot to reduce repeated reads.
   connection** keep the entered endpoint and deployment through a redraw,
   a failed request, and an immediate switch between actions. If either field
   is blank or contains only whitespace, show an error beside that field and
-  do not send the action. A successful Save clears only the key input; Test
+  do not send the action. Validate the URL before sending either action.
+  Editing a field or credential clears a prior test result. A successful Save clears only the key input; Test
   keeps a draft key for later Save. A saved key is reported separately from
   tested readiness: a saved connection before its first passing test shows a saved key and
   does not enable the browser driver. Closing Settings discards unsaved

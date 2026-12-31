@@ -113,7 +113,7 @@ test("repeated identical provider audio receives distinct test tokens", async ()
   await service.checkAccount(signal);
   const first = await service.test(request, signal);
   service.cancelRequest(request.requestId);
-  await assert.rejects(service.save(first.testRevision), /not tested/);
+  await assert.rejects(service.save(first.testRevision), /Test the current Narration selection before saving/);
   const second = await service.test({ ...request, requestId: "next" }, signal);
   assert.notEqual(first.testRevision, second.testRevision);
   service.cancelRequest(request.requestId);
@@ -159,7 +159,7 @@ test("save requires the exact tested revision and synthesis rejects stale revisi
   const service = new SpeechNarrationService(store, provider);
   await service.checkAccount(signal);
   const tested = await service.test(request, signal);
-  await assert.rejects(service.save("f".repeat(64)), /changed or was not tested/);
+  await assert.rejects(service.save("f".repeat(64)), /Test the current Narration selection before saving/);
   await service.save(tested.testRevision);
   const saved = store.value!;
   assert.equal((await service.getStatus()).ready, true);
@@ -232,7 +232,7 @@ test("a failed identity check revokes Save even after switching back", async () 
   const tested = await service.test(request, signal);
   await assert.rejects(service.save(tested.testRevision), /Azure account changed/);
   provider.assertIdentity = async () => {};
-  await assert.rejects(service.save(tested.testRevision), /not tested/);
+  await assert.rejects(service.save(tested.testRevision), /Test the current Narration selection before saving/);
   await assert.rejects(service.test(request, signal), /Check the Azure account/);
   assert.equal(provider.calls, 1);
   assert.equal(store.value, null);
@@ -286,7 +286,7 @@ test("cancels tests and synthesis without retrying billable work", async () => {
   controller.abort(new Error("cancelled by author"));
   await assert.rejects(synthesis, /cancelled by author/);
   assert.equal(provider.calls, 1);
-  await assert.rejects(service.save("f".repeat(64)), /changed or was not tested/);
+  await assert.rejects(service.save("f".repeat(64)), /Test the current Narration selection before saving/);
 });
 
 test("bounds request time and rejects invalid provider failures safely", async () => {

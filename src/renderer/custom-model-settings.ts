@@ -12,6 +12,7 @@ import { createRoot } from "react-dom/client";
 import type { ModelChoice } from "../shared/ipc.js";
 import { modelPicker, type ComposerSettingsState } from "./composer-settings.js";
 import type { CustomModelEndpoint, CustomModelEntry } from "../shared/app-settings.js";
+import { settingsErrorText } from "./renderer-error-text.js";
 
 export interface RendererCustomModel {
   id: string;
@@ -131,14 +132,18 @@ export interface CustomEndpointFormValues {
     "key" | "id" | "label" | "deployment" | "modelId">>;
 }
 
-const errorText = (error: unknown): string =>
-  error instanceof Error ? error.message : "The endpoint could not be saved.";
+const errorText = (error: unknown, fallback = "The endpoint could not be saved.", secrets: string[] = []): string =>
+  error instanceof EndpointFieldError && !secrets.some(secret => secret.trim() && error.message.includes(secret.trim()))
+    ? error.message : settingsErrorText(error, fallback, secrets);
 
-const errorField = (error: unknown): string | null =>
-  typeof error === "object" && error !== null &&
-  "field" in error && typeof error.field === "string"
-    ? error.field
-    : null;
+const errorField = (error: unknown): string | null => {
+  if (typeof error === "object" && error !== null && "field" in error && typeof error.field === "string") return error.field;
+  const message = error instanceof Error ? error.message : "";
+  if (message.startsWith("Endpoint ")) return "baseUrl";
+  if (message.startsWith("Enter up to 16 unique custom headers")) return "customHeaders";
+  if (message.startsWith("Enter a valid API key")) return "key";
+  return null;
+};
 
 function newModelDraft(): CustomEndpointModelDraft {
   return {
@@ -196,7 +201,9 @@ function endpointFromDraft(
   const name = draft.name.trim();
   const baseUrl = draft.baseUrl.trim();
   if (!name) throw new EndpointFieldError("Enter an endpoint name.", "name");
+  if (name.length > 100) throw new EndpointFieldError("Use an endpoint name with 100 characters or fewer.", "name");
   if (!baseUrl) throw new EndpointFieldError("Enter an endpoint URL.", "baseUrl");
+  if (baseUrl.length > 500) throw new EndpointFieldError("Use an endpoint URL with 500 characters or fewer.", "baseUrl");
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(baseUrl);
@@ -206,7 +213,12 @@ function endpointFromDraft(
   if (parsedUrl.protocol !== "https:") {
     throw new EndpointFieldError("The endpoint URL must use HTTPS.", "baseUrl");
   }
+  if (parsedUrl.username || parsedUrl.password || parsedUrl.port && parsedUrl.port !== "443" ||
+      parsedUrl.search || parsedUrl.hash) {
+    throw new EndpointFieldError("Use an HTTPS endpoint URL without credentials, a custom port, a query, or a fragment.", "baseUrl");
+  }
   if (draft.models.length === 0) throw new EndpointFieldError("Add at least one model.", "models");
+  if (draft.models.length > 64) throw new EndpointFieldError("Use up to 64 models per endpoint.", "models");
 
   const seenIds = new Set<string>();
   const models = draft.models.map((model, index): CustomModelEntry => {
@@ -215,15 +227,21 @@ function endpointFromDraft(
     const deployment = model.deployment.trim();
     const modelId = model.modelId.trim();
     if (!id) throw new EndpointFieldError(`Enter an ID for model ${index + 1}.`, `model-${index}-id`);
+    if (id.length > 128 || !/^[A-Za-z0-9._-]+$/.test(id)) {
+      throw new EndpointFieldError(`Use up to 128 letters, numbers, dots, underscores, or hyphens for model ${index + 1}.`, `model-${index}-id`);
+    }
     if (!label) {
       throw new EndpointFieldError(`Enter a display name for model ${index + 1}.`, `model-${index}-label`);
     }
+    if (label.length > 128) throw new EndpointFieldError(`Use 128 characters or fewer for model ${index + 1}.`, `model-${index}-label`);
     if (!deployment) {
       throw new EndpointFieldError(
         `Enter a service model or deployment for model ${index + 1}.`,
         `model-${index}-deployment`,
       );
     }
+    if (deployment.length > 128) throw new EndpointFieldError(`Use 128 characters or fewer for the deployment of model ${index + 1}.`, `model-${index}-deployment`);
+    if (modelId.length > 128) throw new EndpointFieldError(`Use 128 characters or fewer for the base model ID of model ${index + 1}.`, `model-${index}-modelId`);
     if (seenIds.has(id)) {
       throw new EndpointFieldError(
         `Model ID "${id}" is used more than once in this endpoint.`,
@@ -422,11 +440,13 @@ export class CustomEndpointSettingsController {
 
   async save(): Promise<boolean> {
     if (!this.draft) return false;
+    const draft = this.draft;
+    const revision = this.revision;
     this.error = "";
     this.fieldErrors = {};
     try {
       if (!this.validateDraftCredentials()) return false;
-      const endpoint = endpointFromDraft(this.draft, this.role);
+      const endpoint = endpointFromDraft(draft, this.role);
       const credentials = this.credentials();
       if (this.api.saveEndpoint) {
         await this.api.saveEndpoint(endpoint, credentials);
@@ -437,13 +457,20 @@ export class CustomEndpointSettingsController {
         }
         await this.api.save(endpoint, credentials.apiKey);
       }
-      this.draft.apiKey = "";
-      this.draft.customHeaders = "";
+      if (this.draft !== draft) return false;
+      if (this.revision !== revision) {
+        await this.refresh();
+        this.error = "Settings changed. Save again to keep your edits.";
+        return false;
+      }
+      draft.apiKey = "";
+      draft.customHeaders = "";
       this.draft = null;
       await this.refresh();
       return true;
     } catch (error) {
-      this.error = errorText(error);
+      if (this.draft !== draft || this.revision !== revision) return false;
+      this.error = errorText(error, "The endpoint could not be saved.", [draft.apiKey, draft.customHeaders]);
       const field = error instanceof EndpointFieldError ? error.field : errorField(error);
       if (field) this.fieldErrors[field] = this.error;
       return false;
@@ -478,12 +505,20 @@ export class CustomEndpointSettingsController {
             message: await this.api.test(endpoint.id, model.id, credentials.apiKey),
           };
       if (this.draft !== draft || this.revision !== revision) return null;
+      result.message = settingsErrorText(result.message, "The model connection could not be tested.", [
+        credentials.apiKey ?? "", credentials.customHeaders ?? "",
+      ]);
       draft.testResults[modelKey] = result;
-      if (result.field && !result.ok) this.fieldErrors[result.field] = result.message;
+      if (result.field && !result.ok) {
+        const field = result.field === "endpoint" ? "baseUrl"
+          : result.field === "key" ? credentials.keyAction === "replace" ? "key" : "keyAction"
+          : result.field === "deployment" ? `model-${draft.models.indexOf(model)}-deployment` : result.field;
+        this.fieldErrors[field] = result.message;
+      }
       return result;
     } catch (error) {
       if (this.draft !== draft || this.revision !== revision) return null;
-      this.error = errorText(error);
+      this.error = errorText(error, "The model connection could not be tested.", [draft.apiKey, draft.customHeaders]);
       const field = error instanceof EndpointFieldError ? error.field : errorField(error);
       if (field) this.fieldErrors[field] = this.error;
       return { ok: false, ready: false, message: this.error };
@@ -514,7 +549,7 @@ export class CustomEndpointSettingsController {
     if (this.draft?.providerType === "anthropic" &&
         (credentials.keyAction === "clear" ||
           (credentials.keyAction === "keep" && !this.draft.original?.keySaved))) {
-      this.error = "Anthropic endpoints require an API key.";
+      this.error = "Enter an API key for the Anthropic endpoint. Choose Replace to enter it.";
       this.fieldErrors.keyAction = this.error;
       return false;
     }
@@ -523,8 +558,18 @@ export class CustomEndpointSettingsController {
       this.fieldErrors.key = this.error;
       return false;
     }
+    if (credentials.apiKey && credentials.apiKey.length > 4096) {
+      this.error = "Use an API key with 4096 characters or fewer.";
+      this.fieldErrors.key = this.error;
+      return false;
+    }
     if (credentials.customHeadersAction === "replace" && !credentials.customHeaders) {
       this.error = "Enter replacement custom headers.";
+      this.fieldErrors.customHeaders = this.error;
+      return false;
+    }
+    if (credentials.customHeaders && credentials.customHeaders.length > 100_000) {
+      this.error = "Use custom headers with 100000 characters or fewer.";
       this.fieldErrors.customHeaders = this.error;
       return false;
     }
@@ -652,6 +697,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   let hostedEndpointDirty = false;
   let hostedDeploymentDirty = false;
   let hostedFieldErrors: Record<string, string> = {};
+  let hostedRevision = 0;
 
   const queryInput = (element: HTMLElement) =>
     element.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
@@ -690,6 +736,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     } = {},
   ) => {
     if (busy) return;
+    const revision = hostedRevision;
     options.before?.();
     busy = label;
     actionError = "";
@@ -699,8 +746,18 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     try {
       await action();
     } catch (error) {
-      const message = errorText(error);
-      if (options.errorTarget === "hosted") hostedStatus = message;
+      if (options.errorTarget === "hosted" && revision !== hostedRevision) return;
+      const message = errorText(error, options.errorTarget === "hosted"
+        ? label === "Test connection" ? "The Decision-1 connection could not be tested." : "The Decision-1 connection could not be saved."
+        : "The endpoint could not be saved.", [hostedKey, chat.draft?.apiKey ?? "", chat.draft?.customHeaders ?? "",
+          decision.draft?.apiKey ?? "", decision.draft?.customHeaders ?? ""]);
+      if (options.errorTarget === "hosted") {
+        hostedStatus = message;
+        if (/^Endpoint\b/u.test(message)) {
+          hostedFieldErrors.endpoint = message;
+          focus("decision-model-endpoint");
+        }
+      }
       else {
         actionError = message;
         actionErrorRole = options.errorTarget ?? "chat";
@@ -733,6 +790,15 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     ),
   });
 
+  const focusField = (controller: CustomEndpointSettingsController, key: string) => {
+    const field = key.startsWith("model-") ? key
+      : key === "baseUrl" ? "endpoint-url"
+      : key === "keyAction" ? "key-action"
+      : key === "customHeadersAction" ? "headers-action"
+      : `endpoint-${key}`;
+    focus(`${controller.role}-${field}`);
+  };
+
   const fieldError = (controller: CustomEndpointSettingsController, key: string) => {
     const message = controller.fieldErrors[key];
     if (!message) return null;
@@ -749,8 +815,9 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   ) => {
     const message = controller.fieldErrors[key];
     if (!message) return control;
-    queryInput(control)?.setAttribute("aria-invalid", "true");
-    queryInput(control)?.setAttribute("aria-describedby", `${controller.role}-${key}-error`);
+    const input = control.querySelector<HTMLElement>("input, textarea, [role='combobox']");
+    input?.setAttribute("aria-invalid", "true");
+    input?.setAttribute("aria-describedby", `${controller.role}-${key}-error`);
     return control;
   };
   const appendField = (
@@ -881,7 +948,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     let keyAction = draft.keyAction;
     const keyActionControl = createFluentDropdown(
       [
-        { value: "keep", label: "Keep" },
+        { value: "keep", label: draft.original ? "Keep" : "None" },
         { value: "replace", label: "Replace" },
         { value: "clear", label: "Clear" },
       ],
@@ -900,7 +967,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     const key = fluentInput({
       id: `${controller.role}-endpoint-key`,
       type: "password",
-      placeholder: keyAction === "replace" ? "Enter replacement API key" : "API key is kept",
+      placeholder: keyAction === "replace" ? "Enter API key" : draft.original?.keySaved ? "Saved API key is kept" : "No API key",
       autocomplete: "new-password",
       value: draft.apiKey,
       disabled: Boolean(busy) || keyAction !== "replace",
@@ -928,7 +995,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       id: `${controller.role}-endpoint-headers`,
       placeholder: headersAction === "replace"
         ? '{"X-Organization":"value"}'
-        : "Saved headers are kept",
+        : draft.original?.customHeadersSaved ? "Saved headers are kept" : "No custom headers",
       resize: "vertical",
       value: draft.customHeaders,
       disabled: Boolean(busy) || headersAction !== "replace",
@@ -938,7 +1005,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     onInput(key, value => { draft.apiKey = value; controller.markChanged(); });
     onInput(headers, value => { draft.customHeaders = value; controller.markChanged(); });
     appendField(credentialFields, controller, "key", "API key", key,
-      draft.original?.keySaved ? "A saved key is configured." : "No saved key is configured.");
+      draft.original?.keySaved ? "A saved key is configured." : "No saved key is configured. Choose Replace to enter one.");
     appendField(credentialFields, controller, "keyAction", "API key action", keyActionControl);
     appendField(credentialFields, controller, "customHeaders", "Custom headers", headers,
       draft.original?.customHeadersSaved ? "Saved custom headers are configured." : "No saved custom headers are configured.");
@@ -1009,6 +1076,10 @@ export function customModelSettings(api: CustomModelSettingsApi): {
           });
           const result = await controller.test(model.key);
           if (result?.ok) hostedStatus = "";
+          else if (result) {
+            const field = Object.keys(controller.fieldErrors)[0];
+            if (field) focusField(controller, field);
+          }
         },
         { target: controller.role, disabled: controller.testingModelKey === model.key },
       ));
@@ -1064,14 +1135,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
           focus(`${controller.role}-add-endpoint`);
         } else {
           const firstError = Object.keys(controller.fieldErrors)[0];
-          if (firstError) {
-            const field = firstError.startsWith("model-")
-              ? firstError
-              : firstError === "baseUrl"
-                ? "endpoint-url"
-                : `endpoint-${firstError}`;
-            focus(`${controller.role}-${field}`);
-          }
+          if (firstError) focusField(controller, firstError);
         }
       }, { primary: true, target: controller.role }),
       fluentButton("Cancel", {
@@ -1255,10 +1319,15 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       value: hostedKey,
       disabled: Boolean(busy),
     });
+    const clearHostedStatus = () => {
+      hostedRevision++;
+      hostedStatus = "";
+      host.querySelector(".custom-decision-hosted .settings-status")?.remove();
+    };
     const markHostedInvalid = (field: string, control: HTMLElement) => {
       const message = hostedFieldErrors[field];
       if (!message) return;
-      const input = queryInput(control);
+      const input = control.querySelector<HTMLElement>("input, textarea, [role='combobox']");
       input?.setAttribute("aria-invalid", "true");
       input?.setAttribute("aria-describedby", `decision-model-${field}-error`);
     };
@@ -1280,29 +1349,34 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     const clearHostedFieldError = (field: string, control: HTMLElement) => {
       if (!hostedFieldErrors[field]) return;
       delete hostedFieldErrors[field];
-      queryInput(control)?.removeAttribute("aria-invalid");
-      queryInput(control)?.removeAttribute("aria-describedby");
+      const input = control.querySelector<HTMLElement>("input, textarea, [role='combobox']");
+      input?.removeAttribute("aria-invalid");
+      input?.removeAttribute("aria-describedby");
       host.querySelector(`#decision-model-${field}-error`)?.remove();
     };
     onInput(endpoint, value => {
       hostedEndpoint = value;
       hostedEndpointDirty = true;
       clearHostedFieldError("endpoint", endpoint);
+      clearHostedStatus();
     });
     onInput(deployment, value => {
       hostedDeployment = value;
       hostedDeploymentDirty = true;
       clearHostedFieldError("deployment", deployment);
+      clearHostedStatus();
     });
     onInput(key, value => {
       hostedKey = value;
+      clearHostedFieldError("key", key);
+      clearHostedStatus();
     });
     const fields = document.createElement("div");
     fields.className = "custom-model-endpoint-fields";
     fields.append(
       hostedField("endpoint", "Endpoint URL", endpoint),
       hostedField("deployment", "Deployment name", deployment),
-      fluentField("API key", key, hostedKeySaved
+      hostedField("key", "API key", key, hostedKeySaved
         ? "A saved key is configured."
         : "No saved key is configured."),
     );
@@ -1312,12 +1386,14 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     actions.append(
       actionButton("Save connection", async () => {
         if (!validateHostedConnection()) return;
+        const revision = hostedRevision;
         const result = await api.decision?.save(
           hostedEndpoint.trim(),
           hostedDeployment.trim(),
           hostedKey.trim() || undefined,
           hostedConfigRevision,
         );
+        if (revision !== hostedRevision) return;
         hostedKeySaved = result?.keySaved ?? hostedKeySaved;
         hostedKey = "";
         hostedConfigRevision = result?.configRevision ?? hostedConfigRevision;
@@ -1334,12 +1410,22 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       }),
       actionButton("Test connection", async () => {
         if (!validateHostedConnection()) return;
-        hostedStatus = await api.decision?.test(
+        const revision = hostedRevision;
+        const result = await api.decision?.test(
           hostedEndpoint.trim(),
           hostedDeployment.trim(),
           hostedKey.trim() || undefined,
           hostedConfigRevision,
         ) ?? "Decision-1 is not connected.";
+        if (revision !== hostedRevision) return;
+        hostedStatus = errorText(result, "The Decision-1 connection could not be tested.", [hostedKey]);
+        if (/enter (?:the |an )?API key|check the API key/i.test(hostedStatus)) {
+          hostedFieldErrors.key = hostedStatus;
+          focus("decision-model-key");
+        } else if (/deployment was not found|check the deployment/i.test(hostedStatus)) {
+          hostedFieldErrors.deployment = hostedStatus;
+          focus("decision-model-deployment");
+        }
       }, {
         target: "hosted",
         before: () => {
@@ -1379,12 +1465,28 @@ export function customModelSettings(api: CustomModelSettingsApi): {
     hostedFieldErrors = {};
     if (!hostedEndpoint.trim()) {
       hostedFieldErrors.endpoint = "Enter an endpoint URL.";
+    } else if (hostedEndpoint.trim().length > 500) {
+      hostedFieldErrors.endpoint = "Use an endpoint URL with 500 characters or fewer.";
+    } else {
+      try {
+        const value = new URL(hostedEndpoint.trim());
+        if (value.protocol !== "https:") hostedFieldErrors.endpoint = "The endpoint URL must use HTTPS.";
+        else if (value.username || value.password || value.port && value.port !== "443" ||
+            value.search || value.hash) {
+          hostedFieldErrors.endpoint = "Use an HTTPS endpoint URL without credentials, a custom port, a query, or a fragment.";
+        }
+      } catch {
+        hostedFieldErrors.endpoint = "Enter a valid HTTPS endpoint URL.";
+      }
     }
     if (!hostedDeployment.trim()) {
       hostedFieldErrors.deployment = "Enter a deployment name.";
+    } else if (hostedDeployment.trim().length > 128) {
+      hostedFieldErrors.deployment = "Use a deployment name with 128 characters or fewer.";
     }
     const firstError = Object.keys(hostedFieldErrors)[0];
     if (firstError) {
+      hostedStatus = "";
       focus(`decision-model-${firstError}`);
       return false;
     }
@@ -1394,6 +1496,13 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   const refresh = async () => {
     await Promise.all(controllers.map(controller => controller.refresh()));
     const connection = await api.decision?.load();
+    if (!hostedEndpointDirty && !hostedDeploymentDirty &&
+        (connection?.endpoint !== undefined && connection.endpoint !== hostedEndpoint ||
+          connection?.deployment !== undefined && connection.deployment !== hostedDeployment ||
+          !connection && (hostedEndpoint || hostedDeployment) ||
+          connection && hostedKeySaved && !connection.keySaved)) {
+      hostedStatus = "";
+    }
     if (!hostedEndpointDirty) {
       hostedEndpoint = connection?.endpoint ?? "";
     }
@@ -1425,6 +1534,7 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       hostedDeploymentDirty = false;
       hostedFieldErrors = {};
       hostedStatus = "";
+      hostedRevision++;
       actionError = "";
       actionErrorRole = null;
       render();

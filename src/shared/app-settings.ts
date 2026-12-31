@@ -291,6 +291,7 @@ export const connectionTestResultSchema = z.object({
   ok: z.boolean(),
   code: connectionTestErrorCodeSchema,
   message: z.string().min(1).max(500),
+  field: z.enum(["endpoint", "deployment", "key"]).optional(),
 }).strict();
 export type ConnectionTestResult = z.infer<typeof connectionTestResultSchema>;
 

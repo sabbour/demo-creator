@@ -67,14 +67,19 @@ async function openSettings(): Promise<Page> {
         saved: { endpoint: string; deployment: string; keySaved: boolean; configRevision?: string } | null;
         calls: Array<{ action: string; endpoint: string; deployment: string; key: string | undefined; revision: string | undefined }>;
         fail?: "save" | "test";
+        rawFailure?: boolean;
+        customCalls?: number;
+        customField?: boolean;
         delaySave?: boolean;
         releaseSave?: () => void;
+        delayTest?: boolean;
+        releaseTest?: () => void;
         delayLoad?: boolean;
         releaseLoad?: () => void;
         pendingRefresh?: Promise<void>;
       };
     };
-    globals.decisionState = { saved: null, calls: [] };
+    globals.decisionState = { saved: null, calls: [], customCalls: 0 };
     const state = globals.decisionState;
     const waitForSave = async () => {
       if (state.delaySave) await new Promise<void>(resolve => { state.releaseSave = resolve; });
@@ -84,6 +89,12 @@ async function openSettings(): Promise<Page> {
       save: async () => {},
       remove: async () => {},
       test: async () => "",
+      testEndpoint: async () => {
+        state.customCalls = (state.customCalls ?? 0) + 1;
+        if (state.customField) return { ok: false, ready: false, field: "key", message: "Enter an API key to test this connection." };
+        if (state.rawFailure) throw new Error("provider echo fixture-secret");
+        return { ok: true, ready: true, message: "Model connection works." };
+      },
       decision: {
         load: async () => {
           if (state.delayLoad) await new Promise<void>(resolve => { state.releaseLoad = resolve; });
@@ -93,12 +104,15 @@ async function openSettings(): Promise<Page> {
           state.calls.push({ action: "save", endpoint, deployment, key, revision });
           await waitForSave();
           if (state.fail === "save") throw new Error("The connection could not be saved.");
+          if (state.rawFailure) throw new Error(`provider echo ${key}\n    at provider.ts:42:7`);
           state.saved = { endpoint, deployment, keySaved: Boolean(key || state.saved?.keySaved), configRevision: "fixture-revision" };
           return { keySaved: state.saved.keySaved, ...(state.saved.configRevision ? { configRevision: state.saved.configRevision } : {}) };
         },
         test: async (endpoint, deployment, key, revision) => {
           state.calls.push({ action: "test", endpoint, deployment, key, revision });
+          if (state.delayTest) await new Promise<void>(resolve => { state.releaseTest = resolve; });
           if (state.fail === "test") throw new Error("The connection test failed.");
+          if (state.rawFailure) throw new Error(`provider echo ${key}`);
           return "Connection succeeded.";
         },
       },
@@ -215,6 +229,97 @@ test("Decision-1 reports required fields for both actions without sending reques
     await action(page, "Test connection");
     assert.deepEqual(await values(page), [endpoint, deployment, key]);
     assert.deepEqual(await calls(page), [{ action: "test", endpoint, deployment, key, revision: undefined }]);
+  } finally { await page.goto("about:blank"); }
+});
+
+test("Decision-1 validates URLs before requests and clears stale success and raw failures", async () => {
+  const page = await openSettings();
+  try {
+    for (const name of ["Save connection", "Test connection"] as const) {
+      for (const bad of ["not-a-url", "http://resource.example.test", "https://user:password@resource.example.test",
+        `https://resource.example.test/${"x".repeat(500)}`]) {
+        await fill(page, { endpoint: bad, deployment, key });
+        await action(page, name);
+        assert.deepEqual(await calls(page), []);
+        assert.equal(await page.locator("#decision-model-endpoint").getAttribute("aria-invalid"), "true");
+        assert.equal(await page.evaluate(() => document.activeElement?.id), "decision-model-endpoint");
+      }
+    }
+    await fill(page, { endpoint, deployment: "x".repeat(129), key });
+    await action(page, "Test connection");
+    assert.deepEqual(await calls(page), []);
+    assert.equal(await page.locator("#decision-model-deployment").getAttribute("aria-invalid"), "true");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "decision-model-deployment");
+    await fill(page);
+    await action(page, "Test connection");
+    assert.match(await page.locator(".custom-decision-hosted .settings-status").innerText(), /Connection succeeded/);
+    await page.locator("#decision-model-deployment").fill("changed");
+    assert.equal(await page.locator(".custom-decision-hosted .settings-status").count(), 0);
+    await page.evaluate(() => { (globalThis as any).decisionState.rawFailure = true; });
+    await action(page, "Test connection");
+    assert.doesNotMatch(await page.locator(".custom-decision-hosted").innerText(), /provider echo|fixture-key|provider\.ts/);
+    assert.match(await page.locator(".custom-decision-hosted .settings-status").innerText(), /could not be tested/);
+    await page.locator("#decision-model-deployment").fill(deployment);
+    assert.equal(await page.locator(".custom-decision-hosted .settings-status").count(), 0);
+    await action(page, "Save connection");
+    assert.doesNotMatch(await page.locator(".custom-decision-hosted").innerText(), /provider echo|fixture-key|provider\.ts/);
+    assert.match(await page.locator(".custom-decision-hosted .settings-status").innerText(), /could not be saved/);
+  } finally { await page.goto("about:blank"); }
+});
+
+test("Decision-1 ignores errors after inputs change while a request is pending", async () => {
+  const page = await openSettings();
+  try {
+    await fill(page);
+    await page.evaluate(() => {
+      const state = (globalThis as any).decisionState;
+      state.delayTest = true;
+      state.rawFailure = true;
+    });
+
+    await page.getByRole("button", { name: "Test connection", exact: true }).click();
+    await page.waitForFunction(() => Boolean((globalThis as any).decisionState.releaseTest));
+    await page.evaluate(() => {
+      const field = document.querySelector("#decision-model-deployment") as HTMLInputElement;
+      field.value = "new-deployment";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      (globalThis as any).decisionState.releaseTest();
+    });
+    await page.waitForFunction(() => document.querySelector("#custom-model-settings")?.getAttribute("aria-busy") === "false");
+    assert.equal(await page.locator(".custom-decision-hosted .settings-status").count(), 0);
+    assert.deepEqual(await values(page), [endpoint, "new-deployment", key]);
+  } finally { await page.goto("about:blank"); }
+});
+
+test("custom Settings fields associate key errors and hide raw provider exceptions", async () => {
+  const page = await openSettings();
+  try {
+    await page.locator("#chat-add-endpoint").click();
+    await page.locator("#chat-endpoint-name").fill("Custom");
+    await page.locator("#chat-endpoint-url").fill("https://models.example.test/v1");
+    await page.locator("#chat-model-0-id input").fill("model");
+    await page.locator("#chat-model-0-label input").fill("Model");
+    await page.locator("#chat-model-0-deployment input").fill("service-model");
+    await page.locator("#chat-model-0-modelId input").fill("gpt-4.1");
+    await page.evaluate(() => { (globalThis as any).decisionState.customField = true; });
+    await page.getByRole("button", { name: "Test", exact: true }).first().click();
+    await page.waitForFunction(() => Boolean(document.querySelector("#chat-keyAction-error")));
+    assert.equal(await page.locator("#chat-key-action [role='combobox']").getAttribute("aria-invalid"), "true");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "API key action");
+    assert.equal(await page.locator("#chat-endpoint-name").inputValue(), "Custom");
+    await page.locator("#chat-key-action [role='combobox']").click();
+    await page.getByRole("option", { name: "Replace", exact: true }).click();
+    await page.locator("#chat-endpoint-key").fill("fixture-secret");
+    await page.evaluate(() => {
+      const state = (globalThis as any).decisionState;
+      state.customField = false;
+      state.rawFailure = true;
+    });
+    await page.getByRole("button", { name: "Test", exact: true }).first().click();
+    await page.waitForFunction(() => document.querySelector("#custom-model-settings")?.getAttribute("aria-busy") === "false");
+    assert.doesNotMatch(await page.locator("#custom-model-settings").innerText(), /provider echo|fixture-secret/);
+    assert.match(await page.locator("#custom-model-settings").innerText(), /could not be tested/);
+    assert.equal(await page.locator("#chat-endpoint-key").inputValue(), "fixture-secret");
   } finally { await page.goto("about:blank"); }
 });
 
