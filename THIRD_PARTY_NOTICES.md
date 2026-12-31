@@ -15,6 +15,15 @@ and lists Silero VAD under MIT. NVIDIA's
 [model card](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
 lists OpenMDW-1.1.
 
+The public Windows release omits the Copilot runtime and Windows ML native
+payloads. The setup entry gets the exact Copilot CLI `1.0.124-3` prerelease
+from [GitHub](https://github.com/github/copilot-cli/releases/tag/v1.0.124-3)
+and the Windows ML DLL from the
+[Foundry Local 2.2.1 npm package](https://www.npmjs.com/package/foundry-local-sdk/v/2.2.1).
+It shows vendor terms and asks for consent before downloading. The Windows ML
+license is linked from the setup and copied into `dist/licenses/dictation/windows-ml`.
+The vendored Copilot SDK is MIT; its license is in `dist/licenses/copilot-sdk-LICENSE`.
+
 Local model import uses `yauzl`, `pend`, and `buffer-crc32` under the MIT
 license. Their licenses are in `dist/licenses/`.
 

@@ -73,13 +73,23 @@ own connection.
   `fb287b4e21c276b3f44d5d6901538d323cd8a4cc`) under
   `third-party/copilot-sdk/nodejs` with its upstream MIT license (keeping
   upstream `package.json` `"version": "0.0.0-dev"` from tag `v2.0.11`) and
-  stages the pinned `1.0.124-3` Windows runtime from
+  stages, for local `package:win`, the pinned `1.0.124-3` Windows runtime from
   `%LOCALAPPDATA%\copilot-sdk\cli\1.0.124-3` (SHA-256 verified on every
-  build) into `dist/copilot-runtime/win32-x64` via explicit
+  local build) into `dist/copilot-runtime/win32-x64` via explicit
   `build.extraResources` (`copilot-runtime/win32-x64`). Replace the
   `file:third-party/copilot-sdk/nodejs` dependency with `"2.0.11"` and
   lock its registry integrity values once the mirror syncs `2.0.11` and
   its platform packages. Do not use the older preview as a substitute.
+- The separate Windows x64 release package omits the Copilot runtime and
+  both Windows ML payloads (x64 and Arm64). The setup entry uses Electron's
+  bundled Node runtime and Windows `tar.exe`; it does not require an installed
+  Node, npm, Python, or a change to Windows script policy. It restores only
+  the six pinned Copilot files to `resources\copilot-runtime\win32-x64` and
+  the x64 `Microsoft.Windows.AI.MachineLearning.dll` to the Foundry SDK's
+  unpacked `prebuilds\win32-x64` directory. Local `package:win` keeps its
+  bundled layout, including the Foundry dependencies described in
+  [ADR 0012](./0012-local-composer-dictation.md). This layout does not
+  change [ADR 0014's distribution checks](./0014-authenticated-reference-capture.md#gates-outside-this-decision).
 - If rollout fails, turn off programmatic calling first. If v2 itself
   fails, restore the previous SDK, adapter, and packing rules together.
   Leave saved drafts unchanged; if an older runtime cannot resume a v2

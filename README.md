@@ -6,7 +6,7 @@ compile to a hosted site, a narrated film, and presenter assets. The current
 M1 app is a Windows desktop workspace for projects, references, editions, and
 planned stories. The bounded M1b implementation in this worktree adds
 consented chat editing and persistent canvases that host the M1 editors. The
-wider demo experience aims to recreate real Microsoft product screens. M1 and
+wider demo experience is designed to recreate real Microsoft product screens. M1 and
 M1b do not include playback or later pipeline stages.
 
 ## Status
@@ -17,7 +17,7 @@ for local builds. Version 0.1.1 is the next patch and targets a runnable
 Windows x64 ZIP. Public Windows binaries remain gated pending third-party
 distribution review, and hosted deployment is unreleased. See the
 [M1 and M1b authoring guide](docs/how-to/author-m1-projects.md) for source
-setup and use.
+setup and use. For the public Windows ZIP, see [Set up the Windows release](docs/how-to/setup-windows-release.md).
 
 ## Documentation map
 
@@ -67,3 +67,5 @@ setup and use.
   where each document type lives
 - [Create and edit an M1 project with chat and canvases](docs/how-to/author-m1-projects.md):
   install, launch, add references, plan an edition, and use M1b chat
+- [Set up the Windows release](docs/how-to/setup-windows-release.md):
+  extract the ZIP, install pinned vendor dependencies, and launch the app

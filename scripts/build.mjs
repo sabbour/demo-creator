@@ -15,7 +15,8 @@ const { buildPackRuntime } = await import("./pack-build-runtime.mjs");
 
 await rm(output, { recursive: true, force: true });
 await mkdir(output, { recursive: true });
-await prepareVendoredCopilotSdk();
+await prepareVendoredCopilotSdk({ release: process.argv.includes("--release") });
+if (process.argv.includes("--release")) await mkdir(resolve(output, "copilot-runtime", "win32-x64"), { recursive: true });
 
 const permissionsPolicyPath = resolve(root, "src", "main", "permissions-policy.wasm");
 const permissionsPolicy = await loadPolicy(await readFile(permissionsPolicyPath));
@@ -125,6 +126,14 @@ await build({
   target: "node20.19",
   external: ["electron", "esbuild", "@microsoft/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
   outfile: "dist/main/index.js"
+});
+await build({
+  entryPoints: ["src/main/release-setup.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node20.19",
+  outfile: "dist/main/release-setup.cjs"
 });
 
 await build({

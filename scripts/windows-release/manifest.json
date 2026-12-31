@@ -1,0 +1,27 @@
+{
+  "copilot": {
+    "url": "https://github.com/github/copilot-cli/releases/download/v1.0.124-3/github-copilot-1.0.124-3-win32-x64.tgz",
+    "sha256": "b7377c7b6cff6f23592d46180be0c7c658668e3e6493678bc676884a130aebac",
+    "directory": "package/prebuilds/win32-x64",
+    "files": {
+      "copilot-runtime.exe": "c13efce78db7d88cd8ae130ac6eee243ef62c13fc1882a8a2fd67a212f138d36",
+      "runtime.node": "5c25d4e62eb07f37897c8cf9456dfc14e7e5f278866cd511d4a4ce8704201488",
+      "MicrosoftAuthClientCore.dll": "83646c4086a94932d75e2d41f6589b49e549df4dadad8c1fe877f1e0f2c3930d",
+      "MicrosoftAuthClientCore.dll.stamp.json": "5da4e1857fcebf1af66e13679a4389391e22395f9af2f4157455dfb9b50a3cd1",
+      "OneAuthInterop.LICENSE.txt": "0fe665c2ada5962fd01190ab5b2947b9a9d2c625a9f8225577441eb3256e14e3",
+      "Unicode.LICENSE.txt": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+    },
+    "terms": "https://github.com/github/copilot-cli/blob/main/LICENSE.md",
+    "oneAuthTerms": "https://github.com/github/copilot-cli/releases/tag/v1.0.124-3"
+  },
+  "foundry": {
+    "url": "https://registry.npmjs.org/foundry-local-sdk/-/foundry-local-sdk-2.2.1.tgz",
+    "mirror": "https://ms-feed-25.pkgs.visualstudio.com/1es-public/_packaging/npm-public/npm/registry/foundry-local-sdk/-/foundry-local-sdk-2.2.1.tgz",
+    "sha512": "1ATdplivZjFcrdT1rbiUht2ajK9nZtwJu2ygsT0mccGerOV8anBEXLjTBNPPQ+t8SrUAkqRyBdloxETToz6/1w==",
+    "directory": "package/prebuilds/win32-x64",
+    "files": {
+      "Microsoft.Windows.AI.MachineLearning.dll": "b401a47552a745755d65100828faefcf3df3895c759f96ac625ddf990711c8dd"
+    },
+    "terms": "https://www.nuget.org/packages/Microsoft.Windows.AI.MachineLearning/2.4.89/License"
+  }
+}
