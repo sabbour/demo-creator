@@ -164,6 +164,12 @@ function goalMatch(tokens: readonly string[], id: string): number {
 type GoalStep = { kind: PlannedAction["kind"]; actionId?: string; navigation: boolean };
 type Interaction = DemoManifest["interactions"][number];
 
+export function prototypeGoalReviewInput(interaction: Interaction, reviewInput?: PrototypeInteractionInput): PrototypeInteractionInput | undefined {
+  return reviewInput ?? interaction.input?.enum?.[0] ??
+    (interaction.input?.type === "string" ? "Prototype review" :
+      interaction.input?.type === "number" ? 1 : interaction.input?.type === "boolean" ? true : undefined);
+}
+
 export function prototypeGoalRequirements(story: Story) {
   return story.cues.map((cue, index) => {
     const steps: GoalStep[] = [];
@@ -198,7 +204,8 @@ function namedDestinations(manifest: DemoManifest, position: string, tokens: str
 }
 
 type GoalTie = { cue: number; choices: Set<string>; destination: string };
-type GoalRoute = { screen: string; navigated: boolean; interactions: Interaction[]; ties: GoalTie[]; ambiguous?: number };
+type GoalRoute = { screen: string; navigated: boolean; interactions: Interaction[];
+  reviewInputs: (PrototypeInteractionInput | undefined)[]; ties: GoalTie[]; ambiguous?: number };
 
 // When equal choices rejoin, both can finish every suffix that the preferred route can finish.
 function mergeRoutes(preferred: GoalRoute, other: GoalRoute): GoalRoute {
@@ -224,7 +231,7 @@ function initialRoutes(route: GoalRoute, outgoing: Map<string, Interaction[]>): 
 }
 
 export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefined): {
-  interactions: DemoManifest["interactions"]; problem?: string;
+  interactions: DemoManifest["interactions"]; reviewInputs?: GoalRoute["reviewInputs"]; problem?: string;
 } {
   if (!manifest) return { interactions: [], problem: "The Prototype goal needs a playable stage manifest." };
   const outgoing = new Map<string, Interaction[]>();
@@ -233,7 +240,7 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
     controls.push(item);
     outgoing.set(item.screenId, controls);
   }
-  let routes: GoalRoute[] = [{ screen: manifest.initialScreenId, navigated: false, interactions: [], ties: [] }];
+  let routes: GoalRoute[] = [{ screen: manifest.initialScreenId, navigated: false, interactions: [], reviewInputs: [], ties: [] }];
   for (const { cue: number, steps } of prototypeGoalRequirements(story)) {
     const cue = story.cues[number - 1]!;
     const start = cue.prototypeScreenId;
@@ -247,6 +254,7 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
         return transition ? [{ ...route, screen: start, navigated: true, interactions: [...route.interactions, transition] }] : [];
       });
       if (!routes.length) return { interactions: previous.interactions,
+        ...(previous.reviewInputs.length ? { reviewInputs: previous.reviewInputs } : {}),
         problem: `Cue ${number} needs a reachable transition to screen "${start}".` };
     }
     for (const [index, step] of steps.entries()) {
@@ -292,7 +300,10 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
             const group = destinationsByScore.get(score);
             const ties = group && group.size > 1
               ? [...current.ties, { cue: number, choices: group, destination: screen }] : current.ties;
-            const candidate = { ...current, screen, navigated, ties, interactions: [...current.interactions, item] };
+            // Keep manifest references intact; inputs belong to path positions, not interaction IDs.
+            const reviewInputs = mapping?.input === undefined ? current.reviewInputs : [...current.reviewInputs];
+            if (mapping?.input !== undefined) reviewInputs[current.interactions.length] = mapping.input;
+            const candidate = { ...current, screen, navigated, ties, interactions: [...current.interactions, item], reviewInputs };
             const key = `${screen}:${navigated}`;
             const preferred = next.get(key);
             next.set(key, preferred ? mergeRoutes(preferred, candidate) : candidate);
@@ -303,14 +314,15 @@ export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefin
           : `Cue ${number} needs a reachable ${kind} interaction on screen "${screen}".` +
             (kind === "type" ? " Add a writable field, a matching type control and a type interaction with string input." : "");
       }
-      if (!next.size) return { interactions: routes[0]!.interactions, problem: problem! };
+      if (!next.size) return { interactions: routes[0]!.interactions,
+        ...(routes[0]!.reviewInputs.length ? { reviewInputs: routes[0]!.reviewInputs } : {}), problem: problem! };
       routes = [...next.values()];
     }
   }
   const best = routes.reduce(mergeRoutes);
   if (best.ambiguous) return { interactions: [],
     problem: `Cue ${best.ambiguous} has multiple reachable destinations. Identify the intended transition.` };
-  return { interactions: best.interactions };
+  return { interactions: best.interactions, ...(best.reviewInputs.length ? { reviewInputs: best.reviewInputs } : {}) };
 }
 
 export function demoActionDestination(cue: Cue, action: PlannedAction, manifest: DemoManifest): string | undefined {

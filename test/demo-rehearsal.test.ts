@@ -32,14 +32,16 @@ const edition = (): Edition => ({
   ] },
 });
 
-function stages(options: { fail?: string; unavailable?: boolean; noVisible?: boolean; failAudience?: boolean } = {}) {
+function stages(options: { fail?: string; unavailable?: boolean; duplicate?: string; duplicateAfter?: string; wrong?: string;
+  noVisible?: boolean; failAudience?: boolean } = {}) {
   const calls: { disposable: boolean; action: PrototypeStageDispatchV1 }[] = [];
   const instances: { disposable: boolean; closed: boolean; state: PrototypeStageSnapshotV1 }[] = [];
   const factory = (disposable: boolean) => {
     const instance = { disposable, closed: false, state: {
       activeScreenId: "home", settled: true, visualState: "empty",
       controls: manifest.screens[0]!.controls.map((item) => ({ ...item, available: !options.unavailable || !disposable })),
-    } };
+    } as PrototypeStageSnapshotV1 };
+    if (options.duplicate === "name" && disposable) instance.state.controls!.push({ target: "name", kind: "type", available: true });
     instances.push(instance);
     return {
       ready: Promise.resolve(instance.state),
@@ -50,6 +52,9 @@ function stages(options: { fail?: string; unavailable?: boolean; noVisible?: boo
         if (request.interactionId === options.fail && (options.failAudience ? !disposable : disposable)) throw new Error("The target failed.");
         if (request.interactionId === "name") {
           if (!options.noVisible) instance.state.visualState = String(request.input);
+          if (options.duplicateAfter === "name" && disposable && options.duplicate === "next") {
+            instance.state.controls!.push({ target: "next", kind: "click", available: false });
+          }
         } else if (request.interactionId === "next" || request.interactionId === "back") {
           if (request.interactionId === "next") instance.state.activeScreenId = "details";
           if (request.interactionId === "back") instance.state.activeScreenId = "home";
@@ -57,6 +62,9 @@ function stages(options: { fail?: string; unavailable?: boolean; noVisible?: boo
           instance.state.controls = manifest.screens.find((item) => item.screenId === instance.state.activeScreenId)!.controls
             .map((item) => ({ ...item, available: true }));
         }
+        const { interactionId, screenId, target, kind } = manifest.interactions.find((item) => item.interactionId === request.interactionId)!;
+        instance.state.observedInteraction = { interactionId, screenId, target, kind };
+        if (options.wrong === request.interactionId && disposable) instance.state.observedInteraction.interactionId = "wrong";
         return structuredClone(instance.state);
       },
     };
@@ -98,6 +106,23 @@ test("preflight reports cue/action and never opens audience on target failure", 
   assert.equal(run.instances[0]!.closed, true);
   assert.equal(states.at(-1)?.phase, "failed");
   assert.match(states.at(-1)!.message, /Action 2 in cue 1.*missing, disabled, ambiguous/u);
+});
+
+test("preflight rejects duplicate controls and stale observations at their turn", async () => {
+  for (const [options, message, calls] of [
+    [{ duplicate: "name" }, /Action 2 in cue 1.*ambiguous/u, []],
+    [{ duplicateAfter: "name", duplicate: "next" }, /Action 1 in cue 2.*ambiguous/u, ["name"]],
+    [{ wrong: "next" }, /Action 1 in cue 2.*did not report interaction "next"/u, ["name", "next"]],
+  ] as const) {
+    const run = stages(options);
+    const states: RehearsalState[] = [];
+    await new DemoRehearsal(edition(), manifest, run.factory, (state) => states.push(state)).start();
+    assert.equal(states.at(-1)?.phase, "failed");
+    assert.match(states.at(-1)!.message, message);
+    assert.deepEqual(run.calls.map((item) => item.action.interactionId), calls);
+    assert.equal(run.instances.length, 1);
+    assert.equal(run.instances[0]!.closed, true);
+  }
 });
 
 test("audience transition failure keeps last settled state and Replay remains possible", async () => {

@@ -6,7 +6,8 @@ import path from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
 import { PrototypeWorkspace } from "../src/main/prototype-workspace.js";
-import { prototypeStageUrl } from "../src/shared/prototype-stage.js";
+import type { Edition } from "../src/shared/model.js";
+import { prototypeStageUrl, type PrototypeInteractionManifestV1, type PrototypeStageSnapshotV1 } from "../src/shared/prototype-stage.js";
 import { makeTestDirectory } from "./helpers.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -35,7 +36,7 @@ async function fixture(t: Parameters<typeof makeTestDirectory>[0]) {
   const pin = { packId: "sample", version: "1.0.0", contentHash: hash("pack") };
   const project = {
     schemaVersion: 3 as const, id: randomUUID(), name: "Applied stage", description: "Build a stage.",
-    references: [], editions: [], packDependencies: [pin],
+    references: [], editions: [] as Edition[], packDependencies: [pin],
   };
   let version = hash("project");
   const context = () => ({ filePath: path.join(directory, "demo.yaml"), project: structuredClone(project), version });
@@ -88,16 +89,108 @@ async function fixture(t: Parameters<typeof makeTestDirectory>[0]) {
   const statePath = path.join(directory, ".demo-creator", "prototypes.json");
   const loadState = async () => JSON.parse(await readFile(statePath, "utf8"));
   const saveState = async (state: unknown) => writeFile(statePath, JSON.stringify(state));
-  const candidate = async (workspace: PrototypeWorkspace) => {
+  const candidate = async (workspace: PrototypeWorkspace, goalEditionId?: string) => {
     const state = await workspace.create({ name: "Stage", scenario: "Build a stage." });
     const id = state.prototypes[0]!.id;
-    await workspace.start(id, "Build the stage.");
+    await workspace.start(id, "Build the stage.", goalEditionId);
     return (await workspace.refresh(id)).prototypes[0]!.candidate!;
   };
   return { workspace, candidate, loadState, saveState, setResult: (value: string) => { result = value; },
     output, setVersion: (value: string) => { version = value; },
     setPin: (value: string) => { pin.contentHash = value; }, project, manifest, directory };
 }
+
+test("review and Apply check each control on the visit when the Story uses it", async (t) => {
+  const f = await fixture(t);
+  const workspace = f.workspace();
+  const interactions: PrototypeInteractionManifestV1["interactions"] = [
+    { interactionId: "reveal", screenId: "home", target: "list", kind: "click" },
+    { interactionId: "open", screenId: "home", target: "item", kind: "click", destinationScreenId: "details" },
+    { interactionId: "return", screenId: "details", target: "back", kind: "click", destinationScreenId: "home" },
+    { interactionId: "add", screenId: "home", target: "form", kind: "click", destinationScreenId: "form" },
+    { interactionId: "enter", screenId: "form", target: "name", kind: "type", input: { type: "string", required: true } },
+  ];
+  const click = (target: string) => ({ target, kind: "click" as const });
+  const field = { target: "name", kind: "type" as const };
+  const screens = [
+    { screenId: "home", controls: [click("list"), click("item"), click("form"), click("help")] },
+    { screenId: "details", controls: [click("back")] },
+    { screenId: "form", controls: [field] },
+  ];
+  f.setResult(JSON.stringify({ ...JSON.parse(f.output()), manifest: { ...manifest, screens, interactions } }));
+  const story: Edition["story"] = { cues: interactions.map(({ interactionId, screenId, target, kind }) => ({
+    id: interactionId, narration: interactionId, prototypeScreenId: screenId,
+    actions: [{ id: interactionId, summary: interactionId, kind, target,
+      prototypeInteraction: { interactionId, ...(kind === "type" ? { input: "Example" } : {}) } }],
+  })) };
+  story.cues.at(-1)!.actions.push({ id: "edit", summary: "Change the name", kind: "type", target: "name",
+    prototypeInteraction: { interactionId: "enter", input: "Updated" } });
+  f.project.editions.push({ schemaVersion: 1, id: "story", name: "Story", referenceIds: [], reviewState: "draft", story });
+  const candidate = await f.candidate(workspace, "story");
+  const snapshot = (activeScreenId: string, ...available: string[]): PrototypeStageSnapshotV1 => ({
+    activeScreenId, settled: true,
+    controls: screens.find((s) => s.screenId === activeScreenId)!.controls.map((control) =>
+      ({ ...control, available: available.includes(control.target) })),
+  });
+  const initial = snapshot("home", "list", "help");
+  const results = [
+    snapshot("home", "item"), snapshot("details", "back"), snapshot("home", "item", "form"),
+    snapshot("form", "name"), snapshot("form", "name"),
+  ];
+  for (const [index, { interactionId, screenId, target, kind }] of interactions.entries()) {
+    results[index]!.observedInteraction = { interactionId, screenId, target, kind };
+  }
+  results[4]!.values = { name: "Example" };
+  results.push({ ...results[4]!, values: { name: "Updated" } });
+  const review = async (start: PrototypeStageSnapshotV1, evidence: PrototypeStageSnapshotV1[]) => {
+    const state = await workspace.confirmPrototypeStage(candidate.prototypeId, candidate.id, candidate.contentHash,
+      instance(candidate), start, evidence);
+    return state.prototypes[0]!.candidate!.checks.find((item) => item.id === "stage-manifest")!;
+  };
+
+  assert.match((await review(snapshot("home", "list"), results)).message, /"help"/u);
+  assert.match((await review(snapshot("home", "help"), results)).message, /"list"/u);
+  assert.match((await review(initial, results.slice(1))).message, /Run the selected Story/u);
+  for (const controls of [[], [{ ...click("item"), available: false }],
+    [{ ...click("item"), available: true }, { ...click("item"), available: false }]]) {
+    const evidence = structuredClone(results);
+    evidence[0]!.controls = controls;
+    assert.match((await review(initial, evidence)).message, /"item"/u);
+  }
+  for (const key of ["interactionId", "screenId", "target", "kind"] as const) {
+    const evidence = structuredClone(results);
+    evidence[2]!.observedInteraction = { ...evidence[2]!.observedInteraction!, [key]: key === "kind" ? "hover" : "wrong" };
+    assert.match((await review(initial, evidence)).message, /"return"/u);
+  }
+  const reversed = structuredClone(results);
+  [reversed[0], reversed[2]] = [reversed[2]!, reversed[0]!];
+  assert.match((await review(initial, reversed)).message, /"reveal"/u);
+  const wrongScreen = structuredClone(results);
+  wrongScreen[2]!.activeScreenId = "details";
+  assert.match((await review(initial, wrongScreen)).message, /"return"/u);
+  for (const name of ["", "Example"]) {
+    const reset = structuredClone(results);
+    reset[5]!.values = { name };
+    assert.match((await review(initial, reset)).message, /did not retain the value for "name"/u);
+  }
+  await assert.rejects(apply(workspace, candidate), /stage is not ready/u);
+
+  assert.equal((await review(initial, results)).status, "passing");
+  const saved = await f.loadState();
+  const changed = structuredClone(saved);
+  changed.prototypes[0].candidate.stageReadiness.goalSnapshots[2].controls = [];
+  await f.saveState(changed);
+  await assert.rejects(apply(workspace, candidate), /stage is not ready.*"form"/u);
+  const stale = structuredClone(saved);
+  stale.prototypes[0].candidate.stageReadiness.goalSnapshots[5].values.name = "Example";
+  await f.saveState(stale);
+  await assert.rejects(apply(workspace, candidate), /did not retain the value for "name"/u);
+  await f.saveState(saved);
+  await apply(workspace, candidate);
+  const reopened = await f.workspace().loadAppliedPrototype(candidate.prototypeId, 1, candidate.contentHash);
+  assert.deepEqual(reopened.manifest.interactions, interactions);
+  assert.equal(reopened.previewHtml, candidate.previewHtml);
+});
 
 test("applied stage survives candidate removal, a new Apply, and reopening; legacy versions stay readable", async (t) => {
   const f = await fixture(t);

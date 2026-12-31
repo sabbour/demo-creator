@@ -335,20 +335,25 @@ test("Project Prototype path creates, builds, reviews, applies, and rejects stal
   const missing = await workspace.confirmPrototypeStage(goalPrototype.id, goalCandidate.id, goalCandidate.contentHash, goalInstance, initial);
   assert.equal(missing.prototypes[1]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.status, "failing");
   const opened = { activeScreenId: "details", settled: true,
-    observedInteraction: { interactionId: "open", screenId: "home", target: "open", kind: "click" as const } };
+    observedInteraction: { interactionId: "open", screenId: "home", target: "open", kind: "click" as const },
+    controls: [{ target: "name", kind: "type" as const, available: true }] };
   const typed = { activeScreenId: "details", settled: true,
     observedInteraction: { interactionId: "name", screenId: "details", target: "name", kind: "type" as const },
-    controls: [{ target: "name", kind: "type" as const, available: false }], values: { name: "Prototype review" } };
+    controls: [{ target: "name", kind: "type" as const, available: false },
+      { target: "choice", kind: "select" as const, available: true }], values: { name: "Prototype review" } };
   const selected = { activeScreenId: "details", settled: true,
     observedInteraction: { interactionId: "choice", screenId: "details", target: "choice", kind: "select" as const },
-    controls: [{ target: "choice", kind: "select" as const, available: true }], values: { choice: "first" } };
+    controls: [{ target: "choice", kind: "select" as const, available: true },
+      { target: "back", kind: "click" as const, available: true }], values: { choice: "first" } };
   const returned = { activeScreenId: "home", settled: true,
-    observedInteraction: { interactionId: "back", screenId: "details", target: "back", kind: "click" as const } };
+    observedInteraction: { interactionId: "back", screenId: "details", target: "back", kind: "click" as const },
+    controls: [{ target: "open", kind: "click" as const, available: true }] };
   const readonly = await workspace.confirmPrototypeStage(goalPrototype.id, goalCandidate.id, goalCandidate.contentHash, goalInstance, initial, [opened, typed, selected, returned]);
   assert.equal(readonly.prototypes[1]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.status, "failing");
   typed.controls[0]!.available = true;
   const ready = await workspace.confirmPrototypeStage(goalPrototype.id, goalCandidate.id, goalCandidate.contentHash, goalInstance, initial, [opened, typed, selected, returned]);
   assert.equal(ready.prototypes[1]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.status, "passing");
+  assert.match(ready.prototypes[1]!.candidate!.checks.find((item) => item.id === "stage-manifest")!.message, /selected Story path is complete/u);
 
   await workspace.discard(goalPrototype.id, goalCandidate.id);
   await workspace.start(goalPrototype.id, "Build the selected goal again.", "story-source");

@@ -4,7 +4,7 @@ import type { Edition } from "../src/shared/model.js";
 import type { DemoManifest } from "../src/shared/demo-actions.js";
 import type { DemoVideoJob } from "../src/shared/demo-video-export.js";
 import { demoVideoAutoChoice } from "../src/shared/demo-video-export.js";
-import { beginDemoVideo, captureVideoFrames, validateVideoChoices, videoChoices } from "../src/renderer/demo-video-export.js";
+import { beginDemoVideo, captureVideoFrames, validateVideoChoices, videoChoices, videoPreflight } from "../src/renderer/demo-video-export.js";
 import type { DemoVideoApi } from "../src/shared/demo-video-export.js";
 
 const moduleMock = mock as unknown as {
@@ -71,6 +71,35 @@ function stage(duration = 3) {
       active = false; return { activeScreenId: "home", settled: true, visualState: "home" };
     } };
 }
+
+test("video preflight checks ordered unique controls and exact observed actions", async () => {
+  for (const [mode, message, calls] of [
+    ["ready", undefined, ["name", "open"]],
+    ["missing", /target is missing/u, ["name"]],
+    ["disabled", /target is missing/u, ["name"]],
+    ["duplicate", /target is missing/u, ["name"]],
+    ["wrong", /did not report interaction "open"/u, ["name", "open"]],
+  ] as const) {
+    const dispatched: string[] = [];
+    let closed = false;
+    const controls = [{ target: "name", kind: "type" as const, available: true }, { target: "open", kind: "click" as const, available: true }];
+    const ready = { activeScreenId: "home", settled: true, visualState: "home", controls };
+    const host = { ready: Promise.resolve(ready), close: () => { closed = true; }, clock: async () => {},
+      dispatch: async (action: import("../src/shared/prototype-stage.js").PrototypeStageDispatchV1) => {
+        dispatched.push(action.interactionId);
+        const { interactionId, screenId, target, kind } = manifest.interactions.find((item) => item.interactionId === action.interactionId)!;
+        const nextControls = mode === "missing" ? [] : mode === "disabled" ? [{ target: "open", kind: "click" as const, available: false }]
+          : mode === "duplicate" ? [controls[1]!, { ...controls[1]!, available: false }] : [controls[1]!];
+        return { activeScreenId: "home", settled: true, visualState: action.interactionId, controls: nextControls,
+          observedInteraction: { interactionId: mode === "wrong" && action.interactionId === "open" ? "name" : interactionId, screenId, target, kind } };
+      } };
+    const preflight = videoPreflight(edition, manifest, () => host);
+    if (message) await assert.rejects(preflight, message);
+    else await preflight;
+    assert.deepEqual(dispatched, calls);
+    assert.equal(closed, true);
+  }
+});
 
 test("silent timing shows the initial and settled frames and dispatches all actions once", async () => {
   const host = stage();

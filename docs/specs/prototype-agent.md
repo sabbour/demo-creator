@@ -152,6 +152,26 @@ Keep the artifact hashes with the version and verify both before loading
 the preview. The version's `contentHash` is the approved review digest.
 Apply creates no Edition.
 
+**Check controls when the Story uses them.** A screen can reveal a control
+after a click or when the author returns to it. During review and again at
+Apply, Main checks the selected Story in order. The first action uses the
+initial preview snapshot. Each later action uses the settled result of the
+previous action. On each visit, the expected screen must have exactly one
+usable control with the required target and kind. A match on another visit
+does not count.
+
+Each result must identify the interaction, source screen, target and kind,
+and settle on the declared destination or stay on the source screen. For
+typing and selection, the control must remain usable and retain the required
+value from that action. If the Story edits the same field twice, the first
+value cannot stand in for the second. Missing, stale or out-of-order evidence
+blocks Apply.
+
+Check all other initial-screen controls at startup. Without a Story path, check every
+initial-screen control at startup. Rehearsal and video preflight check each
+control in their own live preview before running its action. They reject a
+result that identifies a different action, even on the expected screen.
+
 The renderer retrieves an exact saved stage with
 `loadAppliedPrototype(prototypeId, revision, contentHash)`. It returns
 `{ prototypeId, revision, contentHash, stageId, previewHtml, manifest }`.
@@ -474,6 +494,7 @@ Apply slice. The full acceptance matrix remains **Planned**.
 | Create a demo from an exact applied version. | Apply two versions. Choose the first and confirm. Reopen the Project and verify all four pin fields and an empty draft Story. Repeat after changing the Project revision without changing the selected Prototype. Verify that the stale confirmation writes nothing and asks for fresh review. Repeat with a cancelled review and a removed version; verify neither creates an Edition. | Planned |
 | Written cues generate ordered, typed actions from the pinned catalog. | Use an existing Story and a new Chat prompt in separate runs. Verify review shows cue, screen, target, input and resulting screen; preserve narration and IDs for existing cues. Edit an input and verify it survives Apply, save and reopen. Try an ambiguous cue, stale result and unsupported target; verify a choice or error and no saved change. | Planned |
 | A Prototype goal follows the intended navigation and typing path. | Use a Story whose narration and action summary describe the same destination differently. Reverse competing interactions, add two controls sharing a destination, and remove the intended route while keeping a weaker alternative. Verify the ordered controls, explicit mapping precedence, and rejection of unreachable destinations or typing. | Planned |
+| A Story can reveal controls in stages on one screen. | Reveal a list, open an item, return to the list, open a form and type. Apply the unchanged candidate, reopen it, replay the Story and export video. Disable or duplicate a target at its turn, change the observed action or reorder the results. Verify that each error blocks Apply. Repeat with an unavailable initial control outside the path and with no Story. | Planned |
 | Replay starts fresh without changing the pin. | Enter a value, navigate, then replay twice; verify the initial screen and empty form return and the reviewed value returns when advanced. Apply a later Prototype revision and verify the Edition still uses the original pin and replay state. | Planned |
 | Rehearsal starts fresh and advances in Story order. | Play a two-screen Story with a shared element ID and an action that changes local state. Verify preflight finishes in a separate instance. Check that rehearsal starts on the initial screen with untouched state. Press Right Arrow through the Story and verify ordered dispatch and correct targets. Press Left Arrow and verify the current step and settled state remain the same. | Planned |
 | An invalid target or input blocks rehearsal. | Try a missing screen, a missing or duplicate target, and a disallowed interaction input. Verify preflight reports the cue and action, does not dispatch the invalid action, and never starts rehearsal. Force a target failure during a rehearsal step and verify the last settled stage remains visible with no audience error. | Planned |

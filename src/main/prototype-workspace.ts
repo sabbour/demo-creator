@@ -17,7 +17,8 @@ import {
   type PrototypeStateV1,
   type PrototypeAppliedArtifactsV1,
 } from "../shared/prototype.js";
-import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource, prototypeStageSnapshotSchemaV1, upgradePrototypeStageBridge,
+import { prototypeInteractionManifestSchemaV1, prototypeStageBridgeSource, prototypeStageControlAvailable, prototypeStageInteractionMatches,
+  prototypeStageSnapshotSchemaV1, upgradePrototypeStageBridge,
   type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import {
   checkPackConsumerComposition,
@@ -31,7 +32,7 @@ import type { AgentTasksAdapter } from "./agent-tasks.js";
 import type { DemoProject, Story } from "../shared/model.js";
 import { isProjectReferencePath } from "../shared/validation.js";
 import { assembleAgentTaskRuntime, formatAgentTaskDispatchPrompt, resolveAgentRuntimeDirectory } from "./agent-runtime.js";
-import { prototypeGoalCoverageProblem, prototypeGoalPath, prototypeGoalRequirements } from "../shared/demo-actions.js";
+import { prototypeGoalCoverageProblem, prototypeGoalPath, prototypeGoalRequirements, prototypeGoalReviewInput } from "../shared/demo-actions.js";
 import { responseFormatProblem } from "../shared/copilot-errors.js";
 
 if (process.platform === "win32" && process.versions.electron &&
@@ -190,7 +191,7 @@ export class PrototypeWorkspace {
       }
       const parsed = prototypeStageSnapshotSchemaV1.parse(snapshot);
       const goal = goalSnapshots?.map((item) => prototypeStageSnapshotSchemaV1.parse(item));
-      const problem = stageReadinessProblem(candidate.manifest, parsed) ?? stageGoalReadinessProblem(prototype.task?.goal?.story, candidate.manifest, goal);
+      const problem = stageReadinessProblem(candidate.manifest, parsed, prototype.task?.goal?.story, goal);
       if (problem) {
         this.liveStages.delete(this.stageKey(context.project.id, prototypeId, candidateId, candidateHash));
         delete candidate.stageReadiness;
@@ -202,7 +203,9 @@ export class PrototypeWorkspace {
       this.liveStages.set(this.stageKey(context.project.id, prototypeId, candidateId, candidateHash), instanceId);
       candidate.stageReadiness = { instanceId, contentHash: candidateHash, snapshot: parsed, ...(goal ? { goalSnapshots: goal } : {}) };
       candidate.checks = candidate.checks.filter((item) => item.id !== "stage-manifest");
-      candidate.checks.push({ id: "stage-manifest", status: "passing", message: "The stage is ready and its initial controls are available." });
+      candidate.checks.push({ id: "stage-manifest", status: "passing", message: prototype.task?.goal?.story
+        ? "The stage is ready and the selected Story path is complete."
+        : "The stage is ready and its initial controls are available." });
       await this.writeState(state);
       return publicState(state);
     });
@@ -522,14 +525,16 @@ export class PrototypeWorkspace {
       if (candidate.manifest && (!candidate.compositions || !candidate.reviewHash)) {
         throw new Error("The Prototype candidate has no verified stage bytes. Refresh review before applying.");
       }
+      const stageProblem = candidate.manifest && candidate.stageReadiness
+        ? stageReadinessProblem(candidate.manifest, candidate.stageReadiness.snapshot, prototype.task?.goal?.story, candidate.stageReadiness.goalSnapshots)
+        : undefined;
       if (candidate.manifest && (!instanceId || this.liveStages.get(this.stageKey(context.project.id, prototypeId, candidateId, candidateHash)) !== instanceId ||
           !candidate.stageReadiness || candidate.stageReadiness.contentHash !== candidateHash ||
           candidate.stageReadiness.instanceId !== instanceId ||
           !stageInstanceMatches(candidateId, candidate.stageReadiness.instanceId) ||
-          stageReadinessProblem(candidate.manifest, candidate.stageReadiness.snapshot) ||
-          stageGoalReadinessProblem(prototype.task?.goal?.story, candidate.manifest, candidate.stageReadiness.goalSnapshots))) {
+          stageProblem)) {
         const stage = candidate.checks.find((item) => item.id === "stage-manifest");
-        throw new Error(`The Prototype stage is not ready. ${stage?.message ?? "Open review and wait for its controls to respond."}`);
+        throw new Error(`The Prototype stage is not ready. ${stageProblem ?? (stage?.status === "failing" ? stage.message : "Open review and wait for its controls to respond.")}`);
       }
       if (candidate.reviewHash && (!candidate.compositions || candidate.reviewHash !== candidateReviewHash(candidate, context.project.id) ||
           candidate.contentHash !== candidateDigest(candidate) || !manifestMatches(candidate.manifest, candidate.manifestJson))) {
@@ -1055,42 +1060,51 @@ function stageInstanceMatches(candidateId: string, instanceId: string): boolean 
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(instanceId.slice(candidateId.length + 1));
 }
 
-function stageReadinessProblem(manifest: NonNullable<PrototypeCandidateV1["manifest"]>, snapshot: PrototypeStageSnapshotV1): string | undefined {
+function stageReadinessProblem(manifest: NonNullable<PrototypeCandidateV1["manifest"]>, snapshot: PrototypeStageSnapshotV1,
+  story?: Story, snapshots: PrototypeStageSnapshotV1[] = []): string | undefined {
   const controls = manifest.screens.find((screen) => screen.screenId === manifest.initialScreenId)!.controls;
-  const unavailable = controls.filter((control) => !snapshot.controls?.some((item) =>
-    item.target === control.target && item.kind === control.kind && item.available));
   const hasInitialInteraction = manifest.interactions.some((item) => item.screenId === manifest.initialScreenId);
   if (snapshot.activeScreenId !== manifest.initialScreenId || !snapshot.settled || !snapshot.controls ||
       !controls.length || !hasInitialInteraction) {
     return "The stage needs a live interaction on its initial screen. Mark a usable control, declare its interaction, and build again.";
   }
 
+  const path = story ? prototypeGoalPath(story, manifest) : { interactions: [], reviewInputs: undefined, problem: undefined };
+  if (path.problem) return path.problem;
+  if (snapshots.length !== path.interactions.length) {
+    return "Run the selected Story path in the live preview before applying this candidate.";
+  }
+  const unavailable = controls.filter((control) =>
+    !path.interactions.some((item) => item.screenId === manifest.initialScreenId && item.target === control.target && item.kind === control.kind) &&
+    !prototypeStageControlAvailable(snapshot, control));
   if (unavailable.length) {
     return `The stage control "${unavailable.map((item) => item.target).join(", ")}" is missing, disabled, or ambiguous. Mark a unique usable control on the initial screen and build again.`;
   }
-  return undefined;
-}
 
-function stageGoalReadinessProblem(story: Story | undefined,
-  manifest: NonNullable<PrototypeCandidateV1["manifest"]>, snapshots: PrototypeStageSnapshotV1[] | undefined): string | undefined {
-  if (!story) return undefined;
-  const path = prototypeGoalPath(story, manifest);
-  if (path.problem) return path.problem;
-  if (path.interactions.length && (!snapshots || snapshots.length !== path.interactions.length)) {
-    return "Run the selected Story path in the live preview before applying this candidate.";
-  }
+  let source = snapshot;
   for (const [index, interaction] of path.interactions.entries()) {
-    const snapshot = snapshots![index]!;
-    if (!snapshot.settled || snapshot.observedInteraction?.interactionId !== interaction.interactionId ||
-        snapshot.activeScreenId !== (interaction.destinationScreenId ?? interaction.screenId) ||
-        !snapshot.controls?.some((control) => control.target === interaction.target && control.kind === interaction.kind && control.available) &&
-        (interaction.kind === "type" || interaction.kind === "select")) {
+    const result = snapshots[index]!;
+    if (!source.settled || source.activeScreenId !== interaction.screenId ||
+        !prototypeStageControlAvailable(source, interaction)) {
+      return `The live Story path did not find a unique usable control "${interaction.target}" for interaction "${interaction.interactionId}" on screen "${interaction.screenId}".`;
+    }
+    if (!result.settled || !prototypeStageInteractionMatches(result, interaction) ||
+        result.activeScreenId !== (interaction.destinationScreenId ?? interaction.screenId)) {
       return `The live Story path did not complete interaction "${interaction.interactionId}".`;
     }
-    if ((interaction.kind === "type" || interaction.kind === "select") && interaction.input?.required &&
-        snapshot.values?.[interaction.target] === undefined) {
-      return `The live Story path did not retain the value for "${interaction.target}".`;
+    if (interaction.kind === "type" || interaction.kind === "select") {
+      if (!prototypeStageControlAvailable(result, interaction)) {
+        return `The live Story path did not complete interaction "${interaction.interactionId}".`;
+      }
+      if (interaction.input?.required) {
+        const input = prototypeGoalReviewInput(interaction, path.reviewInputs?.[index]);
+        const value = result.values?.[interaction.target];
+        if (input === undefined || value === undefined || String(value) !== String(input)) {
+          return `The live Story path did not retain the value for "${interaction.target}".`;
+        }
+      }
     }
+    source = result;
   }
   return undefined;
 }
