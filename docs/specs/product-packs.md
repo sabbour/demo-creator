@@ -290,6 +290,25 @@ Library intake remain available.
   without new coverage or a successful build or consumer check. Report the
   remaining gaps. File edits alone do not reset this limit.
 
+  **Autopilot after local capture review — Proposed.** When required local
+  capture review pauses an authorized Autopilot run, the app keeps that run
+  in memory until the author reviews the final pending capture. Accepting
+  that capture resumes the same task once, without another Chat message.
+  Rejecting a capture ends automatic continuation; the rejection stays saved
+  and does not authorize recapture. This does not replay work after a
+  reopened draft, a new author request, a changed workspace or owner, or
+  **Stop**. An outstanding choice or proposed change still requires its
+  existing decision. The continuation uses the current coverage gaps and
+  suggested actions, retains the task's mode, model and permission scope,
+  and keeps the existing turn limits. Optional gaps never hold up
+  completion. Review does not grant model Send consent or bypass site
+  access. Interactive and Plan keep their existing behavior.
+
+  The editor's existing review event reports the decision to Main. Main
+  resumes only after the decision is durably saved and no required capture
+  remains pending. The next turn is the same authorized task, not a new
+  author message; repeated review events do not start another turn.
+
 ### Accepted Pack References in chat — Proposed
 
 [CHAT-101](./chat-and-agent-ui.md#pack-references-in-chat--proposed) defines
@@ -3622,6 +3641,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-48 applies the complete Component Pack workflow from a short request. | Send a short request that references an Icon Pack. Verify that the assembled profile and task prompt require all captures in the Pack's profile matrix, automatic masking, blocking repairs under PACK-59, percentage reports, automatic Icon Pack reuse, and no protected action without the author. | Planned |
 | PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Local Chromium fixture tests cover bounded values, fonts, filtered structure, hover/focus/open restoration, responsive widths, viewport restoration, and redaction of form values. Unapproved-site, stale-share, Stop, live privacy, and over-limit integration cases remain Planned. |
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
+| Autopilot continues after the final required capture review. | Start an authorized workspace Autopilot run that produces a required local review. Accept an earlier capture and then the final capture; check that the final decision alone starts the next turn, without another author message, and that it uses current gaps and suggested actions. Repeat the event and verify no duplicate turn. Exercise Stop, rejection, stale workspace and owner, permission scope, Send privacy, outstanding choices and turn limits. Verify optional gaps do not block completion and Interactive and Plan stay unchanged. | Planned |
 | PACK-49 limits active and waiting captures per Pack. | Hold one capture open and submit three more requests for the same Pack across multiple tabs. Verify one active operation, two waiting requests, and a busy message for the rejected request. Release the active operation and verify the waiting requests run without overlap and the rejected request never runs. | Planned |
 | PACK-49 cancels work on timeout and on Stop. | Queue a request longer than its capture budget and verify it gets the full budget when it starts. Force an active capture to time out with another waiting. Hold confirmation of work ending and cleanup in turn; verify the slot stays blocked until both arrive and the timed-out work never replays. Select **Stop** with one active capture and two waiting requests; verify the waiting requests never start and late results from canceled work are discarded. | Planned |
 | Browser takeover stops agent control and preserves committed capture progress. | Hold one capture before commit, queue another, and keep an earlier committed capture whose acknowledgement has not arrived. Select **Take over**. Verify that new agent actions stop immediately, manual input waits for safe handoff, and neither the late result nor the queued request changes the draft. Reopen the draft and verify that the earlier capture and its review status remain. Repeat with failed handoff confirmation and verify that agent dispatch stays stopped. | Planned |

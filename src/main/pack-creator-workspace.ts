@@ -409,6 +409,23 @@ interface ActivePackChatRequest extends PendingPackChatReview {
   };
 }
 
+interface ComponentPackContinuation {
+  requestId: string;
+  stopped: boolean;
+  done: Promise<void>;
+  consumerCheckController?: AbortController | undefined;
+  ownerGeneration?: number | undefined;
+  waitingForReview?: {
+    binding: PackWorkspaceBindingV1;
+    startedAt: string;
+    message: string;
+    mode: "autopilot";
+    events: ChatStreamEvent[];
+    resolve(accepted: boolean): void;
+    settled: boolean;
+  } | undefined;
+}
+
 interface PendingPackIntakeReview {
   review: PackIntakeReviewV1;
   context: string;
@@ -1373,6 +1390,13 @@ function listedGaps(gaps: readonly string[], limit: number): string {
   return gaps.length > limit ? `${shown} ${gaps.length - limit} more gaps are listed in Coverage.` : shown;
 }
 
+function listedCoverageActions(snapshot: PackWorkspaceSnapshotV1, gaps: readonly string[]): string {
+  const checks = componentPackCoverage(snapshot).gaps;
+  const actions = [...new Set(gaps.slice(0, 8).flatMap((gap) =>
+    checks.filter((check) => check.missing === gap).map((check) => check.suggestedNextAction)))];
+  return actions.length ? ` Next actions: ${actions.slice(0, 3).join(" ")}` : "";
+}
+
 /**
  * Autopilot accepts a pinned dependency edit and a capture setup without the author. A capture
  * setup only records which page state to capture; the capture itself still follows site access.
@@ -1740,12 +1764,7 @@ export class PackCreatorWorkspaceService {
   private readonly workspaceToolQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
   private readonly workspaceMutationQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
   private readonly packComparisonQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
-  private readonly componentContinuations = new WeakMap<ReferenceBrowserWindow, {
-    requestId: string;
-    stopped: boolean;
-    done: Promise<void>;
-    consumerCheckController?: AbortController | undefined;
-  }>();
+  private readonly componentContinuations = new WeakMap<ReferenceBrowserWindow, ComponentPackContinuation>();
   /** Turns that the tool loop guard stopped, by request ID, with the guard's message. */
   private readonly loopGuardStops = new Map<string, string>();
   /** Comparison history per case, so the agent sees its repair attempts and the run counts repairs. */
@@ -1774,6 +1793,13 @@ export class PackCreatorWorkspaceService {
   constructor(private readonly options: PackCreatorWorkspaceOptions) {
     this.options.browserOwners.onChanged((changedWindow) => {
       const current = this.options.browserOwners.getCurrentOwner(changedWindow);
+      const continuation = this.componentContinuations.get(changedWindow);
+      if (continuation?.waitingForReview &&
+          (this.options.browserOwners.getBinding(changedWindow)?.ownerGeneration !==
+            continuation.ownerGeneration ||
+           !this.openWorkspaces.has(changedWindow))) {
+        this.clearComponentReviewPause(changedWindow);
+      }
       if (current) {
         this.lastIconOwnerIds.set(changedWindow, current.workspaceId);
       } else {
@@ -4081,7 +4107,21 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
   ): ActivePackChatRequestV1 | null {
     const active = this.activePackChatRequests.get(window);
-    if (!active) return null;
+    if (!active) {
+      const pause = this.componentContinuations.get(window)?.waitingForReview;
+      if (!pause) return null;
+      return {
+        workspaceId: pause.binding.workspaceId,
+        workspaceKind: "components",
+        requestId: this.componentContinuations.get(window)!.requestId,
+        startedAt: pause.startedAt,
+        binding: structuredClone(pause.binding),
+        message: pause.message,
+        mode: pause.mode,
+        status: "waiting-for-review",
+        events: structuredClone(pause.events),
+      };
+    }
     const workspaceId = active.review.binding.workspaceId;
     const workspace = active.workspace;
     return {
@@ -4092,6 +4132,7 @@ export class PackCreatorWorkspaceService {
       binding: structuredClone(active.review.binding),
       message: active.review.message,
       mode: active.mode,
+      status: "running",
       events: structuredClone(active.events),
     };
   }
@@ -8195,6 +8236,7 @@ export class PackCreatorWorkspaceService {
       active.controller.abort();
       this.componentContinuations.get(activeWindow) &&
         (this.componentContinuations.get(activeWindow)!.stopped = true);
+      this.clearComponentReviewPause(activeWindow);
       this.activePackChatRequests.delete(activeWindow);
       this.publishActivePackChatRequest(activeWindow);
       this.clearPreparedPackChat(active);
@@ -8816,6 +8858,7 @@ export class PackCreatorWorkspaceService {
 
   async preparePackChat(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackChatReviewV1> {
     const request = packChatPrepareRequestSchemaV1.parse(requestValue);
+    this.clearComponentReviewPause(window);
     const workspace = this.requirePackChatWorkspace(window, request.binding);
     this.assertPackChatMigrationComplete(window, request.binding.workspaceId);
     if (this.activePackChatRequests.has(window)) {
@@ -9200,6 +9243,8 @@ export class PackCreatorWorkspaceService {
     const continuation = this.componentContinuations.get(window);
     if (continuation?.requestId === request.requestId) {
       // Stop wins over host continuation, also between turns.
+      const wasWaitingForReview = Boolean(continuation.waitingForReview);
+      this.clearComponentReviewPause(window);
       continuation.stopped = true;
       continuation.consumerCheckController?.abort();
       if (active && (active.review.reviewId === request.requestId || active.continuationOf === request.requestId)) {
@@ -9221,6 +9266,19 @@ export class PackCreatorWorkspaceService {
       }
 
       this.componentContinuations.delete(window);
+      if (wasWaitingForReview) {
+        return this.mutatePackChat(window, request.binding.workspaceId, (state) => ({
+          ...state,
+          messages: [...state.messages, {
+            messageId: `message-${randomUUID()}`,
+            requestId: request.requestId,
+            role: "assistant" as const,
+            text: "Pack Chat request stopped.",
+            status: "stopped" as const,
+            createdAt: new Date().toISOString(),
+          }].slice(-200),
+        }));
+      }
       return this.options.store.loadChat(request.binding.workspaceId, "components");
     }
     if (!active || active.review.reviewId !== request.requestId ||
@@ -11261,6 +11319,25 @@ export class PackCreatorWorkspaceService {
     );
   }
 
+  private clearComponentReviewPause(window: ReferenceBrowserWindow, accepted = false): void {
+    const continuation = this.componentContinuations.get(window);
+    const pause = continuation?.waitingForReview;
+    if (!pause) return;
+    delete continuation!.waitingForReview;
+    if (!accepted) {
+      continuation!.stopped = true;
+      continuation!.consumerCheckController?.abort();
+      if (this.componentContinuations.get(window) === continuation) {
+        this.componentContinuations.delete(window);
+      }
+    }
+    if (!pause.settled) {
+      pause.settled = true;
+      pause.resolve(accepted);
+    }
+    this.publishActivePackChatRequest(window);
+  }
+
   private clearPreparedPackChat(pending: PendingPackChatReview): void {
     for (const item of pending.evidence.values()) {
       item.bytes.fill(0);
@@ -11730,7 +11807,24 @@ export class PackCreatorWorkspaceService {
     }
     if (updated.candidate) await workspace.service.saveDraft(workspaceBinding(updated));
     else await workspace.service.saveBrief(workspaceBinding(updated));
-    return workspace.service.currentSnapshot();
+    const current = workspace.service.currentSnapshot();
+    const continuation = this.componentContinuations.get(window);
+    const pause = continuation?.waitingForReview;
+    if (pause) {
+      const owner = this.options.browserOwners.getBinding(window);
+      const ownerCurrent = this.openWorkspaces.get(window) === workspace &&
+        owner === workspace.owner &&
+        owner?.workspaceId === current.workspaceId &&
+        owner.ownerGeneration === continuation!.ownerGeneration;
+      if (!ownerCurrent || decision.decision === "reject") {
+        this.clearComponentReviewPause(window);
+      } else if (decision.decision === "accept" &&
+          !captureReviewBlocker(current)) {
+        pause.binding = workspaceBinding(current);
+        this.clearComponentReviewPause(window, true);
+      }
+    }
+    return current;
   }
 
   async getSendDisclosure(
@@ -12021,6 +12115,10 @@ export class PackCreatorWorkspaceService {
     if (!force && this.activePackChatRequests.has(window)) {
       throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
     }
+    const continuation = this.componentContinuations.get(window);
+    if (continuation) continuation.stopped = true;
+    this.clearComponentReviewPause(window);
+    this.componentContinuations.delete(window);
     const active = this.activePackChatRequests.get(window);
     if (active) this.cancelPendingPackChatSteering(active);
     active?.controller.abort();
@@ -12081,6 +12179,7 @@ export class PackCreatorWorkspaceService {
       continuation.stopped = true;
       continuation.consumerCheckController?.abort();
     }
+    this.clearComponentReviewPause(window);
     this.componentContinuations.delete(window);
     this.clearPackChatToolStatus(window);
     this.close(window, undefined, true);
@@ -12284,6 +12383,7 @@ export class PackCreatorWorkspaceService {
       continuation.stopped = true;
       continuation.consumerCheckController?.abort();
     }
+    this.clearComponentReviewPause(window);
     this.activePackChatRequests.get(window)?.controller.abort();
   }
 
@@ -12418,15 +12518,15 @@ export class PackCreatorWorkspaceService {
     approved?: { turnId: string; firstCount: number; limit: number; autopilot?: boolean },
   ): Promise<PackChatStateV1> {
     let finish!: () => void;
-    const loop: {
-      requestId: string;
-      stopped: boolean;
-      done: Promise<void>;
-      consumerCheckController?: AbortController;
-    } = {
+    const loop: ComponentPackContinuation = {
       requestId: approved?.turnId ?? review.reviewId,
       stopped: false,
       done: new Promise<void>((resolve) => { finish = resolve; }),
+      ...(workspace.owner?.ownerGeneration !== undefined
+        ? { ownerGeneration: workspace.owner.ownerGeneration }
+        : this.options.browserOwners.getBinding(window)?.ownerGeneration !== undefined
+          ? { ownerGeneration: this.options.browserOwners.getBinding(window)!.ownerGeneration }
+          : {}),
     };
     const attemptedConsumerChecks = new Set<string>();
     this.componentContinuations.set(window, loop);
@@ -12451,7 +12551,66 @@ export class PackCreatorWorkspaceService {
         if (!reply || (reply.status !== "complete" && !guardStop) || reply.choice?.status === "pending") return state;
         let snapshot = workspace.service.currentSnapshot();
         const reviewBlocker = captureReviewBlocker(snapshot);
-        if (reviewBlocker) {
+        let resumedAfterReview = false;
+        if (reviewBlocker && approved?.autopilot) {
+          const accepted = await new Promise<boolean>((resolve) => {
+            loop.waitingForReview = {
+              binding: workspaceBinding(snapshot),
+              startedAt: this.activePackChatRequests.get(window)?.startedAt ??
+                new Date().toISOString(),
+              message: review.message,
+              mode: "autopilot",
+              events: structuredClone(this.activePackChatRequests.get(window)?.events ?? []),
+              resolve,
+              settled: false,
+            };
+            this.publishActivePackChatRequest(window);
+          });
+          if (!accepted || loop.stopped || this.componentContinuations.get(window) !== loop) {
+            await this.packChatMutations.get(window);
+            return this.options.store.loadChat(snapshot.workspaceId, "components");
+          }
+          snapshot = workspace.service.currentSnapshot();
+          const owner = this.options.browserOwners.getBinding(window);
+          if (this.openWorkspaces.get(window) !== workspace ||
+              owner !== workspace.owner ||
+              owner?.ownerGeneration !== loop.ownerGeneration) {
+            return await this.appendContinuationNote(
+              window,
+              snapshot.workspaceId,
+              turnId,
+              "Automatic continuation stopped because the Pack workspace owner changed.",
+            );
+          }
+          const reviewedState = await this.options.store.loadChat(
+            snapshot.workspaceId,
+            "components",
+          );
+          if (this.activePackChatRequests.has(window) ||
+              this.activePackChoiceRequests.has(window) ||
+              this.acceptingPackChatChangeSets.has(window) ||
+              reviewedState.changeSets.some((changeSet) => changeSet.status === "proposed") ||
+              reviewedState.messages.some((message) =>
+                message.choice &&
+                ["pending", "resolving"].includes(message.choice.status))) {
+            return await this.appendContinuationNote(
+              window,
+              snapshot.workspaceId,
+              turnId,
+              "Automatic continuation stopped because another Pack decision is waiting.",
+            );
+          }
+          const remainingRequiredReview = captureReviewBlocker(snapshot);
+          if (remainingRequiredReview) {
+            return await this.appendContinuationNote(
+              window,
+              snapshot.workspaceId,
+              turnId,
+              "Automatic continuation stopped. A required capture still needs review.",
+            );
+          }
+          resumedAfterReview = true;
+        } else if (reviewBlocker && !approved?.autopilot) {
           return this.appendContinuationNote(window, snapshot.workspaceId, turnId,
             `${reviewBlocker} Then ask Pack Chat to continue.`);
         }
@@ -12536,8 +12695,8 @@ export class PackCreatorWorkspaceService {
         }
         const progress = componentPackProgress(snapshot);
         // A turn without changes, such as an answer to a question, does not start continuation.
-        if (count === 1 && progress.fingerprint === previous.fingerprint && !guardStop) return state;
-        if (progress.fingerprint === previous.fingerprint) {
+        if (count === 1 && progress.fingerprint === previous.fingerprint && !guardStop && !resumedAfterReview) return state;
+        if (progress.fingerprint === previous.fingerprint && !resumedAfterReview) {
           if (guardStop && !recoveredAfterGuardStop) {
             recoveredAfterGuardStop = true;
           } else {
@@ -12575,6 +12734,7 @@ export class PackCreatorWorkspaceService {
             binding,
             message: `Continuing (${count} of ${limit})… Keep working through the ` +
               `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}` +
+              (approved?.autopilot ? listedCoverageActions(snapshot, gaps) : "") +
               (guardStop ? ` The last turn stopped: ${guardStop} Do not repeat that step; use another selector, ` +
                 "another tool, or move to the next page." : ""),
             modelId: review.modelId,

@@ -3581,6 +3581,7 @@ let packChatRequestActive = false;
 let packChatAdoptedRequestId: string | null = null;
 /** The Pack Chat request that main reports as running, also when the Pack workspace is not shown. */
 let packChatMainActiveRequestId: string | null = null;
+let packChatMainActiveRequestPaused = false;
 let packChatBusy = false;
 let packChatAdmissionPending = false;
 let packChatSteeringClientTurnId: string | null = null;
@@ -10300,8 +10301,23 @@ function applyTrackedPackChatEvent(event: import("../shared/chat-stream.js").Cha
 
 function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): void {
   packChatMainActiveRequestId = request?.requestId ?? null;
+  packChatMainActiveRequestPaused = request?.status === "waiting-for-review";
   if (!request && packChatAdoptedRequestId) {
     settleAdoptedPackChatRequest();
+    return;
+  }
+  if (request?.status === "waiting-for-review" &&
+      request.workspaceId === packChatWorkspaceSnapshot?.workspaceId) {
+    packChatRequestActive = true;
+    packChatAdmissionPending = false;
+    packChatBusy = false;
+    packChatRequestId = request.requestId;
+    packChatRequestBinding = request.binding;
+    packChatAdoptedRequestId = request.requestId;
+    packChatToolTaskId = request.requestId;
+    if (request.mode) packChatExecutionMode = request.mode;
+    stopPackChatActivityTracking();
+    renderChatPanel();
     return;
   }
   if (request && packChatActivityState?.requestId === request.requestId &&
@@ -11905,6 +11921,7 @@ function renderPackChatControls(): void {
     packLibraryChatRequestActive ||
     packChoiceResolutionInFlight;
   const steeringActive = packChatRequestActive && !packChatAdmissionPending &&
+    !packChatMainActiveRequestPaused &&
     workspaceChatReady &&
     !packChoiceResolutionInFlight;
   const allowRevokeInActive = requestActive && packBrowserAllSitesEnabled &&
@@ -27272,6 +27289,7 @@ async function sendCurrentChatRequest(
     (!submitEvent || submitEvent.submitter === mustGet<HTMLButtonElement>("#chat-send"));
   const canSteerActivePack =
     Boolean(packScreen && packChatRequestActive && !packChatAdmissionPending &&
+      !packChatMainActiveRequestPaused &&
       !packChoiceResolutionInFlight && packChatWorkspaceSnapshot) &&
     (source === "keyboard" || sendButtonClicked);
   if (canSteerActivePack && slashCommand) {
