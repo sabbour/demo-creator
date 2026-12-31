@@ -145,6 +145,15 @@ export class DemoVideoExport {
     this.pending = { id, owner, controller: new AbortController(), started: false };
     return id;
   }
+  private async releasePending(pending: Pending): Promise<void> {
+    pending.controller.abort();
+    const stage = pending.stage;
+    pending.stage = undefined;
+    stage?.close();
+    const tools = pending.tools;
+    pending.tools = undefined;
+    if (tools) await tools.guard.close();
+  }
   async start(request: DemoVideoStart, owner: number): Promise<DemoVideoJob | null> {
     const pending = this.pending;
     if (!pending || pending.id !== request.reservationId || pending.owner !== owner || pending.started) {
@@ -171,13 +180,21 @@ export class DemoVideoExport {
         speech = { revision: status.revision, resourceId: status.resourceId, voice: status.voice, region: status.region };
         for (const [index, cue] of edition.story.cues.entries()) if (!cue.narration.trim()) throw new Error(`Cue ${index + 1} has no narration.`);
       }
-      const tools = pending.tools = await this.tools.requireReady();
+      const tools = await this.tools.requireReady();
+      if (pending.controller.signal.aborted) {
+        await tools.guard.close();
+        throw new Error("Video export was cancelled.");
+      }
+      pending.tools = tools;
       check();
       await this.checkTools(tools, request.mode === "narration");
       check();
-      pending.stage = new CaptureStage(applied.stageId);
-      await this.preflight(pending.stage, edition, applied);
-      pending.stage.close(); pending.stage = undefined;
+      const stage = pending.stage = new CaptureStage(applied.stageId);
+      await this.preflight(stage, edition, applied);
+      if (pending.stage === stage) {
+        pending.stage = undefined;
+        stage.close();
+      }
       check();
       const result = await dialog.showSaveDialog({ title: "Export video", defaultPath: `${edition.name.replace(/[<>:"/\\|?*]/gu, "-")}.mp4`,
         filters: [{ name: "MP4 video", extensions: ["mp4"] }] });
@@ -200,9 +217,13 @@ export class DemoVideoExport {
       committed = true;
       return data;
     } finally {
-      pending.stage?.close();
+      const stage = pending.stage;
+      pending.stage = undefined;
+      stage?.close();
       try {
-        if (!committed) await pending.tools?.guard.close();
+        const tools = pending.tools;
+        pending.tools = undefined;
+        if (!committed) await tools?.guard.close();
       } finally {
         if (this.pending === pending) this.pending = undefined;
       }
@@ -375,9 +396,8 @@ export class DemoVideoExport {
   async cancel(id: string, owner: number): Promise<void> {
     const pending = this.pending;
     if (pending?.id === id && pending.owner === owner) {
-      pending.controller.abort();
-      pending.stage?.close();
       if (this.pending === pending) this.pending = undefined;
+      await this.releasePending(pending);
       return;
     }
     const job = this.jobs.get(id);

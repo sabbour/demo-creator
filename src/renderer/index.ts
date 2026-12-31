@@ -25382,7 +25382,7 @@ async function openDemoVideo(edition: Edition): Promise<void> {
   panel.append(heading, mode, status, choices, actions);
   section.append(panel);
   panelObserver = new MutationObserver(() => { if (!panel.isConnected) close(); });
-  panelObserver.observe(document.body, { childList: true, subtree: true });
+  panelObserver.observe(section.parentElement ?? document.body, { childList: true, subtree: true });
   mode.addEventListener("change", () => {
     if (job) { close(); return; }
     status.textContent = mode.value === "silent" ? "Silent exports do not use Azure Speech." : "Narration uses Azure Speech. Configure it in Settings > Narration.";
