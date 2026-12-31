@@ -760,19 +760,17 @@ root.innerHTML = `
           </div>
           <dialog id="workspace-picker" class="dialog workspace-picker" aria-labelledby="workspace-picker-title">
             <header class="dialog-header">
-              <h2 id="workspace-picker-title">Open or add a workspace</h2>
+              <h2 id="workspace-picker-title">Open or add a Project</h2>
               <button id="workspace-picker-close" class="button icon-button" type="button" aria-label="Close" title="Close"></button>
             </header>
             <div class="workspace-picker-groups">
-              <section data-workspace-group="projects" aria-labelledby="workspace-picker-projects">
-                <h3 id="workspace-picker-projects">Projects</h3>
+              <section data-workspace-group="projects" aria-label="Projects">
                 <div id="workspace-picker-project-owners" class="workspace-picker-owners"></div>
                 <button id="workspace-picker-project-open" class="button workspace-picker-action" type="button">Open</button>
                 <button id="workspace-picker-project-import" class="button workspace-picker-action" type="button">Import</button>
                 <button id="workspace-picker-project-new" class="button workspace-picker-action" type="button">New</button>
               </section>
-              <section data-workspace-group="library" aria-labelledby="workspace-picker-library">
-                <h3 id="workspace-picker-library">Library</h3>
+              <section data-workspace-group="library" aria-label="Packs" hidden>
                 <div id="workspace-picker-pack-owners" class="workspace-picker-owners"></div>
                 <button id="workspace-picker-pack-open" class="button workspace-picker-action" type="button">Open</button>
                 <button id="workspace-picker-pack-import" class="button workspace-picker-action" type="button">Import</button>
@@ -26979,6 +26977,8 @@ function openNewProject(): void {
 
 function openWorkspacePicker(scope: "projects" | "library" = "projects"): void {
   const picker = mustGet<HTMLDialogElement>("#workspace-picker");
+  mustGet<HTMLElement>("#workspace-picker-title").textContent =
+    scope === "projects" ? "Open or add a Project" : "Open or add a Pack";
   for (const group of ["projects", "library"] as const) {
     picker.querySelector<HTMLElement>(`[data-workspace-group="${group}"]`)!.hidden = group !== scope;
   }

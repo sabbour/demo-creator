@@ -8624,7 +8624,25 @@ svg.empty-state-icon {
 }
 
 .workspace-picker {
-  width: min(520px, calc(100vw - 32px));
+  width: min(360px, calc(100vw - 32px));
+}
+
+.workspace-picker .dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size160);
+  margin-bottom: var(--size160);
+}
+
+.workspace-picker .dialog-header h2 {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.workspace-picker .dialog-header .icon-button {
+  flex: none;
 }
 
 :is(#open-pack-sidebar-button, #new-pack-sidebar-button,
@@ -8644,21 +8662,24 @@ svg.empty-state-icon {
 
 .workspace-picker-groups {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 24px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .workspace-picker-groups section {
   display: grid;
+  min-width: 0;
   align-content: start;
-  gap: 8px;
+  gap: var(--size80);
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .workspace-picker .workspace-picker-action {
-  min-height: 31.3333px;
-  padding-block: 5px;
-  padding-inline: 12px;
-  line-height: 20px;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--size320);
+  justify-content: flex-start;
+  padding: var(--size40) var(--size120);
 }
 
 .workspace-picker .workspace-owner-icon {
@@ -8674,13 +8695,21 @@ svg.empty-state-icon {
 
 .workspace-picker .workspace-picker-owner-action {
   display: inline-flex;
-  gap: 8px;
+  gap: var(--size80);
   align-items: center;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
 }
 
 .workspace-picker-owners {
   display: grid;
-  gap: 6px;
+  gap: var(--size60);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.workspace-picker-owners:empty {
+  display: none;
 }
 
 .dialog::backdrop {
