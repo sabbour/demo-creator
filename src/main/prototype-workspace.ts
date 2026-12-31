@@ -31,7 +31,7 @@ import type { AgentTasksAdapter } from "./agent-tasks.js";
 import type { DemoProject, Story } from "../shared/model.js";
 import { isProjectReferencePath } from "../shared/validation.js";
 import { assembleAgentTaskRuntime, formatAgentTaskDispatchPrompt, resolveAgentRuntimeDirectory } from "./agent-runtime.js";
-import { prototypeGoalCoverageProblem, prototypeGoalPath } from "../shared/demo-actions.js";
+import { prototypeGoalCoverageProblem, prototypeGoalPath, prototypeGoalRequirements } from "../shared/demo-actions.js";
 import { responseFormatProblem } from "../shared/copilot-errors.js";
 
 if (process.platform === "win32" && process.versions.electron &&
@@ -272,6 +272,7 @@ export class PrototypeWorkspace {
         },
         request: z.string().trim().min(1).max(16_384).parse(message),
         ...(goal ? { goal } : {}),
+        ...(goal ? prototypeGoalPrompt(goal.story) : {}),
         packPins: packs.map(({ packId, version, contentHash }) => ({
           packId, version, contentHash,
         })),
@@ -486,8 +487,10 @@ export class PrototypeWorkspace {
     await this.writeState(state);
     try {
       if (!this.options.agentTasks.correctProject) throw new Error("The active child cannot receive a correction.");
+      const requirements = task.goal ? prototypeGoalPrompt(task.goal.story) : undefined;
       const sent = await this.options.agentTasks.correctProject(context, task.id,
         `Correct only this reply; do not repeat work or tools. ${problem} Return one corrected JSON candidate object. Do not ask the author to repair schema.\n` +
+        (requirements ? `Goal requirements (same as the initial request):\n${JSON.stringify(requirements)}\n` : "") +
         `Candidate output contract (same as the initial request):\n${JSON.stringify(agentOutputContract)}`);
       if (!sent) throw new Error("The active child did not accept the correction.");
       task.correction.sent = true;
@@ -1090,6 +1093,25 @@ function stageGoalReadinessProblem(story: Story | undefined,
     }
   }
   return undefined;
+}
+
+function prototypeGoalPrompt(story: Story): {
+  goalRequirements: ReturnType<typeof prototypeGoalRequirements>; goalInstructions: string[];
+} {
+  const goalRequirements = prototypeGoalRequirements(story);
+  const goalInstructions = [
+    "Preserve the Story narration, cue order and IDs, and action IDs. Keep explicit screen IDs, interaction IDs and targets. Use an action ID as its interactionId when no explicit interaction ID is supplied.",
+    "Start at the manifest initialScreenId. Follow cue order and each cue's step order in one continuous path. Build the start and return path as reachable interactions; declare destinationScreenId for each screen change. An empty steps array is orientation, not an interaction.",
+    "Honor any prohibition on submission in the Story: do not submit the form or call a submission API.",
+  ];
+  if (goalRequirements.some((cue) => cue.steps.some((step) => step.kind === "type"))) {
+    goalInstructions.push(
+      "For every type step, declare kind: \"type\" and matching input: { \"type\": \"string\", \"required\": true }, even when the Story supplies no quoted value. Use a real native writable control; a click is not a substitute for typing.",
+      "Keep the pinned Pack form. When its field is read-only, add a labeled local draft input in a supported slot alongside the form. Do not replace the form, overlay it, disable a field, invent a Pack API, or override the DOM.",
+      "Keep entered values in local state across rerenders and keep distinct values separate. Mark the actual writable control with the matching target and interaction ID.",
+    );
+  }
+  return { goalRequirements, goalInstructions };
 }
 
 function goalCoverage(

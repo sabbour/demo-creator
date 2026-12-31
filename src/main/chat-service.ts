@@ -29,7 +29,7 @@ import type { ProjectApplyPermissionFacts } from "../shared/permissions.js";
 import type { DemoProject, PrototypeInteractionInput, PrototypeVersionRef, Story } from "../shared/model.js";
 import type { A2UIChatAction } from "../shared/a2ui.js";
 import { generatedChatResponseSchema, generatedDemoChatResponseSchema, validateStory } from "../shared/validation.js";
-import { demoActionReview, demoInputValid, demoMappingProblems, normalizeDemoProposal, parseDemoManifest, type DemoApplied, type DemoManifest } from "../shared/demo-actions.js";
+import { demoActionReview, demoInputValid, demoMappingProblems, normalizeDemoProposal, parseDemoManifest, prototypeGoalPath, type DemoApplied, type DemoManifest } from "../shared/demo-actions.js";
 import {
   descriptionChatInstructions,
   CopilotService,
@@ -298,6 +298,9 @@ export class ChatService {
           this.batchCandidate.editions.map(({ editionId: id }) => id), scope)) {
       throw new Error("The current proposal belongs to another target scope. Return to its target or discard it before sending.");
     }
+    const path = demo && sourceStory.cues.length ? prototypeGoalPath(sourceStory, demo.manifest) : undefined;
+    const goalPath = path && !path.problem && path.interactions.length
+      ? path.interactions.map(({ screenId, interactionId }) => ({ screenId, interactionId })) : undefined;
     const promptPayload = validateChatSinglePrompt({
       message,
       story: sourceStory,
@@ -306,7 +309,7 @@ export class ChatService {
         this.batchCandidate ? { proposal: { story: this.batchCandidate.editions[0]!.story } } : {}),
       ...(executionMode !== "interactive" ? { mode: executionMode } : {}),
       ...(validatedPackReferences.length ? { packReferences: validatedPackReferences } : {}),
-      ...(demo ? { demo: { manifest: demo.manifest, rewriteNarration: demo.rewrite } } : {}),
+      ...(demo ? { demo: { manifest: demo.manifest, rewriteNarration: demo.rewrite, ...(goalPath ? { goalPath } : {}) } } : {}),
     });
     const prompt = JSON.stringify(promptPayload);
     const taskName = demo ? "demo-action-mapping" : "demo-story-single";

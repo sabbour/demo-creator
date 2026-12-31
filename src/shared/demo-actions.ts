@@ -161,143 +161,129 @@ function goalMatch(tokens: readonly string[], id: string): number {
   return matches ? matches + matches / (words.length + 1) : 0;
 }
 
-function goalTarget<T extends { target: string }>(choices: readonly T[], tokens: readonly string[], target?: string): T | undefined {
-  if (target !== undefined) {
-    const exact = choices.find((item) => item.target === target);
-    if (exact) return exact;
-  }
-  let selected: T | undefined;
-  let best = 0;
-  for (const item of choices) {
-    const score = goalMatch(tokens, item.target);
-    if (score > best) { selected = item; best = score; }
-  }
-  return selected;
+type GoalStep = { kind: PlannedAction["kind"]; actionId?: string; navigation: boolean };
+type Interaction = DemoManifest["interactions"][number];
+
+export function prototypeGoalRequirements(story: Story) {
+  return story.cues.map((cue, index) => {
+    const steps: GoalStep[] = [];
+    for (const action of cue.actions) {
+      const kind = action.prototypeInteraction ? action.kind : goalIntent(action.summary) ?? action.kind;
+      if (kind !== "hold") steps.push({ kind, actionId: action.id,
+        navigation: kind === "click" && (goalNavigation(action.summary) || goalNavigation(cue.narration)) });
+    }
+    const intent = goalIntent(cue.narration);
+    if (intent && !steps.some((step) => step.kind === intent) && !cue.actions.some((action) => action.prototypeInteraction)) {
+      steps.push({ kind: intent, navigation: intent === "click" && goalNavigation(cue.narration) });
+    }
+    return { cue: index + 1, cueId: cue.id, steps };
+  });
 }
 
-function goalDirectedTarget<T extends { target: string; destinationScreenId?: string | undefined }>(
-  choices: readonly T[], tokens: readonly string[], target?: string,
-): T | undefined {
-  const matching = goalTarget(choices, tokens, target);
-  if (!matching) return undefined;
-  const exact = matching.target === target;
-  const score = goalMatch(tokens, matching.target);
-  if (choices.some((item) => item.destinationScreenId !== matching.destinationScreenId &&
-    (exact ? item.target === target : goalMatch(tokens, item.target) === score))) return undefined;
-  return matching;
+function namedDestinations(manifest: DemoManifest, position: string, tokens: string[]): string[] {
+  let destinations: string[] = [];
+  let best = 0;
+  for (const { screenId } of manifest.screens) {
+    if (screenId === position) continue;
+    const words = goalTokens(screenId);
+    if (!words.length || !words.every((word) => tokens.includes(word))) continue;
+    const score = goalMatch(tokens, screenId);
+    if (score > best) { destinations = [screenId]; best = score; }
+    else if (score === best) destinations.push(screenId);
+  }
+  return destinations;
+}
+
+type GoalRoute = { screen: string; navigated: boolean; interactions: Interaction[] };
+
+function initialRoutes(route: GoalRoute, outgoing: Map<string, Interaction[]>): GoalRoute[] {
+  const queue = [route];
+  const seen = new Set([route.screen]);
+  for (const current of queue) {
+    for (const item of outgoing.get(current.screen) ?? []) {
+      if (!item.destinationScreenId || seen.has(item.destinationScreenId)) continue;
+      seen.add(item.destinationScreenId);
+      queue.push({ screen: item.destinationScreenId, navigated: true, interactions: [...current.interactions, item] });
+    }
+  }
+  return queue;
 }
 
 export function prototypeGoalPath(story: Story, manifest: DemoManifest | undefined): {
   interactions: DemoManifest["interactions"]; problem?: string;
 } {
   if (!manifest) return { interactions: [], problem: "The Prototype goal needs a playable stage manifest." };
-  const path: DemoManifest["interactions"][number][] = [];
-  let position = manifest.initialScreenId;
-  let navigated = false;
-  for (const [index, cue] of story.cues.entries()) {
-    const kinds = new Set<PlannedAction["kind"]>();
-    const texts = [cue.narration, ...cue.actions.map((action) => action.summary)];
-    const text = texts.join(" ");
-    const tokens = goalTokens(text);
-    const destinationTokens = goalDestinationTokens(texts);
-    const directed = goalNavigation(text);
-    for (const action of cue.actions) {
-      const intent = action.prototypeInteraction ? undefined : goalIntent(action.summary);
-      if (intent) kinds.add(intent);
-      else if (action.kind !== "hold") kinds.add(action.kind);
+  const outgoing = new Map<string, Interaction[]>();
+  for (const item of manifest.interactions) {
+    const controls = outgoing.get(item.screenId) ?? [];
+    controls.push(item);
+    outgoing.set(item.screenId, controls);
+  }
+  let routes: GoalRoute[] = [{ screen: manifest.initialScreenId, navigated: false, interactions: [] }];
+  for (const { cue: number, steps } of prototypeGoalRequirements(story)) {
+    const cue = story.cues[number - 1]!;
+    const start = cue.prototypeScreenId;
+    if (start) {
+      const tokens = goalTokens([cue.narration, ...cue.actions.map((action) => action.summary)].join(" "));
+      const previous = routes[0]!;
+      routes = routes.flatMap((route) => {
+        if (route.screen === start) return [route];
+        const transition = outgoing.get(route.screen)?.filter((item) => item.destinationScreenId === start)
+          .sort((a, b) => goalMatch(tokens, b.target) - goalMatch(tokens, a.target))[0];
+        return transition ? [{ screen: start, navigated: true, interactions: [...route.interactions, transition] }] : [];
+      });
+      if (!routes.length) return { interactions: previous.interactions,
+        problem: `Cue ${number} needs a reachable transition to screen "${start}".` };
     }
-    const cueIntent = goalIntent(cue.narration);
-    if (cueIntent && !cue.actions.some((action) => action.prototypeInteraction)) kinds.add(cueIntent);
-    if (cue.prototypeScreenId && cue.prototypeScreenId !== position) {
-      const transitions = manifest.interactions.filter((item) =>
-        item.screenId === position && item.destinationScreenId === cue.prototypeScreenId);
-      if (!transitions.length) {
-        return { interactions: path, problem: `Cue ${index + 1} needs a reachable transition to screen "${cue.prototypeScreenId}".` };
-      }
-      path.push(goalTarget(transitions, tokens) ?? transitions[0]!);
-      navigated = true;
-      position = cue.prototypeScreenId;
-    }
-    for (const kind of kinds) {
-      if (kind === "hold") continue;
-      const available = (interaction: DemoManifest["interactions"][number]) => interaction.kind === kind &&
-        (kind !== "type" || interaction.input?.type === "string") &&
-        (kind !== "select" || Boolean(interaction.input));
-      let candidates = manifest.interactions.filter((interaction) => interaction.screenId === position && available(interaction));
-      const actions = cue.actions.filter((action) => action.kind === kind);
-      const mappings = actions.filter((action) => action.prototypeInteraction);
-      if (!candidates.length && !navigated && !cue.prototypeScreenId && kind !== "click" && !mappings.length) {
-        const queue = [{ screen: position, route: [] as DemoManifest["interactions"][number][] }];
-        const seen = new Set([position]);
-        for (let index = 0; index < queue.length; index++) {
-          const current = queue[index]!;
-          for (const item of manifest.interactions.filter((item) => item.screenId === current.screen)) {
-            if (!item.destinationScreenId || seen.has(item.destinationScreenId)) continue;
-            seen.add(item.destinationScreenId);
-            const route = [...current.route, item];
-            if (manifest.interactions.some((next) => next.screenId === item.destinationScreenId && available(next))) {
-              path.push(...route);
-              position = item.destinationScreenId;
-              candidates = manifest.interactions.filter((next) => next.screenId === position && available(next));
-              navigated = true;
-              break;
-            }
-            queue.push({ screen: item.destinationScreenId, route });
+    for (const [index, step] of steps.entries()) {
+      const { kind, navigation } = step;
+      const action = cue.actions.find((item) => item.id === step.actionId);
+      const mapping = action?.prototypeInteraction;
+      const texts = [cue.narration, action?.summary ?? ""];
+      const tokens = goalTokens(texts.join(" "));
+      const destinationTokens = goalDestinationTokens(texts);
+      const available = (item: Interaction) => item.kind === kind &&
+        (kind !== "type" || item.input?.type === "string") && (kind !== "select" || Boolean(item.input)) &&
+        (!item.destinationScreenId || item.destinationScreenId === item.screenId || index === steps.length - 1);
+      const next = new Map<string, GoalRoute>();
+      let problem: string | undefined;
+      for (const route of routes) {
+        const { screen } = route;
+        const destinations = navigation && !mapping ? namedDestinations(manifest, screen, destinationTokens) : [];
+        const destination = destinations.length === 1 ? destinations[0] : undefined;
+        const implicit = !route.navigated && !start && kind !== "click" && !mapping &&
+          !outgoing.get(screen)?.some(available);
+        for (const current of implicit ? initialRoutes(route, outgoing) : [route]) {
+          const controls = outgoing.get(current.screen) ?? [];
+          const choices = controls.filter((item) => available(item) &&
+            (!navigation || item.destinationScreenId && item.destinationScreenId !== current.screen) &&
+            (!destinations.length || item.destinationScreenId && destinations.includes(item.destinationScreenId)) &&
+            (!mapping || item.interactionId === mapping.interactionId &&
+              (action?.target === undefined || item.target === action.target)));
+          const ranked = choices.map((item) => ({ item, score: item.target === action?.target ? Infinity :
+            item.interactionId === action?.id ? Number.MAX_SAFE_INTEGER : goalMatch(tokens, item.target) }))
+            .sort((a, b) => b.score - a.score);
+          for (const { item, score } of ranked) {
+            if (!mapping && navigation && !destination && !score &&
+                (destinationTokens.length || choices.length !== 1 || action?.target !== undefined)) continue;
+            if (!score && ranked[0]?.score && !destination) continue;
+            const screen = item.destinationScreenId ?? current.screen;
+            const navigated = current.navigated || Boolean(item.destinationScreenId);
+            // Routes at the same step and screen have identical remaining choices. Keep the best prefix.
+            const key = `${screen}:${navigated}`;
+            if (!next.has(key)) next.set(key, { screen, navigated, interactions: [...current.interactions, item] });
           }
-          if (candidates.length) break;
         }
+        problem ??= navigation
+          ? `Cue ${number} needs a reachable transition${destination ? ` to screen "${destination}"` : ""} from screen "${screen}".`
+          : `Cue ${number} needs a reachable ${kind} interaction on screen "${screen}".` +
+            (kind === "type" ? " Add a writable field, a matching type control and a type interaction with string input." : "");
       }
-      const explicit = mappings.flatMap((action) =>
-        candidates.filter((item) => item.interactionId === action.prototypeInteraction?.interactionId &&
-          (action.target === undefined || item.target === action.target)))[0];
-      if (mappings.length && !explicit) {
-        return { interactions: path, problem: kind === "click" && directed
-          ? `Cue ${index + 1} needs a reachable transition.`
-          : `Cue ${index + 1} needs a reachable ${kind} interaction on the selected Story path.` };
-      }
-      let destination: string | undefined;
-      let selected = explicit;
-      if (!selected) {
-        const target = actions.find((action) => action.target !== undefined)?.target;
-        if (kind === "click" && directed) {
-          const transitions = candidates.filter((item) => item.destinationScreenId && item.destinationScreenId !== position);
-          let destinations: string[] = [];
-          let best = 0;
-          for (const screen of manifest.screens) {
-            if (screen.screenId === position) continue;
-            const words = goalTokens(screen.screenId);
-            if (!words.length || !words.every((word) => destinationTokens.includes(word))) continue;
-            const score = goalMatch(destinationTokens, screen.screenId);
-            if (score > best) { destinations = [screen.screenId]; best = score; }
-            else if (score && score === best) destinations.push(screen.screenId);
-          }
-          if (destinations.length === 1) destination = destinations[0];
-          if (destination) {
-            const choices = transitions.filter((item) => item.destinationScreenId === destination);
-            selected = goalTarget(choices, tokens, target) ?? choices[0];
-          } else if (destinations.length > 1) {
-            const choices = transitions.filter((item) => item.destinationScreenId && destinations.includes(item.destinationScreenId));
-            selected = goalDirectedTarget(choices, tokens, target);
-          } else {
-            selected = goalDirectedTarget(transitions, tokens, target);
-            if (!selected && !destinationTokens.length && transitions.length === 1 && target === undefined) {
-              selected = transitions[0];
-            }
-          }
-        } else {
-          selected = goalTarget(candidates, tokens, target) ?? candidates[0];
-        }
-      }
-      if (!selected) {
-        return { interactions: path, problem: kind === "click" && directed
-          ? `Cue ${index + 1} needs a reachable transition${destination ? ` to screen "${destination}"` : ""}.`
-          : `Cue ${index + 1} needs a reachable ${kind} interaction on the selected Story path.` };
-      }
-      path.push(selected);
-      if (selected.destinationScreenId) { position = selected.destinationScreenId; navigated = true; }
+      if (!next.size) return { interactions: routes[0]!.interactions, problem: problem! };
+      routes = [...next.values()];
     }
   }
-  return { interactions: path };
+  return { interactions: routes[0]!.interactions };
 }
 
 export function demoActionDestination(cue: Cue, action: PlannedAction, manifest: DemoManifest): string | undefined {

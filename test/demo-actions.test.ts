@@ -62,7 +62,8 @@ test("D3 prompt and response preserve existing narration and identities and expo
   try {
     const preview = await state.chat.prepareRequest("Map these cues.", "edition-1", "model");
     const prompt = validateChatSinglePrompt(JSON.parse(preview.prompt));
-    assert.deepEqual(prompt.demo, { manifest: applied.manifest, rewriteNarration: false });
+    assert.deepEqual(prompt.demo, { manifest: applied.manifest, rewriteNarration: false,
+      goalPath: [{ screenId: "home", interactionId: "name" }] });
     assert.deepEqual(prompt.story, saved);
     assert.ok("clarification" in (preview.responseSchema.properties as Record<string, unknown>));
     const candidate = await state.chat.sendPreparedRequest(preview.consentId);
@@ -83,7 +84,9 @@ test("new prompt generates from an empty Story and manual proposal edits preserv
   const state = await setup({ cues: [] });
   try {
     const preview = await state.chat.prepareRequest("Enter Inventory, then open details.", "edition-1", "model");
-    assert.deepEqual(validateChatSinglePrompt(JSON.parse(preview.prompt)).story, { cues: [] });
+    const prompt = validateChatSinglePrompt(JSON.parse(preview.prompt));
+    assert.deepEqual(prompt.story, { cues: [] });
+    assert.equal(prompt.demo?.goalPath, undefined);
     const candidate = await state.chat.sendPreparedRequest(preview.consentId);
     const edited = await state.chat.editDemoProposal(candidate.candidateId, "cue", "action", "name", "");
     assert.equal(edited.story.cues[0]!.actions[0]!.prototypeInteraction?.input, "");
@@ -400,4 +403,50 @@ test("a control named in a click summary does not override the destination named
   assert.equal(prototypeGoalPath(story, manifest).interactions[0]?.interactionId, "billing-settings");
   story.cues[0]!.actions[0]!.summary = "Open the billing button.";
   assert.equal(prototypeGoalPath(story, manifest).interactions[0]?.interactionId, "billing-settings");
+});
+
+test("a declared return with a different name exposes the missing writable step, not a missing return", () => {
+  const manifest = structuredClone(goalManifest);
+  manifest.screens[2]!.controls = [{ target: "return-to-catalog", kind: "click" }];
+  manifest.interactions = manifest.interactions.map((item) => item.interactionId === "return"
+    ? { ...item, target: "return-to-catalog", interactionId: "a3" } : item);
+  const story = structuredClone(goalStory);
+  story.cues[4]!.actions = [];
+  const path = prototypeGoalPath(story, manifest);
+  assert.equal(path.problem, undefined);
+  assert.deepEqual(path.interactions.map((item) => item.interactionId), ["show", "record", "a3", "form", "name"]);
+  manifest.interactions = manifest.interactions.filter((item) => item.kind !== "type");
+  const broken = prototypeGoalPath(story, manifest);
+  assert.match(broken.problem!, /Cue 5.*reachable type interaction.*entry-form.*writable/u);
+  assert.deepEqual(broken.interactions, path.interactions.slice(0, 4));
+  manifest.interactions = manifest.interactions.map((item) => item.interactionId === "a3"
+    ? { ...item, destinationScreenId: "record" } : item);
+  assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 3.*reachable transition/u);
+});
+
+test("orientation stays on the initial screen and later cues disambiguate competing click branches", () => {
+  const story: Story = { cues: [
+    { id: "start", narration: "Start with the workspace.", actions: [] },
+    { id: "browse", narration: "Open a project.", actions: [] },
+    { id: "edit", narration: "Enter the sample name.", actions: [] },
+  ] };
+  const manifest: DemoManifest = { schemaVersion: 1, initialScreenId: "home", screens: [
+    { screenId: "home", controls: [{ target: "project", kind: "click" }, { target: "project-beta", kind: "click" }] },
+    { screenId: "archive", controls: [{ target: "back", kind: "click" }] },
+    { screenId: "draft", controls: [{ target: "title", kind: "type" }] },
+  ], interactions: [
+    { interactionId: "first", screenId: "home", target: "project", kind: "click", destinationScreenId: "archive" },
+    { interactionId: "second", screenId: "home", target: "project-beta", kind: "click", destinationScreenId: "draft" },
+    { interactionId: "back", screenId: "archive", target: "back", kind: "click", destinationScreenId: "home" },
+    { interactionId: "edit", screenId: "draft", target: "title", kind: "type", input: { type: "string", required: true } },
+  ] };
+  for (const interactions of [manifest.interactions, [...manifest.interactions].reverse()]) {
+    const path = prototypeGoalPath(story, { ...manifest, interactions });
+    assert.equal(path.problem, undefined);
+    assert.deepEqual(path.interactions.map((item) => item.interactionId), ["second", "edit"]);
+  }
+  story.cues[1]!.narration = "Open the archive.";
+  assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 3.*reachable type interaction.*archive/u);
+  story.cues[1]!.narration = "Open notifications.";
+  assert.match(prototypeGoalPath(story, manifest).problem!, /Cue 2.*reachable transition/u);
 });

@@ -194,7 +194,7 @@ export interface ChatSinglePromptPayload {
   proposal?: { story: Story };
   mode?: ChatExecutionMode;
   packReferences?: ProjectChatPackReference[];
-  demo?: { manifest: DemoManifest; rewriteNarration: boolean };
+  demo?: { manifest: DemoManifest; rewriteNarration: boolean; goalPath?: { screenId: string; interactionId: string }[] | undefined };
 }
 
 export interface ProjectChatPackReference {
@@ -404,7 +404,12 @@ const chatSinglePromptSchema = z.object({
   }).strict()).max(40).optional(),
   proposal: z.object({ story: z.unknown() }).strict().optional(),
   packReferences: z.array(projectChatPackReferenceSchema).max(32).optional(),
-  demo: z.strictObject({ manifest: prototypeInteractionManifestSchemaV1, rewriteNarration: z.boolean() }).optional(),
+  demo: z.strictObject({
+    manifest: prototypeInteractionManifestSchemaV1, rewriteNarration: z.boolean(),
+    goalPath: z.array(prototypeInteractionManifestSchemaV1.shape.interactions.element.pick({
+      screenId: true, interactionId: true,
+    })).optional(),
+  }).optional(),
   mode: chatExecutionModeSchema.optional()
 }).strict();
 
