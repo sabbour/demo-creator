@@ -73,6 +73,10 @@ test("Component capture prompts describe the bounded whole-page fallback consist
   }
   assert.equal((task.match(/complete same-state measurement/gu) ?? []).length, 1);
   assert.equal((task.match(/invent a\s+CSS selector from page text/gu) ?? []).length, 1);
+  assert.match(task, /real surface ID from the brief as `surfaceId`/u);
+  assert.match(task, /planned page\s+pattern or component ID as `targetId`/u);
+  assert.match(task, /An unlinked target needs an explicit real surface when several surfaces\s+exist/u);
+  assert.doesNotMatch(task, /pass\s+its exact ID as `surfaceId`/u);
 });
 
 class InspectableClient implements DraftClient {
