@@ -182,6 +182,78 @@ test("Pack response binding reports unavailable observation and stale owner or t
   await control.stop();
 });
 
+test("state keeps the selected page ID on a multi-page connection and replacement keeps a prior unowned tag", async () => {
+  const first = makePage("https://example.test/first");
+  const second = makePage("https://example.test/second");
+  const pages = [first.page, second.page];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => ({ kind: "pack", id: "capture-identity", generation: 1 }),
+    onStateChanged: () => {},
+    connect: async () => makeBrowser(pages).browser,
+  });
+  await control.share(browserId, true);
+  const firstId = control.state().tabs![0]!.tabId;
+  const internals = control as unknown as {
+    tabIds: WeakMap<Page, string>;
+    logicalTabs: Map<string, { address: string; agentOpened: boolean; browserId: string }>;
+    currentPage(generation: number, browserId: string, tabId?: string): { page: Page };
+    generation: number;
+  };
+  internals.tabIds.set(second.page, "tab-prior");
+  internals.logicalTabs.set("tab-second", { address: second.address, agentOpened: true, browserId });
+  internals.tabIds.set(second.page, "tab-second");
+  await control.selectTab("tab-second");
+  assert.equal(control.state().tabs?.find((tab) => tab.active)?.tabId, "tab-second");
+  assert.equal(internals.tabIds.get(first.page), firstId);
+  assert.equal(internals.tabIds.get(second.page), "tab-second");
+  second.close();
+  pages.splice(1, 1);
+  const replacement = makePage("https://example.test/replacement");
+  internals.tabIds.set(replacement.page, "tab-unowned");
+  pages.push(replacement.page);
+  assert.equal(internals.currentPage(internals.generation, browserId, "tab-second").page, replacement.page);
+  assert.equal(internals.tabIds.get(replacement.page), "tab-second");
+  await control.stop();
+});
+
+test("awaited Pack observation does not restore sharing after stop or owner change", async () => {
+  const page = makePage();
+  let owner = { kind: "pack" as const, id: "capture-identity", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  const observation = (control as unknown as {
+    captureResponses: { observe(page: Page): Promise<boolean> };
+  }).captureResponses;
+  const original = observation.observe.bind(observation);
+  let started = deferred<void>();
+  let release = deferred<boolean>();
+  observation.observe = () => { started.resolve(); return release.promise; };
+  const sharing = control.share(browserId, true);
+  await started.promise;
+  await control.stop();
+  release.resolve(true);
+  await assert.rejects(sharing, /no longer current/u);
+  assert.equal(control.state().sharing, false);
+  observation.observe = original;
+  await control.share(browserId, true);
+  const tabId = control.state().tabs![0]!.tabId;
+  started = deferred<void>();
+  release = deferred<boolean>();
+  observation.observe = () => { started.resolve(); return release.promise; };
+  const selecting = control.selectTab(tabId);
+  await started.promise;
+  owner = { ...owner, generation: 2 };
+  release.resolve(true);
+  await assert.rejects(selecting, /owner changed/u);
+  assert.equal(control.state().sharing, true);
+  await control.stop();
+});
+
 test("browser takeover records the takeover reason before disconnect and revokes new actions", async () => {
   const page = makePage();
   let ownerCalls = 0;

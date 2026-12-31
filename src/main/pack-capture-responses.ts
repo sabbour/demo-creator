@@ -118,6 +118,10 @@ export class PackCaptureResponses {
     return state.ready;
   }
 
+  ready(page: Page): Promise<boolean> | undefined {
+    return this.pages.get(page)?.ready;
+  }
+
   private async observeDocumentCommits(page: Page, observation: () => PageObservation): Promise<boolean> {
     try {
       const session = await page.context().newCDPSession(page);

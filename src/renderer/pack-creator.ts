@@ -6,7 +6,8 @@ import {
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
 import { captureReviewBlocker, componentPackCoverage } from "../shared/pack-component-coverage.js";
-import { captureIdentityGap, packCaptureIdentityMessage } from "../shared/pack-capture-identity.js";
+import { activeCaptureTuples, captureIdentityGap, captureIdentityReasonMessage, captureIdentityTupleReason,
+  packCaptureIdentityMessage } from "../shared/pack-capture-identity.js";
 import type { ComponentPackEditorState } from "./component-pack-editor/model.js";
 import {
   coverageReadyStatus,
@@ -5412,6 +5413,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const acceptance = node("div", undefined, "component-pack-acceptance");
     renderPackActions(acceptance, snapshot);
     host.append(acceptance);
+    renderCaptureIdentityReasons(host, snapshot);
     const details = node("details", undefined, "pack-workspace-tools");
     details.append(node("summary", "Workspace tools"));
     const toolbar = node("div", undefined, "pack-workspace-toolbar");
@@ -5966,6 +5968,24 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     host.append(section);
   }
 
+  function captureIdentityReasons(snapshot: PackWorkspaceSnapshotV1): Set<string> {
+    const identity = snapshot.captureSession;
+    if (!identity) return new Set();
+    const receipts = snapshot.selectedEvidence.filter((receipt) =>
+      ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.provenance?.kind === "public-web" &&
+      receipt.productBuild === "Product build not recorded.");
+    const groups = new Set(receipts.map((receipt) => receipt.groupId ?? receipt.evidenceId));
+    return new Set(activeCaptureTuples(identity)
+      .filter((tuple) => groups.has(tuple.groupId) && tuple.reason)
+      .map(captureIdentityTupleReason).filter((value) => value !== null).map(captureIdentityReasonMessage));
+  }
+
+  function renderCaptureIdentityReasons(host: HTMLElement, snapshot: PackWorkspaceSnapshotV1): void {
+    for (const reason of captureIdentityReasons(snapshot)) {
+      host.append(node("p", reason, "pack-notice-warning"));
+    }
+  }
+
   function renderEvidence(host: HTMLElement, snapshot: PackWorkspaceSnapshotV1): void {
     const section = node("section", undefined, "pack-panel");
     section.setAttribute("aria-labelledby", "pack-evidence-title");
@@ -6000,7 +6020,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (identity?.changed) section.append(node("p", packCaptureIdentityMessage, "pack-notice-warning"));
     if (identity?.frozen && !identity.digest) {
       const gap = captureIdentityGap(identity);
-      if (gap) section.append(node("p", gap, "pack-notice-warning"));
+      if (gap && !captureIdentityReasons(snapshot).has(gap)) {
+        section.append(node("p", gap, "pack-notice-warning"));
+      }
     }
     section.append(actionButton(evidenceLoading ? "Refreshing evidence…" : "Refresh evidence", () => {
       void refreshEvidence();

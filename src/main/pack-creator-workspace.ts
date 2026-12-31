@@ -12,7 +12,7 @@ import {
   captureIdentityGap,
   type PackCaptureResponseBindingResult,
   type PackCaptureResponseRead,
-  type PackCaptureResponseReason,
+  captureIdentityReasonMessage,
 } from "../shared/pack-capture-identity.js";
 import {
   packDependencySearchRequestSchemaV1,
@@ -483,36 +483,22 @@ function captureRead(value: PackCaptureResponseBindingResult | null | undefined)
   if ("tuple" in value) return value;
   return {
     tuple: value,
-    reason: !value.documentHash
+    reason: value.reason ?? (!value.documentHash
       ? "document-body-missing"
       : value.missingResources
         ? "resource-body-missing"
-        : null,
+        : null),
   };
 }
 
 function captureBuildGap(value: PackCaptureResponseBindingResult | null | undefined): string | null {
   const { tuple, reason } = captureRead(value);
-  const messages: Record<PackCaptureResponseReason, string> = {
-    "observation-unavailable":
-      "Capture response observation is unavailable. Keep sharing on, open the target from another page using the address bar, then capture again.",
-    "page-already-loaded":
-      "The page was already loaded before capture response observation. Keep sharing on, open the target from another page using the address bar, then capture again.",
-    "route-changed":
-      "The page route changed during capture. Capture again after the page is stable.",
-    "owner-or-tab-changed":
-      "The browser owner or tab changed during capture. Capture the current tab again.",
-    "document-body-missing":
-      "Build evidence is missing. The committed document response body was not captured. Keep sharing on, open the target from another page using the address bar, then capture again.",
-    "resource-body-missing":
-      "A script or stylesheet response body is missing. Resolve the page load error before capturing again.",
-  };
-  if (reason) return messages[reason];
+  if (reason) return captureIdentityReasonMessage(reason);
   if (!tuple?.documentHash) {
-    return messages["document-body-missing"];
+    return captureIdentityReasonMessage("document-body-missing");
   }
   return tuple.missingResources
-    ? messages["resource-body-missing"]
+    ? captureIdentityReasonMessage("resource-body-missing")
     : captureIdentityGap({ origin: new URL(tuple.documentUrl).origin, tuples: [tuple] });
 }
 const queuedIconDownloadNextStep =
@@ -5640,6 +5626,10 @@ export class PackCreatorWorkspaceService {
               capture = paired.capture;
               structure = paired.structure;
               if (structure.targetChanged) {
+                const identity = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityRead;
+                if (identity?.reason === "owner-or-tab-changed" || identity?.reason === "route-changed") {
+                  throw new Error(captureBuildGap(identity)!);
+                }
                 throw new Error("The page changed while the component was captured. Read browser_snapshot and capture once the page is stable.");
               }
             } else {
@@ -5719,7 +5709,7 @@ export class PackCreatorWorkspaceService {
             assertNotStopped();
             const identityRead = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityRead;
             const paired = structure as PairedComponentStructure | null;
-            const { evidence, hasPairedPayloads } = this.synthesizeDraftEvidence(window, capture, masking, geometry, paired);
+            const { evidence, hasPairedPayloads } = this.synthesizeDraftEvidence(window, capture, masking, geometry, paired, identityRead);
             const captureGap = [
               paired?.gap ?? (paired && !hasPairedPayloads ? pairedCaptureSizeGap : null),
               capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity &&
@@ -5753,7 +5743,7 @@ export class PackCreatorWorkspaceService {
             const recovery = captureGap
               ? missingReadOnlyOpenSignal
                 ? captureReason ? `${captureGap} ${followUp.nextStep}` : followUp.nextStep
-                : /capture again|select|wait|keep sharing|resolve/iu.test(captureGap)
+                : /capture (?:again|the current tab again)|select|wait|keep sharing|resolve/iu.test(captureGap)
                   ? captureGap
                   : `${captureGap} Capture again after the page is stable.`
               : followUp.nextStep;
@@ -6596,6 +6586,7 @@ export class PackCreatorWorkspaceService {
     masking: CaptureMasking,
     geometry?: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
     structure?: PairedComponentStructure | null,
+    identityRead?: PackCaptureResponseRead,
   ): { evidence: PackEvidenceReviewItemV1; hasPairedPayloads: boolean } {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
@@ -6680,8 +6671,8 @@ export class PackCreatorWorkspaceService {
       }
     }
     if (capture.provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity) {
-      const identityRead = this.pendingBrowserCaptures.get(window)?.get(capture.captureId)?.identityRead;
-      workspace.service.recordCaptureIdentity(evidenceId, identityRead?.tuple ?? null, capture.provenance.url);
+      workspace.service.recordCaptureIdentity(evidenceId, identityRead?.tuple ?? null, capture.provenance.url,
+        identityRead ? identityRead.reason : "observation-unavailable");
     }
     const selected = workspace.evidenceStore.reviewItems(
       workspace.service.currentSnapshot().selectedEvidence.map((item) => item.evidenceId),
@@ -11636,7 +11627,8 @@ export class PackCreatorWorkspaceService {
       review.redactedBytes?.fill(0);
     }
     if (provenance.kind === "public-web" && this.options.bindCaptureResponseIdentity) {
-      workspace.service.recordCaptureIdentity(evidenceId, pending.identityRead?.tuple ?? null, provenance.url);
+      workspace.service.recordCaptureIdentity(evidenceId, pending.identityRead?.tuple ?? null, provenance.url,
+        pending.identityRead ? pending.identityRead.reason : "observation-unavailable");
       void this.saveComponentWorkspaceForAgent(window, workspace).catch((error) => {
         console.error("Pack capture session persistence failed:", error);
       });

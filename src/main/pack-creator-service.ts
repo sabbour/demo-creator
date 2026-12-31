@@ -119,7 +119,7 @@ import {
 } from "./pack-consumer-smoke-test.js";
 import { packConsumerManifestSchemaV2 } from "../shared/pack-consumer.js";
 import { activeCaptureTuples, captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, sanitizedCaptureUrl,
-  packCaptureIdentityMessage, type PackCaptureTuple, type PackCaptureSession } from "../shared/pack-capture-identity.js";
+  packCaptureIdentityMessage, type PackCaptureTuple, type PackCaptureSession, type PackCaptureResponseReason } from "../shared/pack-capture-identity.js";
 import {
   isPackPatternTextPositionDifference,
   packConsumerCheckCheckerVersion,
@@ -1202,7 +1202,9 @@ export class PackCreatorService {
     return snapshot;
   }
 
-  recordCaptureIdentity(groupId: string, tuple: PackCaptureTuple | null, url: string): void {
+  recordCaptureIdentity(
+    groupId: string, tuple: PackCaptureTuple | null, url: string, reason?: PackCaptureResponseReason | null,
+  ): void {
     const origin = sanitizedCaptureUrl(url);
     if (!origin) return;
     const previous = this.snapshot.captureSession;
@@ -1211,8 +1213,9 @@ export class PackCreatorService {
     const session: PackCaptureSession = {
       sessionId: previous?.sessionId ?? makeId("capture-session"),
       origin: previous?.origin ?? sessionOrigin,
-      tuples: [...(previous?.tuples ?? []), tuple ?? {
-        groupId, documentUrl: origin, documentHash: null, resources: [],
+      tuples: [...(previous?.tuples ?? []), {
+        ...(tuple ?? { groupId, documentUrl: origin, documentHash: null, resources: [] }),
+        ...(reason ? { reason } : {}),
       }],
       frozen: false, digest: null,
       ...(previous?.frozen ? { changed: true } : {}),

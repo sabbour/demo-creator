@@ -18,6 +18,33 @@ function fakeTool(name: string, run: (args: unknown) => unknown): Tool & { calls
   return tool;
 }
 
+test("Pack capture loop warnings stay valid JSON and retain the concrete gap and next action", async () => {
+  let call = 0;
+  const capture = fakeTool("pack_capture_evidence", () => JSON.stringify({
+    evidenceId: `evidence-${++call}`, captureId: `capture-${call}`, captureReason: "page-already-loaded",
+    captureGap: "Open the target again.", review: "auto-masked", nextStep: "Open the target again.",
+    structure: "x".repeat(17_700),
+  }));
+  const [guarded] = guardAgentToolLoops([capture]);
+  for (let index = 0; index < 5; index++) {
+    const raw = await guarded!.handler!({}, invocation);
+    if (index === 4) {
+      assert.equal((raw as { resultType: string }).resultType, "failure");
+      assert.match((raw as { textResultForLlm: string }).textResultForLlm, /repeated 5 times/u);
+      continue;
+    }
+    const value = JSON.parse(String(raw)) as { captureGap: string; nextStep: string; loopGuard?: string; omittedFields?: string[] };
+    assert.equal(value.captureGap, "Open the target again.");
+    assert.equal(value.nextStep, "Open the target again.");
+    assert.ok(Buffer.byteLength(String(raw)) <= 18_000);
+    if (index >= 2) {
+      assert.match(value.loopGuard!, /Loop guard/u);
+      assert.ok(value.omittedFields?.includes("structure"));
+    }
+  }
+  assert.equal(capture.calls, 5);
+});
+
 test("loop guard warns on the 3rd identical browser_list_tabs call, blocks it on the 5th, and ends the turn when the agent keeps calling it", async () => {
   const listTabs = fakeTool("browser_list_tabs", () =>
     JSON.stringify({ activeTabId: "tab-1", tabs: [{ tabId: "tab-1", address: "https://cloud.google.com" }], limit: 4 }));

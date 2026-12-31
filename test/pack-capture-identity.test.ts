@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { chromium } from "playwright-core";
 import { PackCaptureResponses } from "../src/main/pack-capture-responses.js";
-import { captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, captureIdentityTuple, type PackCaptureSession } from "../src/shared/pack-capture-identity.js";
+import { captureIdentityDigest, captureIdentityGap, captureIdentityGroupsMatch, captureIdentityTuple,
+  captureIdentityReasonMessage, packCaptureSessionSchema, type PackCaptureSession } from "../src/shared/pack-capture-identity.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -39,6 +40,15 @@ test("fingerprints sort canonical tuples and resources, strip private URL parts,
   assert.equal(captureIdentityDigest({ ...session, tuples: [obsolete, two] }, sha256), digest);
   assert.equal(captureIdentityGroupsMatch({ ...session, tuples: [obsolete, two], digest }, ["group-b"], sha256), true);
   assert.equal(captureIdentityGroupsMatch({ ...session, tuples: [obsolete, two], digest }, ["group-a"], sha256), false);
+  const failed = { ...one, documentHash: null, reason: "page-already-loaded" as const };
+  assert.equal(captureIdentityGap({ ...session, tuples: [failed] }),
+    captureIdentityReasonMessage("page-already-loaded"));
+  assert.equal(packCaptureSessionSchema.parse({ ...session, tuples: [failed] }).tuples[0]?.reason,
+    "page-already-loaded");
+  assert.equal(packCaptureSessionSchema.safeParse({ ...session, tuples: [{ ...failed, reason: "private raw error" }] }).success, false);
+  assert.equal(captureIdentityDigest({ ...session, tuples: [{ ...failed, obsolete: true }, one] }, sha256),
+    captureIdentityDigest({ ...session, tuples: [one] }, sha256));
+  assert.equal(captureIdentityDigest({ ...session, tuples: [failed] }, sha256), null);
 });
 
 test("Main observes real navigation, scripts and styles, SPA history/hash routes, and missing responses", async () => {

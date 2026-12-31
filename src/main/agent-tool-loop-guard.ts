@@ -96,8 +96,20 @@ function failureSignature(text: string): string {
 }
 
 /** The outcome of one call: a failure with its target detail, or a success with its result. */
-function outcomeKey(view: ResultView, result: unknown): string {
-  if (!view.failed) return `success\n${digest(result)}`;
+function outcomeKey(view: ResultView, result: unknown, toolName: string): string {
+  if (!view.failed) {
+    if (toolName === "pack_capture_evidence" && typeof result === "string") {
+      try {
+        const record = JSON.parse(result) as Record<string, unknown>;
+        if (record && typeof record === "object" && typeof record.captureGap === "string") {
+          return `capture-gap\n${digest([record.captureReason ?? null, record.captureGap])}`;
+        }
+      } catch {
+        // Non-JSON diagnostics keep their full outcome.
+      }
+    }
+    return `success\n${digest(result)}`;
+  }
   const detail = parsedError(view.text)?.detail ?? "";
   return `failure\n${failureSignature(view.text)}\n${detail}`;
 }
@@ -161,8 +173,28 @@ const pageActionTools = new Set([
   "browser_scroll_to_element",
 ]);
 
-function withNote(result: unknown, view: ResultView, note: string): unknown {
+function withNote(result: unknown, view: ResultView, note: string, toolName: string): unknown {
   if (view.failed) return failure(`${note} Last error: ${readableError(view.text)}`);
+  if (toolName === "pack_capture_evidence" && typeof result === "string") {
+    try {
+      const record = JSON.parse(result) as Record<string, unknown>;
+      if (record && typeof record === "object" && !Array.isArray(record) &&
+          typeof record.evidenceId === "string") {
+        let text = JSON.stringify({ ...record, loopGuard: note });
+        if (Buffer.byteLength(text) > toolResultByteLimit) {
+          const omitted = ["structure", "capturedContent", "fixtureHint", "reviewNote"].filter((key) => key in record);
+          const compact = { ...record };
+          for (const key of omitted) delete compact[key];
+          text = JSON.stringify({ ...compact, loopGuard: note, omittedFields: [
+            ...new Set([...(Array.isArray(record.omittedFields) ? record.omittedFields : []), ...omitted]),
+          ], omissionReason: "capture-result-size-limit", limitBytes: toolResultByteLimit });
+        }
+        return text;
+      }
+    } catch {
+      // The tool can return a non-JSON diagnostic.
+    }
+  }
   if (typeof result === "string") return `${result}\n\n${note}`;
   if (result && typeof result === "object" && "textResultForLlm" in result) {
     const record = result as { textResultForLlm: string };
@@ -234,7 +266,7 @@ export function guardAgentToolLoops(
         }
         const history = historyByTool.get(tool.name) ?? [];
         historyByTool.set(tool.name, history);
-        const entry = `${callKey}\n${outcomeKey(view, result)}`;
+        const entry = `${callKey}\n${outcomeKey(view, result, tool.name)}`;
         remember(history, entry);
         const count = history.filter((item) => item === entry).length;
         let wallCount = 0;
@@ -266,12 +298,12 @@ export function guardAgentToolLoops(
         if (count >= warningLimit) {
           return withNote(result, view,
             `Loop guard: ${tool.name} repeated ${count} times without new information. ` +
-            "Do not repeat this call. Change approach, or stop and tell the author what blocked you.");
+            "Do not repeat this call. Change approach, or stop and tell the author what blocked you.", tool.name);
         }
         if (wallCount >= repeatedWallWarningLimit) {
           return withNote(result, view,
             `Loop guard: this error repeated ${wallCount} times across steps. ` +
-            "Do not retry the same way. Change approach, or stop and tell the author what blocked you.");
+            "Do not retry the same way. Change approach, or stop and tell the author what blocked you.", tool.name);
         }
         return result;
       },

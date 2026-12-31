@@ -13,6 +13,9 @@ import {
 } from "../src/main/browser-agent-control.js";
 import { strictResponseSchema } from "../src/main/strict-response-schema.js";
 import { toolResultByteLimit } from "../src/main/agent-tool-loop-guard.js";
+import { guardAgentToolLoops } from "../src/main/agent-tool-loop-guard.js";
+import { createServer } from "node:http";
+import { captureIdentityReasonMessage } from "../src/shared/pack-capture-identity.js";
 import { makeTestDirectory } from "./helpers.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import {
@@ -57,7 +60,7 @@ import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collec
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
 import { PackCreatorService, type PackCreatorModel } from "../src/main/pack-creator-service.js";
 import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
-import type { PackDraftPackageV1, PackStore, PackStoredWorkspaceV1 } from "../src/main/pack-store.js";
+import { PackStore, type PackDraftPackageV1, type PackStoredWorkspaceV1 } from "../src/main/pack-store.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import {
   evidenceBytes,
@@ -14077,6 +14080,164 @@ test("workspace records Main-observed response tuples and keeps them after a cap
   assert.equal(session.tuples[0]!.documentHash, "a".repeat(64));
   assert.equal(session.tuples[0]!.resources[0]!.hash, "b".repeat(64));
   assert.equal(session.frozen, false);
+});
+
+test("real Pack Chat capture handler persists exact second-tab evidence and distinct failures across guarded turns", async (t) => {
+  const directory = await makeTestDirectory();
+  t.after(() => directory.cleanup());
+  const script = "window.captureFixture = true;";
+  const style = "body{color:rgb(10,20,30)}";
+  const html = "<!doctype html><title>Capture</title><link rel='stylesheet' href='/style.css'><script src='/app.js'></script><main id='target'>Capture fixture</main>";
+  const server = createServer((request, response) => {
+    if (request.url === "/app.js") { response.setHeader("content-type", "application/javascript"); response.end(script); }
+    else if (request.url === "/style.css") { response.setHeader("content-type", "text/css"); response.end(style); }
+    else { response.setHeader("content-type", "text/html"); response.end(request.url === "/target" ? html : "<main>Other</main>"); }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const other = createServer((_request, response) => { response.setHeader("content-type", "text/html"); response.end("<main>Other origin</main>"); });
+  await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => other.close(() => resolve())));
+  const otherAddress = other.address();
+  assert.ok(otherAddress && typeof otherAddress === "object");
+  const otherOrigin = `http://127.0.0.1:${otherAddress.port}`;
+  const firstBrowser = await chromium.launch({ headless: true });
+  const secondBrowser = await chromium.launch({ headless: true });
+  t.after(async () => { await firstBrowser.close(); await secondBrowser.close(); });
+  const firstPage = await firstBrowser.newPage();
+  const secondPage = await secondBrowser.newPage();
+  await firstPage.goto(`${origin}/before`);
+  await secondPage.goto(`${origin}/target`);
+  const firstId = "44444444-4444-4444-8444-444444444444";
+  const secondId = "55555555-5555-4555-8555-555555555555";
+  let activeId = firstId;
+  let ownerId = "";
+  let ownerGeneration = 1;
+  let afterImage: (() => Promise<void>) | undefined;
+  const reads: Array<{ id: string; reason: string | null }> = [];
+  const owner = () => ({ kind: "pack" as const, id: ownerId, generation: ownerGeneration, packScopeKey: `pack:${ownerId}` });
+  const control = new BrowserAgentControl({
+    getTarget: (id) => ({ browserId: id ?? activeId, port: 43210 }),
+    getOwnerToken: owner,
+    onStateChanged: () => {},
+    connect: async (endpoint) => endpoint.includes("43210") ? firstBrowser : secondBrowser,
+    switchTarget: async (id) => { activeId = id; },
+  });
+  t.after(() => control.stop());
+  const harness = createHarness(async () => null, true);
+  const disk = new PackStore(directory.path);
+  harness.store.saveBrief = disk.saveBrief.bind(disk);
+  harness.store.saveDraft = disk.saveDraft.bind(disk);
+  const service = new PackCreatorWorkspaceService({
+    ...(harness.service as unknown as { options: ConstructorParameters<typeof PackCreatorWorkspaceService>[0] }).options,
+    getSharedBrowserId: () => control.state().browserId,
+    getSharedBrowserTabId: () => control.state().tabs?.find((tab) => tab.active)?.tabId ?? null,
+    captureBrowser: async (_window, id) => {
+      const page = id === firstId ? firstPage : secondPage;
+      const png = new Uint8Array(await page.screenshot());
+      await afterImage?.();
+      return { ...makeBrowserCapture(id, png), origin: { kind: "public-web", url: page.url() },
+        pixelWidth: 1280, pixelHeight: 720 };
+    },
+    capturePairedComponentStructure: (_window, target, operation, timeout) =>
+      control.capturePairedComponentStructure(target, operation, timeout),
+    captureElementBox: (_window, selector, elementId, frame) => control.captureElementBox(selector, elementId, frame),
+    scanCaptureMasks: () => control.scanCaptureMasks(),
+    bindCaptureResponseIdentity: (_window, id) => {
+      const read = control.bindCaptureResponseIdentity(id);
+      return read && (async (group, url) => {
+        const result = await read(group, url);
+        reads.push({ id, reason: "reason" in result ? result.reason : null });
+        return result;
+      });
+    },
+  });
+  const created = service.create(harness.window, makeBrief());
+  ownerId = created.workspaceId;
+  const referenceId = created.brief.sourceIds[0]!;
+  await harness.store.saveReference(created.workspaceId, referenceId, `${origin}/target`);
+  const plan = service.canvasTools(harness.window).find((item) => item.name === "canvas_invoke_action")!;
+  await plan.handler!({
+    action: "set-coverage-plan", expectedRevision: created.revision,
+    input: { plan: { schemaVersion: 1,
+      pages: { "detail-overview": { status: "planned", patternIds: ["overview-a"] } },
+      components: [{ componentId: "overview", states: { default: { status: "capture", stateId: "default" } } }],
+    } },
+  }, { sessionId: "setup", toolCallId: "plan", toolName: "canvas_invoke_action", arguments: {} });
+  await control.share(firstId, true);
+  const firstTab = control.state().tabs![0]!.tabId;
+  activeId = secondId;
+  await control.attachTarget({ browserId: secondId, port: 43211 });
+  const secondTab = control.state().tabs!.find((tab) => tab.active)!.tabId;
+  assert.notEqual(secondTab, firstTab);
+  await control.selectTab(firstTab);
+  await control.selectTab(secondTab);
+  assert.equal(control.state().tabs?.find((tab) => tab.active)?.tabId, secondTab);
+  assert.equal(control.state().browserId, secondId);
+  const observer = (control as unknown as { captureResponses: { ready(page: Page): Promise<boolean> | undefined } }).captureResponses;
+  assert.equal(await observer.ready(secondPage), true);
+  const current = (control as unknown as { currentPage(generation: number, browserId: string, tabId?: string): { page: Page } })
+    .currentPage((control as unknown as { generation: number }).generation, secondId, secondTab);
+  assert.equal(current.page, secondPage);
+  assert.equal((await control.bindCaptureResponseIdentity(secondId)!("probe", secondPage.url())).reason,
+    "page-already-loaded");
+  const invocation = (turn: string) => ({ sessionId: turn, toolCallId: turn, toolName: "pack_capture_evidence", arguments: {} });
+  const guarded = (turn: string) => guardAgentToolLoops(service.guardQueuedDownloadTools(
+    harness.window, service.componentEvidenceTools(harness.window))).find((item) => item.name === "pack_capture_evidence")!;
+  const call = async (turn: string) => {
+    const raw = await guarded(turn).handler!({
+      referenceId, surfaceId: "overview", profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+      selector: "#target", stateId: "default",
+    }, invocation(turn));
+    assert.equal(typeof raw, "string", JSON.stringify(raw));
+    return JSON.parse(raw as string) as { evidenceId: string; captureReason?: string; captureGap?: string; nextStep?: string };
+  };
+  const unobserved = await call("turn-one");
+  assert.equal(unobserved.captureReason, "page-already-loaded", JSON.stringify(reads));
+  assert.equal(unobserved.nextStep, captureIdentityReasonMessage("page-already-loaded"));
+  const unobservedDisk = (await disk.loadWorkspace(created.workspaceId))!.snapshot.captureSession!;
+  assert.equal(unobservedDisk.tuples.find((item) => item.groupId === unobserved.evidenceId)?.reason, "page-already-loaded");
+  await secondPage.goto(otherOrigin);
+  await secondPage.goto(`${origin}/target`);
+  const success = await call("turn-two");
+  assert.equal(success.captureReason, undefined, JSON.stringify(reads));
+  assert.equal(success.captureGap, undefined);
+  const saved = (await disk.loadWorkspace(created.workspaceId))!.snapshot.captureSession!;
+  const tuple = saved.tuples.find((item) => item.groupId === success.evidenceId)!;
+  assert.equal(tuple.documentHash, createHash("sha256").update(html).digest("hex"));
+  assert.deepEqual(tuple.resources, [
+    { url: `${origin}/app.js`, hash: createHash("sha256").update(script).digest("hex") },
+    { url: `${origin}/style.css`, hash: createHash("sha256").update(style).digest("hex") },
+  ]);
+  assert.equal(tuple.reason, undefined);
+  afterImage = async () => { await control.selectTab(firstTab); };
+  const failed = await guarded("turn-three").handler!({
+    referenceId, surfaceId: "overview", profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    selector: "#target", stateId: "default",
+  }, invocation("turn-three"));
+  afterImage = undefined;
+  assert.equal((failed as { resultType: string }).resultType, "failure");
+  assert.match((failed as { textResultForLlm: string }).textResultForLlm,
+    new RegExp(captureIdentityReasonMessage("owner-or-tab-changed"), "u"));
+  const lostDisk = (await disk.loadWorkspace(created.workspaceId))!.snapshot.captureSession!;
+  assert.equal(lostDisk.tuples.length, 2);
+  assert.equal(lostDisk.tuples.some((item) => item.reason === "owner-or-tab-changed"), false);
+  assert.equal(lostDisk.tuples.find((item) => item.groupId === unobserved.evidenceId)?.reason, "page-already-loaded");
+  assert.equal(lostDisk.tuples.find((item) => item.groupId === success.evidenceId)?.documentHash, tuple.documentHash);
+  assert.deepEqual([...new Set(service.currentSnapshot(harness.window)!.selectedEvidence.map((item) => item.groupId))],
+    [unobserved.evidenceId, success.evidenceId]);
+  assert.equal(control.state().tabs?.find((tab) => tab.active)?.tabId, firstTab);
+  await control.selectTab(secondTab);
+  harness.store.saveBrief = async () => { throw new Error("Capture disk write failed."); };
+  const failedSave = await guarded("turn-four").handler!({
+    referenceId, surfaceId: "overview", profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    selector: "#target", stateId: "default",
+  }, invocation("turn-four"));
+  assert.equal((failedSave as { resultType: string }).resultType, "failure");
+  assert.match((failedSave as { textResultForLlm: string }).textResultForLlm, /Capture disk write failed/u);
 });
 
 test("pack_capture_evidence saves a redacted capture group with site build ID and requires group text review", async () => {
