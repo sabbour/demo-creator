@@ -12,10 +12,10 @@ M1b do not include playback or later pipeline stages.
 ## Status
 
 The wider pipeline and broader chat design remain proposals. The bounded M1b
-contract is approved. The M1 and M1b implementations are in the current
-worktree; they are not released or deployed. See the
-[M1 and M1b authoring guide](docs/how-to/author-m1-projects.md) for setup and
-use.
+contract is approved. Demo Creator 0.1.0 is a GitHub source release for local
+builds. Public Windows binaries remain gated, and hosted deployment is
+unreleased. See the [M1 and M1b authoring
+guide](docs/how-to/author-m1-projects.md) for source setup and use.
 
 ## Documentation map
 
