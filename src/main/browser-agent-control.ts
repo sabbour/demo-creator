@@ -113,6 +113,7 @@ export interface BrowserAgentControlOptions {
   closeTarget?(browserId: string, owner: BrowserOwnerToken): Promise<void>;
   getOwnerToken?(): BrowserOwnerToken | null;
   getRequestSignal?(): AbortSignal | undefined;
+  getDecisionSignal?(): AbortSignal | undefined;
   /** Receives the reason and call path when sharing stops, for diagnostics. */
   onStopped?(details: { reason: string; callPath: string }): void;
   /** Receives page and connection closes that do not stop sharing, for diagnostics. */
@@ -619,6 +620,7 @@ const packActionRiskTimeoutMs = 2_000;
 const packRiskUncertainPromptReason = "Decision-1 could not tell whether this action is safe.";
 const packRiskFlaggedPromptReason = "Decision-1 flagged this action for your approval.";
 const packRiskUnavailablePromptReason = "No decision model checked this action.";
+const skippedPackAction = "The author skipped the browser action.";
 
 const packActionRiskQuestions: Record<string, DecisionQuestion> = {
   risk: {
@@ -2819,7 +2821,7 @@ export class BrowserAgentControl {
     private async requestAndCheckPackApproval(input: {
       page: Page;
       expectedOwner: BrowserOwnerToken | null;
-      action: "click" | "type" | "select";
+      action: "click" | "type" | "select" | "scroll";
       controlLabel: string;
       value?: string;
       reason: string;
@@ -2866,10 +2868,11 @@ export class BrowserAgentControl {
         throw new Error("Manual action requested; returning control to the author.");
       }
       if (decision.decision !== "approve-once") {
+        if (decision.decision === "skip") this.browserAuthority.abort(new Error(skippedPackAction));
         if (this.browserId) await this.share(this.browserId, false).catch(() => undefined);
         throw new Error(
           decision.decision === "skip"
-            ? "The author skipped the browser action."
+            ? skippedPackAction
             : `Browser action approval ended (${decision.reason}).`,
         );
       }
@@ -3229,6 +3232,8 @@ export class BrowserAgentControl {
     async scrollBrowserPage(
       direction: "up" | "down",
       expectedOwner: BrowserOwnerToken | null = this.options.getOwnerToken?.() ?? null,
+      signal?: AbortSignal,
+      approval?: { start(): void; end(): void },
     ): Promise<void> {
       if (!this.browser || !this.browserId || !this.activeTabId) {
         throw new Error("The author is not sharing a browser page.");
@@ -3239,6 +3244,21 @@ export class BrowserAgentControl {
       const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId);
       if (this.unapprovedOriginFor(address, expectedOwner)) {
         throw new Error("The page is no longer approved for this Pack.");
+      }
+      const generation = this.generation;
+      const tab = this.activeTabId;
+      if (this.options.isPlanMode?.() || signal?.aborted) throw new Error("Browser input is blocked.");
+      if (approval && !this.isPackAllSitesActive()) {
+        await this.requestAndCheckPackApproval({
+          page, expectedOwner, action: "scroll", controlLabel: `Scroll ${direction}`,
+          reason: "The custom Browser model suggested this action.", signal, onApprovalWait: approval,
+        });
+      }
+      const current = this.currentPage(generation, this.browserId, tab);
+      if (signal?.aborted || this.options.isPlanMode?.() || this.activeTabId !== tab ||
+          current.page !== page || current.address !== address || this.unapprovedOriginFor(current.address, expectedOwner) ||
+          (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null))) {
+        throw new Error("The shared page changed or the request stopped.");
       }
       await page.mouse.wheel(0, direction === "up" ? -600 : 600);
       this.invalidateBrowserElementSnapshot(page);
@@ -8449,6 +8469,8 @@ export class BrowserAgentControl {
           runSignal,
           invocation?.signal,
           this.browserAuthority.signal,
+          expectedOwner?.kind === "pack" && /^browser_(click|type|select|press)$/.test(name)
+            ? this.options.getDecisionSignal?.() : undefined,
         );
         this.activeToolInvocationSignal = requestSignal;
         const navigationTabId = rawArgs && typeof rawArgs === "object" &&
@@ -11374,6 +11396,10 @@ async function runToolWithDeadline<T>(
   let cancelCleanup = () => {};
   const cancel = new Promise<never>((_resolve, reject) => {
     const onAbort = () => {
+      if (effectiveSignal?.reason instanceof Error && effectiveSignal.reason.message === skippedPackAction) {
+        reject(effectiveSignal.reason);
+        return;
+      }
       reject(new Error(timedOut
         ? `The browser action "${name}" timed out after ${timeoutMs / 1000} seconds.`
         : "The browser action was cancelled."));

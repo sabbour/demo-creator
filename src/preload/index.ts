@@ -356,6 +356,9 @@ const api: DesktopApi = {
   getDecisionConnection: async () => decisionConnectionStateSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getDecisionConnection)
   ),
+  removeDecisionConnection: async () => decisionConnectionStateSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.removeDecisionConnection)
+  ),
   saveDecisionConnection: async (connection, apiKey) => decisionConnectionStateSchema.parse(
     await ipcRenderer.invoke(
       appSettingsChannels.saveDecisionConnection,

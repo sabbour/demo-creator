@@ -1,18 +1,24 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
-import type { CustomModelProviderType } from "../shared/app-settings.js";
+import type { CustomModelProviderType, CustomModelWireApi } from "../shared/app-settings.js";
+import type { ProviderCredentials } from "./model-endpoint-secret-store.js";
+import { providerHeaders } from "./custom-decision-client.js";
 import {
   createPinnedStreamRequest,
   EndpointSecurityError,
   normalizeModelEndpointBaseUrl,
+  modelRoute,
   type PinnedRequestOptions,
   type PinnedStreamRequest,
 } from "./model-endpoint-security.js";
 
 export interface RelaySessionConfig {
+  endpointId: string;
   baseUrl: string;
   providerType: CustomModelProviderType;
-  getCredential: () => Promise<{ kind: "apiKey"; value: string } | { kind: "bearer"; value: string }>;
+  wireApi?: CustomModelWireApi;
+  deployment: string;
+  getCredential: () => Promise<ProviderCredentials>;
   pinnedRequestOptions?: Partial<PinnedRequestOptions>;
 }
 
@@ -23,8 +29,9 @@ export interface RelaySessionHandle {
 }
 
 interface ActiveRelaySession {
+  lifetime: AbortController;
   config: RelaySessionConfig;
-  normalizedBaseUrl: string;
+  upstreamUrl: string;
   localTokenBuf: Buffer;
 }
 
@@ -55,6 +62,7 @@ function safeTokenMatch(candidate: string, expected: Buffer): boolean {
 
 export class ModelEndpointRelay {
   private server: http.Server | undefined;
+  private starting: Promise<void> | undefined;
   private port: number | undefined;
   private readonly sessions = new Map<string, ActiveRelaySession>();
   private readonly pinnedStream: PinnedStreamRequest;
@@ -65,6 +73,11 @@ export class ModelEndpointRelay {
 
   async start(): Promise<void> {
     if (this.server) return;
+    this.starting ??= this.listen().finally(() => { this.starting = undefined; });
+    return this.starting;
+  }
+
+  private async listen(): Promise<void> {
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -97,9 +110,11 @@ export class ModelEndpointRelay {
     );
     const sessionId = randomBytes(12).toString("hex");
     const localToken = randomBytes(32).toString("hex");
+    const lifetime = new AbortController();
     this.sessions.set(sessionId, {
+      lifetime,
       config,
-      normalizedBaseUrl,
+      upstreamUrl: modelRoute({ type: config.providerType, baseUrl: normalizedBaseUrl, wireApi: config.wireApi }),
       localTokenBuf: Buffer.from(localToken, "utf8"),
     });
     return {
@@ -107,8 +122,18 @@ export class ModelEndpointRelay {
       localToken,
       revoke: () => {
         this.sessions.delete(sessionId);
+        lifetime.abort();
       },
     };
+  }
+
+  revokeEndpoint(endpointId: string): void {
+    for (const [id, session] of this.sessions) {
+      if (session.config.endpointId === endpointId) {
+        this.sessions.delete(id);
+        session.lifetime.abort();
+      }
+    }
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -129,14 +154,16 @@ export class ModelEndpointRelay {
     }
 
     const suffixPath = match[2] ?? "";
-    if (/(?:^|\/)\.\.?(?:\/|$)|%2f|%5c/i.test(suffixPath)) {
+    const expectedPath = session.config.providerType === "anthropic" ? "/v1/messages"
+      : session.config.wireApi === "responses" ? "/responses" : "/chat/completions";
+    if (suffixPath !== expectedPath && !(session.config.providerType === "anthropic" && suffixPath === "/messages")) {
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "invalid_path" }));
       return;
     }
 
     const method = (req.method ?? "POST").toUpperCase();
-    if (method !== "GET" && method !== "POST" && method !== "PUT" && method !== "PATCH" && method !== "DELETE") {
+    if (method !== "POST") {
       res.writeHead(405, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "method_not_allowed" }));
       return;
@@ -157,49 +184,30 @@ export class ModelEndpointRelay {
         chunks.push(buf);
       }
       bodyBuffer = Buffer.concat(chunks);
+      if (JSON.parse(bodyBuffer.toString("utf8")).model !== session.config.deployment) throw new Error();
     } catch {
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "bad_request" }));
       return;
     }
 
-    let credential: { kind: "apiKey"; value: string } | { kind: "bearer"; value: string };
+    let credential: ProviderCredentials;
     try {
       credential = await session.config.getCredential();
+      if (!this.sessions.has(sessionId) || res.destroyed) throw new Error();
     } catch {
       res.writeHead(502, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "credential_unavailable" }));
       return;
     }
 
-    const upstreamHeaders: Record<string, string> = {};
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (!value) continue;
-      const lower = key.toLowerCase();
-      if (
-        lower === "host" ||
-        lower === "connection" ||
-        lower === "content-length" ||
-        lower === "authorization" ||
-        lower === "x-api-key" ||
-        lower === "api-key"
-      ) {
-        continue;
-      }
-      upstreamHeaders[key] = Array.isArray(value) ? value.join(", ") : value;
+    const upstreamHeaders = providerHeaders(session.config.providerType, credential);
+    for (const name of ["accept", "accept-encoding", "anthropic-version", "anthropic-beta"]) {
+      const value = req.headers[name];
+      if (typeof value === "string") upstreamHeaders[name] = value;
     }
 
-    if (credential.kind === "bearer") {
-      upstreamHeaders["authorization"] = `Bearer ${credential.value}`;
-    } else if (session.config.providerType === "anthropic") {
-      upstreamHeaders["x-api-key"] = credential.value;
-    } else if (session.config.providerType === "azure") {
-      upstreamHeaders["api-key"] = credential.value;
-    } else {
-      upstreamHeaders["authorization"] = `Bearer ${credential.value}`;
-    }
-
-    const upstreamUrl = `${session.normalizedBaseUrl}${suffixPath}`;
+    const upstreamUrl = session.upstreamUrl;
     const abortController = new AbortController();
     const cancelUpstream = () => {
       if (!res.writableFinished) {
@@ -215,18 +223,24 @@ export class ModelEndpointRelay {
         providerKind: session.config.providerType,
         method,
         headers: upstreamHeaders,
-        signal: abortController.signal,
+        signal: AbortSignal.any([abortController.signal, session.lifetime.signal]),
         ...(bodyBuffer.length > 0 ? { body: bodyBuffer } : {}),
       });
       if (abortController.signal.aborted) {
         upstreamRes.destroy();
         return;
       }
+      if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
+        upstreamRes.destroy();
+        res.writeHead(upstreamRes.status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "provider_request_failed" }));
+        return;
+      }
       const responseHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (!v) continue;
         const lower = k.toLowerCase();
-        if (lower === "transfer-encoding" || lower === "connection") continue;
+        if (!["content-type", "content-length", "content-encoding", "cache-control"].includes(lower)) continue;
         responseHeaders[k] = v;
       }
       res.writeHead(upstreamRes.status, responseHeaders);
@@ -257,6 +271,8 @@ export class ModelEndpointRelay {
   }
 
   async close(): Promise<void> {
+    await this.starting;
+    for (const session of this.sessions.values()) session.lifetime.abort();
     this.sessions.clear();
     const server = this.server;
     this.server = undefined;

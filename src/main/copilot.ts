@@ -219,13 +219,13 @@ export interface DraftSession {
 
 type ReasoningEffort = NonNullable<NonNullable<CreateSessionOptions["inference"]>["reasoningEffort"]>;
 
-export type CustomModelEndpoint = StoredCustomModelEndpoint & { pinnedRelayUrl?: string };
+export type CustomModelEndpoint = StoredCustomModelEndpoint;
 export type CustomModelDefinition = CustomModelEndpoint["models"][number];
 
 export interface CustomModelSettingsSource {
   listEndpoints(): Promise<readonly CustomModelEndpoint[]>;
-  getKey(endpointId: string): Promise<string | null>;
-  createRelay(endpointId: string, credential: string): Promise<{
+  credentialsAvailable(endpoint: CustomModelEndpoint): Promise<boolean>;
+  createRelay(endpoint: CustomModelEndpoint, model: CustomModelDefinition): Promise<{
     baseUrl: string;
     token: string;
     revoke(): void;
@@ -262,7 +262,7 @@ export function customModelChoice(
     model.capabilities.toolCalling ||
     Boolean(reasoningEfforts.length)) && !model.modelId;
   const unavailableReason = !keyAvailable
-      ? `Save an API key for ${endpoint.name}.`
+      ? `Check the saved credentials for ${endpoint.name}.`
     : missingBase
       ? "Declare a supported base model ID for tools, structured output, or reasoning."
       : undefined;
@@ -295,32 +295,33 @@ export function customModelChoice(
   };
 }
 
+function customModelFingerprint(endpoint: CustomModelEndpoint, model: CustomModelDefinition) {
+  return createHash("sha256").update(JSON.stringify([
+    endpoint.id, endpoint.baseUrl, endpoint.type, endpoint.wireApi ?? "completions",
+    endpoint.auth, endpoint.credentialRevision, endpoint.hasCustomHeaders,
+    model.id, model.deployment, model.modelId, model.capabilities, model.limits,
+  ])).digest("hex");
+}
+
 export function mapCustomModelBinding(
   endpoint: CustomModelEndpoint,
   model: CustomModelDefinition,
-  key: string | null,
-  relay?: { baseUrl: string; token: string; revoke(): void },
+  relay: { baseUrl: string; token: string; revoke(): void },
 ): CustomModelBinding {
-  if (!key) {
-    throw new Error(`Save an API key for ${endpoint.name} before using this model.`);
-  }
-  const approvedDestination = new URL(endpoint.baseUrl);
-  const loopback = ["127.0.0.1", "::1", "localhost"].includes(approvedDestination.hostname);
-  if (!loopback && !relay && !endpoint.pinnedRelayUrl) {
+  const destination = new URL(relay.baseUrl);
+  if (endpoint.role === "decision" || destination.hostname !== "127.0.0.1" || !relay.token) {
     throw new Error(
       "The selected endpoint does not have a pinned relay connection. Open Settings and test the endpoint again.",
     );
   }
-  const baseUrl = relay?.baseUrl ?? endpoint.pinnedRelayUrl ?? endpoint.baseUrl;
-  const localKey = relay?.token ?? key;
   const reasoningEfforts = model.capabilities.reasoningEfforts
     .filter((value) => value !== "none");
   const provider: CustomModelBinding["provider"] = {
     name: endpoint.id,
     type: endpoint.type,
-    ...(endpoint.wireApi ? { wireApi: endpoint.wireApi } : {}),
-    baseUrl,
-    ...(localKey ? { apiKey: localKey } : {}),
+    ...(endpoint.type === "anthropic" ? {} : { wireApi: endpoint.wireApi ?? "completions" }),
+    baseUrl: relay.baseUrl,
+    apiKey: relay.token,
   };
   const providerModel: CustomModelBinding["providerModel"] = {
     id: model.id,
@@ -352,11 +353,8 @@ export function mapCustomModelBinding(
     model,
     provider,
     providerModel,
-    fingerprint: createHash("sha256").update(JSON.stringify([
-      endpoint.id, endpoint.baseUrl, endpoint.type, endpoint.wireApi,
-      model.id, model.deployment, model.modelId, key ?? "",
-    ])).digest("hex"),
-    revoke: relay?.revoke ?? (() => {}),
+    fingerprint: customModelFingerprint(endpoint, model),
+    revoke: relay.revoke,
   };
 }
 
@@ -665,6 +663,8 @@ export function sessionOptions(
 export class CopilotService {
   private readonly diagnostics: CopilotDiagnostics;
   private customModelSettings: CustomModelSettingsSource | undefined;
+  private customModelFingerprints = new Map<string, string>();
+  private customCatalogChanged = false;
   private diagnosticLoggingFailureListener: (() => void) | undefined;
   private client: DraftClient | undefined;
   private runtime: RuntimePaths | undefined;
@@ -1021,6 +1021,10 @@ export class CopilotService {
 
   setCustomModelSettings(value: CustomModelSettingsSource): void {
     this.customModelSettings = value;
+  }
+
+  invalidateCustomCatalog(): void {
+    this.customCatalogChanged = true;
   }
 
   async modelSessionOptions(
@@ -1400,8 +1404,9 @@ export class CopilotService {
   }
 
   check(): Promise<CopilotStatus> {
+    if (this.customCatalogChanged && this.readinessPromise) return this.readinessPromise.then(() => this.check());
     if (this.readinessPromise) return this.readinessPromise;
-    if (this.readinessSnapshot.state !== "unchecked") return Promise.resolve(copyCopilotStatus(this.readinessSnapshot));
+    if (!this.customCatalogChanged && this.readinessSnapshot.state !== "unchecked") return Promise.resolve(copyCopilotStatus(this.readinessSnapshot));
     if (this.requestInFlight) {
       this.deferredReadinessCheck = true;
       return Promise.resolve(copyCopilotStatus(this.readinessSnapshot));
@@ -1425,6 +1430,7 @@ export class CopilotService {
   }
 
   private startReadinessCheck(forceFreshClient: boolean): Promise<CopilotStatus> {
+    this.customCatalogChanged = false;
     const generation = ++this.readinessGeneration;
     this.readinessPhase = "preparing";
     this.readinessSnapshot = {
@@ -1591,11 +1597,14 @@ export class CopilotService {
         .map(toModelChoice)
         .filter((model): model is ModelChoice => model !== null);
       const customChoices: ModelChoice[] = [];
+      const fingerprints = new Map<string, string>();
       if (this.customModelSettings) {
         for (const endpoint of await this.customModelSettings.listEndpoints()) {
-          const key = await this.customModelSettings.getKey(endpoint.id);
+          if (endpoint.role === "decision") continue;
+          const available = await this.customModelSettings.credentialsAvailable(endpoint);
           for (const model of endpoint.models) {
-            customChoices.push(customModelChoice(endpoint, model, key !== null));
+            fingerprints.set(`${endpoint.id}/${model.id}`, customModelFingerprint(endpoint, model));
+            customChoices.push(customModelChoice(endpoint, model, available));
           }
         }
       }
@@ -1620,6 +1629,7 @@ export class CopilotService {
       }
       if (!this.isReadinessCurrent(generation) || this.client !== client) return this.readinessSnapshot;
       this.knownIdentity = identity;
+      this.customModelFingerprints = fingerprints;
       this.readyModels = new Set(choices.map((model) => model.id));
       this.modelChoices = new Map(choices.map((model) => [model.id, model]));
       if (copilotChoices.length === 0 && customChoices.length === 0) {
@@ -1692,6 +1702,7 @@ export class CopilotService {
 
   private clearReadinessInventory(): void {
     this.readyModels.clear();
+    this.customModelFingerprints.clear();
     this.modelChoices.clear();
   }
 
@@ -2394,7 +2405,7 @@ export class CopilotService {
     const endpointId = modelId.slice(0, slash);
     const modelIdValue = modelId.slice(slash + 1);
     const endpoint = (await this.customModelSettings.listEndpoints())
-      .find((candidate) => candidate.id === endpointId);
+      .find((candidate) => candidate.id === endpointId && candidate.role !== "decision");
     if (!endpoint) {
       throw new Error("The saved custom-model endpoint was removed. Choose a Copilot model. No request was sent.");
     }
@@ -2402,11 +2413,15 @@ export class CopilotService {
     if (!model) {
       throw new Error("The saved custom model was removed. Choose a Copilot model. No request was sent.");
     }
-    const key = await this.customModelSettings.getKey(endpoint.id);
-    if (!key) throw new Error(`Save an API key for ${endpoint.name} before using this model.`);
-    const relay = await this.customModelSettings.createRelay(endpoint.id, key);
+    if (this.customModelFingerprints.get(modelId) !== customModelFingerprint(endpoint, model)) {
+      throw new Error("The custom model settings changed. Refresh the model list and send again.");
+    }
+    if (!await this.customModelSettings.credentialsAvailable(endpoint)) {
+      throw new Error(`Check the saved credentials for ${endpoint.name} before using this model.`);
+    }
+    const relay = await this.customModelSettings.createRelay(endpoint, model);
     try {
-      return mapCustomModelBinding(endpoint, model, key, relay);
+      return mapCustomModelBinding(endpoint, model, relay);
     } catch (error) {
       relay.revoke();
       throw error;
@@ -2960,8 +2975,13 @@ export class CopilotService {
     const paths = runtimePaths(this.userDataDirectory, `director-${randomUUID()}`);
     await prepareRuntimePaths(paths);
     let session: DraftSession | undefined;
+    let customBinding: CustomModelBinding | undefined;
     try {
-      const customBinding = await this.resolveCustomModelBinding(options.modelId);
+      const choice = this.modelChoices.get(options.modelId) as ExtendedModelChoice | undefined;
+      if (choice?.customEndpointId) {
+        assertCustomModelCapabilities(choice, { structuredOutput: false, toolCalling: options.tools.length > 0 });
+      }
+      customBinding = await this.resolveCustomModelBinding(options.modelId);
       session = await client.createSession(
         sessionOptions(
           options.modelId,
@@ -3054,6 +3074,7 @@ export class CopilotService {
       throw error;
     } finally {
       await session?.disconnect().catch(() => {});
+      customBinding?.revoke();
       await rm(paths.root, { recursive: true, force: true }).catch(() => {});
       void this.diagnostics.recordLifecycle("copilot-request-end", {
         ...lifecycle,
@@ -3188,6 +3209,7 @@ export class CopilotService {
     const customModelBinding = await this.resolveCustomModelBinding(modelId);
     if (resumeOnly && customModelBinding &&
         resumeOnly.customModelFingerprint !== customModelBinding.fingerprint) {
+      customModelBinding.revoke();
       throw new ProjectSessionResumeError(
         "The custom model destination or credential changed. Start a new session to use it.",
       );
@@ -3547,6 +3569,14 @@ export class CopilotService {
       };
       if (persistentBinding && !persistentBinding.created) await saveConfiguration();
       const resume = Boolean(persistentBinding?.created);
+      if (resume && !resumeOnly) {
+        const previous = projectSessionConfigurationSchema.parse(JSON.parse(
+          await readFile(path.join(sessionRoot, "configuration.json"), "utf8"),
+        ));
+        if (previous.customModelFingerprint !== customModelBinding?.fingerprint) {
+          throw new ProjectSessionResumeError("The model connection changed. Start a new session.");
+        }
+      }
       if (resume && (!client.resumeSession || !persistentBinding)) {
         throw new ProjectSessionResumeError("The Copilot runtime cannot resume this Project session. Retry or start a new session.");
       }
@@ -4026,6 +4056,10 @@ export class CopilotService {
           }
         });
       }
+      if (!retainedCanvasOwner && !retainedPackSession) {
+        if (session) this.customBindingReleases.delete(session);
+        customModelBinding?.revoke();
+      }
       if (cleanupErrors.length > 0) {
         console.error("Copilot session cleanup failed:", { requestId: runId, errors: cleanupErrors });
         if (this.abortRequested) {
@@ -4041,12 +4075,6 @@ export class CopilotService {
           }
           throw new AggregateError(cleanupErrors, "Copilot session cleanup failed. Try again.");
         }
-      }
-      if (!retainedCanvasOwner && !retainedPackSession) {
-        if (session) {
-          this.customBindingReleases.delete(session);
-        }
-        customModelBinding?.revoke();
       }
     }
   }

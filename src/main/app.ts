@@ -213,11 +213,13 @@ import { registerNarrationIpc } from "./narration-ipc.js";
 import { SpeechNarrationService } from "./speech-service.js";
 import { AzureSpeechProvider } from "./azure-speech-provider.js";
 import {
+  credentialBinding,
   DECISION_SECRET_KEY_ID,
-  endpointSecretKeyId,
+  readCredentials,
   ModelEndpointSecretStore,
 } from "./model-endpoint-secret-store.js";
 import { FoundryDecisionClient } from "./foundry-decision-client.js";
+import { CustomDecisionClient } from "./custom-decision-client.js";
 import { buildBrowserExploreTool, extractGoalText } from "./pack-browser-explore.js";
 import { ModelEndpointRelay } from "./model-endpoint-relay.js";
 import {
@@ -498,16 +500,25 @@ const copilot = new CopilotService(
 );
 copilot.setCustomModelSettings({
   listEndpoints: () => appSettingsStore.getCustomModelEndpoints(),
-  getKey: (endpointId) =>
-    modelEndpointSecrets.getKey(endpointSecretKeyId(endpointId)),
-  createRelay: async (endpointId, credential) => {
-    const endpoint = await appSettingsStore.getCustomModelEndpoint(endpointId);
-    if (!endpoint) throw new Error("The custom model endpoint is no longer available.");
+  credentialsAvailable: endpoint => readCredentials(modelEndpointSecrets, endpoint).then(() => true, () => false),
+  createRelay: async (endpoint, model) => {
     await modelEndpointRelay.start();
     const session = modelEndpointRelay.registerSession({
+      endpointId: endpoint.id,
       baseUrl: endpoint.baseUrl,
       providerType: endpoint.type,
-      getCredential: async () => ({ kind: "apiKey", value: credential }),
+      wireApi: endpoint.wireApi ?? "completions",
+      deployment: model.deployment,
+      getCredential: async () => {
+        const credentials = await readCredentials(modelEndpointSecrets, endpoint);
+        const saved = await appSettingsStore.getCustomModelEndpoint(endpoint.id);
+        if (!saved || saved.credentialRevision !== endpoint.credentialRevision ||
+            credentialBinding(saved) !== credentialBinding(endpoint) ||
+            !saved.models.some(item => JSON.stringify({ ...item, label: model.label }) === JSON.stringify(model))) {
+          throw new Error("The model settings changed. Send the request again.");
+        }
+        return credentials;
+      },
     });
     return {
       baseUrl: session.relayBaseUrl,
@@ -573,6 +584,10 @@ registerAppSettingsIpc(
   },
   {
     secretStore: modelEndpointSecrets,
+    onChatConfigChanged: (id, revoke) => {
+      if (revoke) modelEndpointRelay.revokeEndpoint(id);
+      copilot.invalidateCustomCatalog();
+    },
     onDecisionConfigChanged: invalidatePackDecisionClient,
   },
 );
@@ -722,68 +737,66 @@ const browserOriginApprovals = new BrowserOriginApprovalManager();
 type ResolvedPackDecisionClient = {
   modelId: string;
   mode: "active";
-  client: FoundryDecisionClient;
+  client: FoundryDecisionClient | CustomDecisionClient;
+  signal: AbortSignal;
 } | null;
-let cachedPackDecisionClient: ResolvedPackDecisionClient | undefined;
-let inFlightPackDecisionClient: Promise<ResolvedPackDecisionClient> | null = null;
-let packDecisionClientGeneration = 0;
+const runDrivers = new WeakMap<AbortSignal, Promise<ResolvedPackDecisionClient>>();
+const runDriverSignals = new WeakMap<AbortSignal, AbortSignal>();
+const driverBindings = new Map<string, AbortController>();
 
-function invalidatePackDecisionClient(): void {
-  packDecisionClientGeneration += 1;
-  cachedPackDecisionClient = undefined;
-  inFlightPackDecisionClient = null;
+function invalidatePackDecisionClient(endpointId?: string): void {
+  if (!endpointId) return; // A selection change takes effect on the next run.
+  driverBindings.get(endpointId)?.abort();
+  driverBindings.delete(endpointId);
 }
 
-async function resolvePackDecisionClient(): Promise<ResolvedPackDecisionClient> {
-  if (cachedPackDecisionClient !== undefined) return cachedPackDecisionClient;
-  if (inFlightPackDecisionClient) return inFlightPackDecisionClient;
-  const generation = packDecisionClientGeneration;
-  let keyReadFailed = false;
-  const pending = (async (): Promise<ResolvedPackDecisionClient> => {
-    const [defaults, legacyDriver] = await Promise.all([
-      appSettingsStore.getModelDefaults(),
-      appSettingsStore.getPackBrowserDriver(),
-    ]);
-    const selectedDriver = defaults.defaults.browser === "standard" ||
-      defaults.defaults.browser === "decision-1"
-      ? defaults.defaults.browser
-      : legacyDriver.driver;
-    const driver = selectedDriver === "decision-1" ? "decision-1" : "standard";
-    if (driver !== "decision-1") return null;
-    const [configured, key] = await Promise.all([
-      appSettingsStore.getDecisionConnection(),
-      modelEndpointSecrets.getKey(DECISION_SECRET_KEY_ID).catch(() => {
-        keyReadFailed = true;
-        return null;
-      }),
-    ]);
-    if (!configured.connection) {
-      keyReadFailed = false;
-      return null;
+async function loadPackDecisionClient(): Promise<ResolvedPackDecisionClient> {
+  const defaults = await appSettingsStore.getModelDefaults();
+  const selected = defaults.defaults.browser ?? (await appSettingsStore.getPackBrowserDriver()).driver;
+  if (selected === "standard") return null;
+  const [id, modelId] = selected === "decision-1" ? [DECISION_SECRET_KEY_ID] : selected.split("/");
+  if (!id) return null;
+  const controller = driverBindings.get(id) ?? new AbortController();
+  driverBindings.set(id, controller);
+  const signal = controller.signal;
+  const connection = selected === "decision-1"
+    ? (await appSettingsStore.getDecisionConnection()).connection
+    : await appSettingsStore.getCustomModelEndpoint(id);
+  const fallback = async (reason: string) => {
+    await copilot.recordLifecycle("pack-browser-driver-fallback", {
+      driver: "standard", modelId: selected, fallbackReason: reason,
+    }).catch(() => undefined);
+    return null;
+  };
+  if (!connection) return fallback("The selected Browser connection was removed.");
+  const credentials = await readCredentials(modelEndpointSecrets, connection).catch(() => null);
+  if (!credentials) return fallback("The selected Browser credentials are unavailable.");
+  const destination = "models" in connection ? connection.baseUrl : connection.endpoint;
+  if ("models" in connection) {
+    const model = connection.models.find(item => item.id === modelId);
+    if (connection.role !== "decision" || !model || !connection.readyModelIds?.includes(model.id)) {
+      return fallback("Test the selected Browser model in Settings.");
     }
-    if (!key) return null;
-    return {
-      modelId: configured.connection.deployment,
-      mode: "active" as const,
-      client: new FoundryDecisionClient({
-        endpoint: configured.connection.endpoint,
-        model: configured.connection.deployment,
-        apiKey: key,
-      }),
-    };
-  })();
-  inFlightPackDecisionClient = pending;
-  try {
-    const resolved = await pending;
-    if (!keyReadFailed && generation === packDecisionClientGeneration) {
-      cachedPackDecisionClient = resolved;
-    }
-    return resolved;
-  } finally {
-    if (inFlightPackDecisionClient === pending) {
-      inFlightPackDecisionClient = null;
-    }
+    await copilot.recordLifecycle("pack-browser-driver", { driver: "custom", modelId: selected, destination }).catch(() => undefined);
+    return { modelId: model.deployment, mode: "active", signal, client: new CustomDecisionClient(connection, model, credentials) };
   }
+  if (!connection.ready || !credentials.apiKey) return fallback("Test Foundry Decision-1 in Settings.");
+  await copilot.recordLifecycle("pack-browser-driver", { driver: "decision-1", modelId: selected, destination }).catch(() => undefined);
+  return {
+    modelId: connection.deployment, mode: "active", signal,
+    client: new FoundryDecisionClient({ endpoint: destination, model: connection.deployment, apiKey: credentials.apiKey }),
+  };
+}
+
+function resolvePackDecisionClient(): Promise<ResolvedPackDecisionClient> {
+  const run = copilot.currentRequestSignal();
+  if (!run) return loadPackDecisionClient();
+  const pending = runDrivers.get(run) ?? loadPackDecisionClient().then(resolved => {
+    if (resolved) runDriverSignals.set(run, resolved.signal);
+    return resolved;
+  });
+  runDrivers.set(run, pending);
+  return pending;
 }
 copilot.setBrowserToolsProvider((taskName) => {
   if (!mainWindow) return [];
@@ -804,6 +817,7 @@ copilot.setBrowserToolsProvider((taskName) => {
       : copilot.canvasTools()
     : [];
   if (taskName?.startsWith("pack-")) {
+    if (copilot.currentRequestSignal()) void resolvePackDecisionClient().catch(() => undefined);
     const control = mainWindow ? browserAgentControls.get(mainWindow.id) : undefined;
     const exploreTool = control ? buildBrowserExploreTool({
       control: {
@@ -822,8 +836,8 @@ copilot.setBrowserToolsProvider((taskName) => {
       },
       signal: () => copilot.currentRequestSignal(),
       mode: "active",
-      scroll: async (direction) => {
-        await control.scrollBrowserPage(direction, owner);
+      scroll: async (direction, signal, approval) => {
+        await control.scrollBrowserPage(direction, owner, signal, approval);
       },
       generateText: async (goal) => {
         const text = extractGoalText(goal);
@@ -2127,7 +2141,14 @@ function createWindow(): void {
     permissionService: permissions,
     isPackBrowserAllSitesEnabled: () => appSettingsStore.isPackBrowserAllSitesEnabledSync(),
     isPlanMode: () => packWorkspaces?.isPlanModeRequestActive(window as ReferenceBrowserWindow) ?? false,
-    resolveDecisionClient: resolvePackDecisionClient,
+    resolveDecisionClient: async () => {
+      const resolved = await resolvePackDecisionClient();
+      return resolved?.client instanceof CustomDecisionClient || resolved?.signal.aborted ? null : resolved;
+    },
+    getDecisionSignal: () => {
+      const run = copilot.currentRequestSignal();
+      return run && runDriverSignals.get(run);
+    },
     getRequestSignal: () => copilot.currentRequestSignal(),
     onStopped: (details) => {
       void copilot.recordLifecycle("browser-share-stopped", details).catch(() => undefined);
@@ -4409,6 +4430,8 @@ if (hasSingleInstanceLock) {
           foundryVoiceAdapter.shutdown(),
           referenceBrowser.dispose(),
           copilot.stop(),
+          modelEndpointRelay.close(),
+          modelEndpointSecrets.flush(),
           packPreviewHost.close("closed"),
         ]);
         const cleanupErrors = results.flatMap((result) =>
