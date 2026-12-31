@@ -207,11 +207,13 @@ export class DemoVideoExport {
       try { await lstat(destination); throw new Error("That file exists. Choose a new MP4 path."); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+      check();
       const jobId = pending.id;
       const data: DemoVideoJob = { jobId, editionId: edition.id, version: context.version, mode: request.mode,
         stageId: applied.stageId, cues: edition.story.cues.map((cue) => ({ cueId: cue.id, narration: cue.narration,
           actions: cue.actions.filter((action) => action.kind !== "hold").map((action) => ({ id: action.id, summary: action.summary })) })),
         ...(speech ? { speech } : {}) };
+      check();
       this.jobs.set(jobId, { data, edition: structuredClone(edition), applied, destination, controller: new AbortController(),
         tools, clips: new Map(), frame: 0, diagnostics: "", owner, projectPath: context.filePath, cues: new Map() });
       committed = true;
