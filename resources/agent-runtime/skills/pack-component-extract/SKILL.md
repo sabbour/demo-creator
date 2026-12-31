@@ -5,7 +5,8 @@ description: Extracts measured tokens and small reusable components from capture
 
 ## State matrix
 
-Use the existing state keys for every reusable component:
+Use the existing state keys for each reusable component that the current screen
+needs:
 
 | State | Coverage entry |
 | --- | --- |
@@ -19,9 +20,10 @@ structure and measured styles together when the read is complete. Pass one
 region's `selector` or its current `elementId` from `browser_snapshot` so the
 host can read that region with the image. Without either value, the host pairs
 the full-surface image with a bounded read of page structure and styles and
-reports a gap when the structure is unavailable or limited. A separate
-snapshot is a fallback for a smaller region after the paired read reports a
-gap. Do not treat a restored state or CSS rule as screenshot evidence.
+reports a gap when the structure is unavailable or limited. A required page uses the full viewport. Capture a smaller region only for a
+required standalone component case or for one concrete part missing from the
+paired page structure. A separate snapshot is a fallback for that region.
+Do not treat a restored state or CSS rule as screenshot evidence.
 Prefer a stable selector shown by `browser_snapshot`; pass its `frame` when
 present. A numbered element ID is valid only for the current snapshot; a
 render profile can change it. For a stale ID, take a fresh snapshot at the
@@ -41,7 +43,8 @@ the reusable implementation.
 
 ## Build reusable parts
 
-Extract the smallest stable components that share structure and behavior.
+Extract the smallest stable components needed by the working screen and its
+requested flow. Do not extract unrelated controls.
 Build on the Pack References and pinned dependencies selected for this Pack,
 plus the site's measured tokens. Prefer reusable components and tokens from
 referenced Component Packs. Name every public prop and declare its field
@@ -62,8 +65,10 @@ When an exact Icon Pack is pinned, resolve rendered icons by stable name in
 that Pack. Never use raw SVG path strings, capture-provided paths, or a
 look-alike icon.
 
-Read the next Coverage gap and the minimum evidence needed for one missing
-example. Reuse the `evidenceId` and paired structure from `pack_capture_evidence`.
+Read the next Coverage gap and collect the minimum evidence needed for the
+current screen. Reuse valid page evidence for layout, reusable parts, and
+design values. Reuse the `evidenceId` and paired structure from
+`pack_capture_evidence`.
 If its structure status is `gap`, keep the image as image-only review evidence
 and do not claim a complete paired measurement. Batch related source, token,
 and fixture writes instead of one-file passes.

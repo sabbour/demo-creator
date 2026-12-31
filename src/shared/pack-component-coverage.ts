@@ -511,11 +511,12 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const attempts = snapshot.selectedEvidence.filter((item) => failed.has(item.evidenceId) &&
     item.representation === "screenshot" && item.review !== "rejected");
   if (failed.size) snapshot = { ...snapshot, selectedEvidence: snapshot.selectedEvidence.filter((item) => !failed.has(item.evidenceId)) };
-  function retryAction(targets: string[], state?: string, profile?: string) {
+  function retryAction(targets: string[], state?: string, profile?: string, fullViewport = false) {
     for (const item of attempts) {
       const context = item.provenance?.kind === "public-web" && item.provenance.captureContext;
       if (!context || !context.targetId || !targets.includes(context.targetId) || !item.captureGeometry ||
           (state && state !== (context.stateId ?? "default")) || (profile && profile !== context.profileId) ||
+          (fullViewport && !isFullViewportCapture(item.captureGeometry)) ||
           context.referenceId !== item.sourceId || !snapshot.brief.sourceIds.includes(context.referenceId) ||
           !snapshot.brief.surfaces.some((surface) => surface.surfaceId === context.surfaceId)) continue;
       const current = snapshot.brief.requestedCompatibility.renderProfiles.find((entry) => entry.profileId === context.profileId);
@@ -538,6 +539,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   }
   const plan = snapshot.coveragePlan;
   const output = snapshot.candidate?.output;
+  const profiles = output?.compatibility.renderProfiles ?? [];
   const file = (path: string) => readJson(output?.files.find((item) => item.path === path)?.content);
   const patterns = packPatternsSchemaV1.safeParse(file("design/patterns.json")).data?.patterns ?? [];
   const values = packDesignValuesSchemaV1.safeParse(file("design/values.json")).data?.categories;
@@ -549,7 +551,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const residualGaps: string[] = [];
   const residualRecoveryActions: string[] = [];
   const fidelityMissing: string[] = [];
-  const componentCaptureActions = new Map<number, string>();
+  const fidelityActions = new Map<number, string>();
   const optionalGaps: string[] = [];
   const review = captureReviewBlocker(snapshot);
   if (review) blockers.push(review);
@@ -565,6 +567,42 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       receipt.renderProfile?.profileId === profileId &&
       (capturedState === undefined || capturedState === stateId) ? receipt : undefined;
   };
+  const matchesPatternCapture = (
+    receipt: PackEvidenceReceiptV1 | undefined,
+    patternId: string,
+    profileId: string,
+    stateId: string,
+  ) => {
+    const profile = (output?.compatibility.renderProfiles ?? snapshot.brief.requestedCompatibility.renderProfiles)
+      .find((item) => item.profileId === profileId);
+    const context = receipt?.provenance && receipt.provenance.kind !== "accepted-pack"
+      ? receipt.provenance.captureContext
+      : undefined;
+    return receipt?.representation === "screenshot" && profile && context?.targetId === patternId &&
+      snapshot.brief.surfaces.some((surface) => surface.surfaceId === context.surfaceId) &&
+      context.profileId === profileId &&
+      (context.stateId ?? "default") === stateId &&
+      receipt.captureGeometry && isFullViewportCapture(receipt.captureGeometry) &&
+      receipt.captureGeometry.cssWidth === profile.width &&
+      receipt.captureGeometry.cssHeight === profile.height &&
+      receipt.captureGeometry.pixelRatio === profile.dpr &&
+      receipt.renderProfile?.width === profile.width &&
+      receipt.renderProfile?.height === profile.height &&
+      receipt.renderProfile?.dpr === profile.dpr &&
+      receipt.renderProfile?.theme === profile.theme &&
+      receipt.renderProfile?.uiScale === profile.uiScale;
+  };
+  const exactPatternScreenshot = (
+    pattern: (typeof patterns)[number],
+    example: (typeof patterns)[number]["evidence"][number],
+  ) => {
+    const receipt = screenshot(example.evidenceId, example.profileId, example.stateId);
+    return matchesPatternCapture(receipt, pattern.patternId, example.profileId, example.stateId) &&
+      pattern.layouts.some((layout) =>
+        layout.profileId === example.profileId && layout.stateId === example.stateId)
+      ? receipt : undefined;
+  };
+  const requiredPageGaps: Array<{ itemId: string; missing: string; suggestedNextAction: string }> = [];
 
   const pages = (Object.keys(packCoveragePageTypes) as Array<keyof typeof packCoveragePageTypes>)
     .map((type) => {
@@ -572,7 +610,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const entry = plan?.pages[type];
       const captured = patterns.filter((pattern) => pattern.type === type);
       if (entry?.status === "not-present" && !captured.length && hasEvidence(entry.evidenceIds)) {
-        return { itemId: type, label, count: 0, target: 0, note: `Not present on this site: ${entry.reason}`, gap: null };
+        return {
+          itemId: type, label, count: 0, target: 0,
+          note: `Not present on this site: ${entry.reason}`, gap: null,
+        };
       }
       let gap: string | null = null;
       if (!entry) {
@@ -585,6 +626,72 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         blockers.push(`${label}: add reviewed absence evidence.`);
       }
       const patternIds = new Set(entry?.status === "planned" ? entry.patternIds : []);
+      const requiredPatternIds = entry?.status === "planned"
+        ? entry.requiredPatternIds
+        : undefined;
+      if (requiredPatternIds) {
+        const candidates = new Map<string, string[]>();
+        for (const patternId of requiredPatternIds) {
+          const pattern = captured.find((item) => item.patternId === patternId);
+          const matches = pattern
+            ? pattern.evidence.flatMap((example) => {
+                const receipt = exactPatternScreenshot(pattern, example);
+                return receipt ? [receipt.sha256] : [];
+              })
+            : [];
+          candidates.set(patternId, matches);
+        }
+        const owners = new Map<string, string>();
+        // Reassign a shared digest when its current screen has another valid capture.
+        const assign = (
+          patternId: string,
+          seen: Set<string>,
+          allocation = owners,
+          hashes = candidates.get(patternId) ?? [],
+        ): boolean => {
+          for (const hash of hashes) {
+            if (seen.has(hash)) continue;
+            seen.add(hash);
+            const owner = allocation.get(hash);
+            if (!owner || assign(owner, seen, allocation)) {
+              allocation.set(hash, patternId);
+              return true;
+            }
+          }
+          return false;
+        };
+        requiredPatternIds.forEach((patternId) => assign(patternId, new Set()));
+        const covered = new Set(owners.values());
+        for (const patternId of requiredPatternIds) {
+          if (covered.has(patternId)) continue;
+          const pattern = captured.find((item) => item.patternId === patternId);
+          const reusable = [...reviewed.values()].some((receipt) => {
+            const profileId = receipt.renderProfile?.profileId;
+            const context = receipt.provenance?.kind !== "accepted-pack"
+              ? receipt.provenance?.captureContext : undefined;
+            const stateId = context?.stateId ?? "default";
+            return profileId &&
+              matchesPatternCapture(receipt, patternId, profileId, stateId) &&
+              (!pattern || pattern.layouts.some((layout) =>
+                layout.profileId === profileId && layout.stateId === stateId)) &&
+              assign(patternId, new Set(), new Map(owners), [receipt.sha256]);
+          });
+          const missing = `${label}: required pattern ID "${patternId}" needs distinct reviewed full-viewport evidence.`;
+          blockers.push(missing);
+          gap ??= missing;
+          requiredPageGaps.push({
+            itemId: type,
+            missing,
+            suggestedNextAction: reusable
+              ? `Link the existing capture to required pattern ID "${patternId}".`
+              : retryAction([patternId], undefined, undefined, true) ??
+                `Capture required pattern ID "${patternId}" as a full viewport.`,
+          });
+        }
+        return {
+          itemId: type, label, count: covered.size, target: requiredPatternIds.length, note: null, gap,
+        };
+      }
       const examples = captured.filter((pattern) => patternIds.has(pattern.patternId))
         .map((pattern) => pattern.evidence.flatMap((item) => {
           const receipt = screenshot(item.evidenceId, item.profileId, item.stateId);
@@ -596,7 +703,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         gap = `${label}: add a reviewed page example.`;
         blockers.push(`${label}: ${count} of ${minimumExamples} distinct reviewed examples.`);
       }
-      return { itemId: type, label, count, target: entry ? minimumExamples : 0, note: null, gap };
+      return {
+        itemId: type, label, count, target: entry ? minimumExamples : 0,
+        note: null, gap,
+      };
     });
   if (!pages.some((page) => page.count > 0)) blockers.push("Capture at least one page type.");
   if (patterns.some((pattern) => pattern.type === "dialog-side-panel")) {
@@ -755,7 +865,11 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     [key(result.componentId, result.profileId, result.stateId), result]));
   const patternResults = new Map((snapshot.patternFidelity ?? []).map((result) =>
     [key(result.patternId, result.profileId, result.stateId, result.evidenceId), result]));
-  const profiles = output?.compatibility.renderProfiles ?? [];
+  const requiredPatternIdsByType = new Map<string, Set<string>>(Object.entries(plan?.pages ?? {})
+    .flatMap(([type, entry]) =>
+      entry?.status === "planned" && entry.requiredPatternIds
+        ? [[type, new Set(entry.requiredPatternIds)] as const]
+        : []));
   const stateIsCaptured = (componentId: string, stateId: string) => {
     const matrixStates = matrix.get(componentId);
     return packCoverageStates.some((knownState) =>
@@ -793,7 +907,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
           fidelityMissing.push(`${component.name}: add a current comparison for the ${stateLabel(stateId)} state.`);
           if (!component.evidenceIds.some((evidenceId) =>
             isComponentFidelityEvidence(screenshot(evidenceId, profileId, stateId), item, profile))) {
-            componentCaptureActions.set(fidelityMissing.length - 1,
+            fidelityActions.set(fidelityMissing.length - 1,
               retryAction([id], stateId, profileId) ?? componentFidelityCaptureAction(item));
           }
         } else {
@@ -818,6 +932,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     }
   }
   for (const pattern of overLimit ? [] : patterns) {
+    const required = requiredPatternIdsByType.get(pattern.type)?.has(pattern.patternId);
     const examples = new Map(pattern.evidence.map((item) =>
       [key(item.profileId, item.stateId, item.evidenceId), item]));
     for (const layout of pattern.layouts) {
@@ -830,12 +945,22 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       }
       if (!pattern.evidence.some((item) =>
         item.profileId === layout.profileId && item.stateId === layout.stateId)) {
-        blockers.push(`${pattern.name}: add a reviewed screenshot for this state.`);
+        if (required) {
+          fidelityActions.set(fidelityMissing.length,
+            `Capture pattern "${pattern.patternId}" at ${layout.profileId}, ${stateLabel(layout.stateId)}, as a full viewport.`);
+          fidelityMissing.push(`${pattern.name}: link a reviewed full-viewport screenshot for ${layout.profileId}, ${stateLabel(layout.stateId)}.`);
+        } else {
+          blockers.push(`${pattern.name}: add a reviewed screenshot for this state.`);
+        }
       }
     }
     for (const item of examples.values()) {
       const result = patternResults.get(key(pattern.patternId, item.profileId, item.stateId, item.evidenceId));
-      if (!result || !screenshot(item.evidenceId, item.profileId, item.stateId) ||
+      if (required && !exactPatternScreenshot(pattern, item)) {
+        fidelityActions.set(fidelityMissing.length,
+          `Check the saved evidence for pattern "${pattern.patternId}" at ${item.profileId}, ${stateLabel(item.stateId)}. Link a matching viewport capture or capture it now.`);
+        fidelityMissing.push(`${pattern.name}: link a reviewed full-viewport screenshot for ${item.profileId}, ${stateLabel(item.stateId)}.`);
+      } else if (!result || !screenshot(item.evidenceId, item.profileId, item.stateId) ||
           result.inputKey !== componentFidelityInputKey(snapshot, {
             patternId: pattern.patternId,
             profileId: item.profileId,
@@ -860,8 +985,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   if (overLimit) {
     blockers.push(`The plan exceeds ${maxComparisons} comparisons. Reduce the capture scope before building.`);
   }
-  const pageChecks = pages.map((item) => {
+  const pageChecks = pages.flatMap((item) => {
     const entry = plan?.pages[item.itemId as keyof typeof plan.pages];
+    if (entry?.status === "planned" && entry.requiredPatternIds) return [];
     const patternIds = entry?.status === "planned" ? entry.patternIds : [];
     const hasDurableTarget = patternIds.some((patternId) => {
       const pattern = patterns.find((candidate) => candidate.patternId === patternId);
@@ -908,18 +1034,17 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         });
       });
     });
-    return {
+    return [{
       itemId: item.itemId,
       gap: item.gap,
       suggestedNextAction: hasDurableTarget
         ? "Review and link the existing capture before capturing again."
         : retryAction(patternIds) ?? "Add the missing page examples or record reviewed absence evidence.",
-    };
+    }];
   });
   const plannedPageChecks = pageChecks.filter((item) =>
     plan?.pages?.[item.itemId as keyof typeof plan.pages]?.status === "planned");
   const orderedChecks = [
-    ...(review ? [{ itemId: "capture-review", gap: review, suggestedNextAction: "Wait for the author to review the captures." }] : []),
     ...plannedPageChecks,
     ...pageChecks.filter((item) => !plannedPageChecks.includes(item)),
     ...design.map((item) => ({
@@ -954,7 +1079,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       };
     }),
   ];
+  const requiredPageBlockers = new Set(requiredPageGaps.map((gap) => gap.missing));
   const nextGaps = [
+    ...(review ? [{ itemId: "capture-review", missing: review, suggestedNextAction: "Wait for the author to review the captures." }] : []),
+    ...requiredPageGaps,
     ...orderedChecks.flatMap((check) => {
       const missing = check.gap
         ? blockers.find((item) =>
@@ -968,8 +1096,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         suggestedNextAction: check.suggestedNextAction,
       };
     }),
-    ...blockers.filter((missing) => !orderedChecks.some((check) =>
-      check.gap && missing.startsWith(check.gap.split(":")[0] + ":")))
+    ...blockers.filter((missing) => missing !== review && !requiredPageBlockers.has(missing) &&
+      !orderedChecks.some((check) => check.gap && missing.startsWith(check.gap.split(":")[0] + ":")))
       .map((missing, index) => ({
         itemId: `coverage-check-${index + 1}`,
         missing,
@@ -978,7 +1106,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     ...fidelityMissing.map((missing, index) => ({
       itemId: `comparison-${index + 1}`,
       missing,
-      suggestedNextAction: componentCaptureActions.get(index) ??
+      suggestedNextAction: fidelityActions.get(index) ??
         "Run pack_build with previewOnly true for the missing comparison.",
     })),
     ...residualGaps.map((missing, index) => ({

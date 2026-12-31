@@ -11,8 +11,7 @@ import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
 import type { ComponentScreenshotComparison } from "../src/main/component-capture-tools.js";
 import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
-import { packCoveragePageTypes, packCoveragePlanSchemaV1, packCoverageStates } from "../src/shared/pack-creator.js";
-import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
+import { packCoveragePlanSchemaV1 } from "../src/shared/pack-creator.js";
 import { componentPackCoverage, packDesignCategories } from "../src/shared/pack-component-coverage.js";
 import { createPackIntakeState } from "../src/shared/pack-intake.js";
 import {
@@ -1808,32 +1807,18 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   });
   const plan = packCoveragePlanSchemaV1.parse({
     schemaVersion: 1,
-    buildingBlocks: packComponentBuildingBlockTaxonomy.map((blockId) => blockId === "detail-overview-page"
-      ? {
-        blockId,
-        status: "supported",
-        componentIds: ["overview"],
-        patternIds: ["overview-0", "overview-1"],
-        evidenceIds: ["evidence-primary", "evidence-second"],
-        reason: null,
-      }
-      : {
-        blockId,
-        status: "absent",
-        componentIds: [],
-        patternIds: [],
-        evidenceIds: ["evidence-primary"],
-        reason: "The controlled fixture does not show this building block.",
-      }),
-    pages: Object.fromEntries(Object.keys(packCoveragePageTypes).map((type) => [type,
-      type === "detail-overview" ? { status: "planned", patternIds: ["overview-0", "overview-1"] }
-        : { status: "not-present", reason: "The controlled fixture navigation has only overview routes.",
-          evidenceIds: ["evidence-primary"] }])),
+    buildingBlocks: [{
+      blockId: "detail-overview-page",
+      status: "supported",
+      componentIds: ["overview"],
+      patternIds: ["overview-0"],
+      evidenceIds: ["evidence-primary"],
+      reason: null,
+    }],
+    pages: { "detail-overview": { status: "planned", patternIds: ["overview-0", "overview-1"] } },
     components: [{
       componentId: "overview",
-      states: Object.fromEntries(packCoverageStates.map((state) => [state, state === "default"
-        ? { status: "capture", stateId: "default" }
-        : { status: "not-applicable", reason: "This overview has no interactive controls.", evidenceIds: [] }])),
+      states: { default: { status: "capture", stateId: "default" } },
     }],
   });
   let builds = 0;
@@ -1902,6 +1887,8 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   assert.equal(reselected.build, null);
   await service.saveDraft(makeBinding(reselected));
   const planned = service.updateCoveragePlan(plan, makeBinding(reselected));
+  assert.deepEqual(componentPackCoverage(planned).blockers, [],
+    "one page type, one mapped part, and its default state need no checklist padding");
   const incomplete = structuredClone(planned);
   const patchFile = (filePath: string, value: unknown) => {
     incomplete.candidate!.output.files.find((file) => file.path === filePath)!.content = JSON.stringify(value);
@@ -2008,7 +1995,8 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   assert.deepEqual(complete.patternFidelity?.map((item) => [item.patternId, item.evidenceId]), [
     ["overview-0", "evidence-primary"], ["overview-0", "evidence-second"], ["overview-1", "evidence-second"],
   ]);
-  assert.match(componentPackCoverage(complete).residualGaps[0] ?? "", /^Overview 1: The page or form structure differs/u);
+  assert.match(componentPackCoverage(complete).residualGaps[0] ?? "",
+    /^Overview 1:(?: \(desktop-light, default\))? The page or form structure differs/u);
   assert.equal(service.libraryAcceptanceData(makeBinding(complete)).canAccept, false);
   await service.saveDraft(makeBinding(complete));
   const stored = await store.loadWorkspace(workspace.workspaceId);

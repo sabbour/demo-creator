@@ -75,7 +75,16 @@ export const packCoveragePlanSchemaV1 = z.strictObject({
     .optional(),
   pages: z.partialRecord(z.enum(Object.keys(packCoveragePageTypes) as
     Array<keyof typeof packCoveragePageTypes>), z.discriminatedUnion("status", [
-    z.strictObject({ status: z.literal("planned"), patternIds: z.array(packIdSchema).max(64) }),
+    z.strictObject({
+      status: z.literal("planned"),
+      patternIds: z.array(packIdSchema).max(64),
+      requiredPatternIds: z.array(packIdSchema).min(1).max(64).optional(),
+    }).refine(
+      (entry) => !entry.requiredPatternIds ||
+        entry.requiredPatternIds.every((id) => entry.patternIds.includes(id)) &&
+          new Set(entry.requiredPatternIds).size === entry.requiredPatternIds.length,
+      "Required pattern IDs must be unique IDs listed in patternIds.",
+    ),
     coverageReason.extend({ status: z.literal("not-present") }),
   ])),
   components: z.array(z.strictObject({

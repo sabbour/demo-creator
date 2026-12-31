@@ -1459,6 +1459,28 @@ test("copies selected receipt-owned assets into the draft with main-derived file
   assert.equal(draft.manifest.files.find((file) => file.path === asset.filePath)?.sha256, sha256(image));
 });
 
+test("adding a screen to the approved brief keeps earlier screen and state commitments", () => {
+  const workspace = makeWorkspace();
+  const { service } = createService({ snapshot: workspace });
+  const coveragePlan = packCoveragePlanSchemaV1.parse({
+    schemaVersion: 1,
+    pages: { "detail-overview": {
+      status: "planned", patternIds: ["overview"], requiredPatternIds: ["overview"],
+    } },
+    components: [{ componentId: "overview", states: {
+      default: { status: "capture", stateId: "default" },
+      "focus-visible": { status: "capture", stateId: "focus-visible" },
+    } }],
+  });
+  const planned = service.updateCoveragePlan(coveragePlan, makeBinding(workspace));
+  const updated = service.updateBrief({
+    ...planned.brief,
+    surfaces: [...planned.brief.surfaces, { surfaceId: "details", description: "Details" }],
+  }, makeBinding(planned));
+  assert.deepEqual(updated.coveragePlan, coveragePlan);
+  assert.deepEqual(updated.selectedEvidence, planned.selectedEvidence);
+});
+
 test("an empty Component Pack draft saves, reports the save, and the build gate refuses it", async () => {
   const { componentPackStarterCandidate } = await import("../src/main/pack-creator-workspace.js");
   const workspace = makeWorkspace([]);

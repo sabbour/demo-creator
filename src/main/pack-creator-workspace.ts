@@ -120,9 +120,10 @@ const componentScopeHandoffMessage = "Scope saved. The Component Pack stage cont
 const scopeHandoffMessage = (kind: PackIntakeStateV1["kind"] | undefined): string =>
   kind === "components" ? componentScopeHandoffMessage : packScopeHandoffMessage;
 const componentCandidateContinuationMessage =
-  "The first candidate is saved. Continue the coverage plan with the workspace tools: capture the " +
-  "remaining pages, components, and states, write the records, build the preview, compare every case, " +
-  "repair the differences, and run pack_build to complete the Pack.";
+  "The first candidate is saved. Continue the screen-first coverage plan with the workspace tools: " +
+  "build one representative working screen, reuse its evidence for the needed part and design values, " +
+  "preview it, compare its required cases, and expand only for named screen, part, or state commitments. " +
+  "Then run pack_build to complete the Pack.";
 
 function packReferencePinIntent(
   message: string,
@@ -1365,7 +1366,7 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
   const output = snapshot.candidate?.output;
   const coverage = componentPackCoverage(snapshot);
   const milestones = [
-    ...coverage.pages.map((item) => Number(item.count > 0 || item.note !== null)),
+    ...coverage.pages.map((item) => item.note !== null ? 1 : item.count),
     ...coverage.design.map((item) => Number(item.count > 0)),
     ...coverage.buildingBlocks.map((item) =>
       Number((item.status === "supported" || item.status === "absent") && !item.gap)),
@@ -2800,7 +2801,9 @@ export class PackCreatorWorkspaceService {
       executionMode: mode,
       ...(mode === "plan" ? {
         executionModeDirective:
-          "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, or start execution until the user switches out of Plan mode or asks you to execute.",
+          state.kind === "components"
+            ? "PLAN MODE: Return a concise screen-first plan for one representative working screen. Name any explicitly requested pattern IDs, the one reusable part, default state, requested states, and one reviewed design value needed before expansion. Do not open browser tabs, navigate, write files, or start execution."
+            : "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, or start execution until the user switches out of Plan mode or asks you to execute.",
       } : mode === "autopilot" ? {
         executionModeDirective:
           "AUTOPILOT MODE: Work end-to-end until the Pack is built and validated. Do not ask the author to choose, confirm, or approve a next step; set choice to null and continue with the next Coverage gap. Stop only when a sign-in, rights declaration, or safety decision blocks every remaining path, and name that blocker in message.",
@@ -5050,7 +5053,9 @@ export class PackCreatorWorkspaceService {
       ),
       tool(
         "pack_build",
-        "Complete the Component Pack after the coverage and fidelity checks. Set previewOnly to compile an isolated draft after one component exists. The host compares cases with matching evidence and lists missing component regions with a next step.",
+        "Complete the Component Pack after the required screen, fidelity, safety, and consumer checks. " +
+          "Set previewOnly to compile one working screen after its first reusable part exists. " +
+          "The host compares exact cases and lists missing regions with a next step.",
         { previewOnly: { type: "boolean" } },
         [],
         async (raw, signal, onExecutionStarted) => {
@@ -5826,9 +5831,10 @@ export class PackCreatorWorkspaceService {
   componentEvidenceTools(window: ReferenceBrowserWindow): Tool[] {
     return [{
       name: "pack_capture_evidence",
-      description: "Capture masked browser evidence for one Component Pack surface and profile. " +
+      description: "Capture masked full-viewport browser evidence for one required Component Pack screen and profile. " +
         "Use a real listed surface ID as surfaceId; pass a planned page-pattern or component ID as targetId. " +
-        "The host reads bounded page structure and styles. Pass a selector or current elementId to capture a smaller region. " +
+        "The host reads bounded page structure and styles. Pass a selector or current elementId only for a " +
+        "required standalone component or a concrete missing part of the paired page structure. " +
         "For a captureGap, follow nextStep and the Coverage checklist.",
       parameters: {
         type: "object",
@@ -9457,7 +9463,9 @@ export class PackCreatorWorkspaceService {
     );
     const mode: PackChatExecutionMode = request.mode ?? "interactive";
     const executionModeDirective = mode === "plan"
-      ? "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, modify workspace records, or run pack_build until the user switches out of Plan mode or asks you to execute."
+      ? workspace.kind === "component"
+        ? "PLAN MODE: Return a concise screen-first plan for one representative working screen. Name explicit required pattern IDs, the reusable parts, default state, requested states, reviewed design value, and first preview before expansion. Do not open browser tabs, navigate, write files, modify workspace records, or run pack_build."
+        : "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, modify workspace records, or run pack_build until the user switches out of Plan mode or asks you to execute."
       : mode === "autopilot"
         ? "AUTOPILOT MODE: Work end-to-end until the Pack is built and validated. Do not ask the author to choose, confirm, or approve a next step; set choice to null and continue with the next Coverage gap. Stop only when a sign-in, rights declaration, or safety decision blocks every remaining path, and name that blocker in message."
         : undefined;

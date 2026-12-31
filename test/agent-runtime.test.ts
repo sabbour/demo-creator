@@ -377,7 +377,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.doesNotMatch(packComponents.taskInstructions, /every turn/u);
     assert.match(packComponents.taskInstructions,
       /`canvas_get_state` once at turn start[\s\S]*after a Canvas or workspace write/u);
-    assert.match(packComponents.taskInstructions, /site-agnostic building-block taxonomy/u);
+    assert.match(packComponents.taskInstructions, /building-block checklist to map the parts/u);
     assert.match(packComponents.taskInstructions, /small reusable components, not one page/u);
     assert.match(packComponents.taskInstructions, /Pack References and pinned dependencies/u);
     assert.match(packComponents.taskInstructions, /referenced Component Packs/u);
@@ -406,9 +406,9 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.match(componentInstructions, /stable icon names/u);
     assert.match(componentInstructions, /referenced Component Packs/u);
     assert.match(componentInstructions,
-      /only the page types and states shown by the brief's requested surfaces/u);
+      /Plan the page types, states, and parts the requested screens need/u);
     assert.match(componentInstructions,
-      /Do not turn unrequested surfaces into planned entries or blockers/u);
+      /Keep other\s+entries out of the plan/u);
     assert.doesNotMatch(componentInstructions, /Fluent UI|Fluent React/u);
     assert.doesNotMatch(componentInstructions, /raw capture replay|one page component per pattern/u);
 

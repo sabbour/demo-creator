@@ -701,8 +701,13 @@ test("Pack Chat keeps local component and design evidence IDs out of the next mo
     }, makeBinding(snapshot));
   assert.deepEqual(snapshot.candidate!.output.components[0]!.evidenceIds, [publicReceipt.evidenceId, localReceipt.evidenceId]);
     snapshot = harness.service["openWorkspaces"].get(harness.window)!.service.updateCoveragePlan({
-      schemaVersion: 1, pages: { "detail-overview": { status: "not-present", reason: "Not present.",
-        evidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId] } },
+      schemaVersion: 1, pages: {
+        "detail-overview": {
+          status: "not-present", reason: "Not present.",
+          evidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId],
+        },
+        "list-browse": { status: "planned", patternIds: ["overview-page"], requiredPatternIds: ["overview-page"] },
+      },
       components: [{ componentId: "overview", states: { default: { status: "blocked", reason: "Not available.",
         evidenceIds: [publicReceipt.evidenceId, localReceipt.evidenceId] } } }],
       buildingBlocks: [{ blockId: "page-header", status: "supported", componentIds: ["overview"], patternIds: [],
@@ -712,6 +717,7 @@ test("Pack Chat keeps local component and design evidence IDs out of the next mo
     const canvasState = JSON.parse(await canvas.handler!({ full: true }, {} as never) as string).state;
     assert.deepEqual(canvasState.evidence.map((item: { evidenceId: string }) => item.evidenceId), [publicReceipt.evidenceId]);
     assert.deepEqual(canvasState.coveragePlan.pages["detail-overview"].evidenceIds, [publicReceipt.evidenceId]);
+    assert.deepEqual(canvasState.coveragePlan.pages["list-browse"].requiredPatternIds, ["overview-page"]);
     assert.deepEqual(canvasState.coveragePlan.components[0].states.default.evidenceIds, [publicReceipt.evidenceId]);
     assert.deepEqual(canvasState.coveragePlan.buildingBlocks[0].evidenceIds, [publicReceipt.evidenceId]);
     assert.equal(JSON.stringify(canvasState).includes(localReceipt.evidenceId), false);
@@ -2933,9 +2939,11 @@ test("reviewing evidence clears stale component and pattern fidelity", async () 
 test("exact Pack mentions reject ambiguous conflicts and Plan pin saves", async () => {
   const hash = "c".repeat(64);
   const otherHash = "d".repeat(64);
+  let planPrompt = "";
   const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
-    async () => ({
+    async (_prompt, _modelId, _attachments, _signal, context) => ({
       message: "Plan only.",
+      ...((planPrompt = context ?? ""), {}),
       changeSet: {
         summary: "Describe a dependency replacement.",
         candidate: {
@@ -2979,6 +2987,8 @@ test("exact Pack mentions reject ambiguous conflicts and Plan pin saves", async 
   const proposed = await harness.service.sendPackChat(harness.window, {
     binding, reviewId: review.reviewId,
   });
+  assert.match(planPrompt, /screen-first plan for one representative working screen/u);
+  assert.match(planPrompt, /explicit required pattern IDs/u);
   assert.equal(proposed.changeSets.length, 1, JSON.stringify(proposed));
   await assert.rejects(harness.service.acceptPackChatChangeSet(harness.window, {
     binding,
@@ -9292,7 +9302,13 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   const planAction = canvas.find((item) => item.name === "canvas_invoke_action")!;
   const proposedPlan = {
     schemaVersion: 1,
-    pages: { "detail-overview": { status: "planned", patternIds: ["overview-a", "overview-b"] } },
+    pages: {
+      "detail-overview": {
+        status: "planned",
+        patternIds: ["overview-a", "overview-b"],
+        requiredPatternIds: ["overview-a", "overview-b"],
+      },
+    },
     components: [{ componentId: "overview", states: { default: { status: "capture", stateId: "default" } } }],
   };
   const saved = await planAction.handler!({
@@ -9301,11 +9317,19 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   }, { ...captureCall, toolName: "canvas_invoke_action" });
   assert.equal(typeof saved, "string", JSON.stringify(saved));
   assert.deepEqual(JSON.parse(saved as string).state.state.coveragePlan, proposedPlan);
+  const shortened = await planAction.handler!({
+    action: "set-coverage-plan", expectedRevision: harness.service.currentSnapshot(harness.window)!.revision,
+    input: { plan: { ...proposedPlan, pages: {
+      "detail-overview": { status: "planned", patternIds: ["overview-a", "overview-b"] },
+    } } },
+  }, { ...captureCall, toolName: "canvas_invoke_action" });
+  assert.match(JSON.stringify(shortened), /Keep these required screens in the plan: overview-a, overview-b/u);
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.coveragePlan, proposedPlan);
   const build = harness.service.workspaceTools(harness.window).find((item) => item.name === "pack_build");
   assert.ok(build?.handler);
   for (const args of [{}]) {
     const refused = await build.handler(args, { ...captureCall, toolName: "pack_build", arguments: args });
-    assert.match(JSON.stringify(refused), /0 of 1 distinct reviewed examples/u);
+    assert.match(JSON.stringify(refused), /required pattern ID.*overview-a/u);
     assert.match(JSON.stringify(refused), /"resultType":"failure"/u);
   }
   const savedEvidence: string[][] = [];

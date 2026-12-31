@@ -21,6 +21,8 @@ import {
 } from "../src/renderer/component-pack-editor/model.js";
 import { componentPackCaptureHistoryFixture, componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { componentPackCoverage } from "../src/shared/pack-component-coverage.js";
+import { packCoveragePlanSchemaV1 } from "../src/shared/pack-creator.js";
+import { packPatternsSchemaV1 } from "../src/shared/packs.js";
 import { makeTestDirectory } from "./helpers.js";
 
 test("Component Pack editor model opens Overview and exposes the ten-state grid", () => {
@@ -34,6 +36,129 @@ test("Component Pack editor model opens Overview and exposes the ten-state grid"
   assert.equal(model.values["color-brand"]?.[0]?.value, "#006CBE");
   assert.equal(model.sampleValue, true);
   assert.deepEqual(model.dependencies, []);
+});
+
+test("required page coverage is screen-first and keeps legacy thresholds", () => {
+  const snapshot = componentPackEditorFixture();
+  const patternsFile = snapshot.candidate!.output.files.find((item) =>
+    item.path === "design/patterns.json")!;
+  const patterns = packPatternsSchemaV1.parse(JSON.parse(patternsFile.content));
+  const first = patterns.patterns.find((item) => item.patternId === "storage-accounts")!;
+  snapshot.candidate!.output.components = snapshot.candidate!.output.components.filter(
+    (component) => first.componentIds.includes(component.componentId));
+  snapshot.coveragePlan!.components = snapshot.coveragePlan!.components.filter(
+    (component) => first.componentIds.includes(component.componentId));
+  const second = structuredClone(first);
+  second.patternId = "storage-accounts-detail";
+  second.name = "Storage accounts detail";
+  second.evidence = second.evidence.map((example, index) => ({
+    ...example,
+    evidenceId: `evidence-required-second-${index}`,
+  }));
+  patterns.patterns = [first, second];
+  patternsFile.content = JSON.stringify(patterns);
+  const secondEvidence = second.evidence.map((example, index) => {
+    const profile = snapshot.brief.requestedCompatibility.renderProfiles.find(
+      (item) => item.profileId === example.profileId)!;
+    const receipt = structuredClone(snapshot.selectedEvidence.find(
+      (item) => item.evidenceId === "evidence-pattern-storage-accounts-desktop")!);
+    receipt.evidenceId = example.evidenceId;
+    receipt.filePath = `evidence/${receipt.evidenceId}.png`;
+    receipt.sha256 = index === 0 ? "b".repeat(64) : "c".repeat(64);
+    receipt.renderProfile = profile;
+    receipt.captureGeometry = {
+      cssWidth: profile.width,
+      cssHeight: profile.height,
+      pixelRatio: profile.dpr,
+      crop: null,
+    };
+    assert.notEqual(receipt.provenance!.kind, "accepted-pack");
+    if (receipt.provenance!.kind !== "accepted-pack") {
+      receipt.provenance!.captureContext!.targetId = second.patternId;
+      receipt.provenance!.captureContext!.profileId = profile.profileId;
+      receipt.provenance!.captureContext!.stateId = "default";
+    }
+    return receipt;
+  });
+  snapshot.selectedEvidence.push(...secondEvidence);
+  snapshot.candidate!.output.selectedEvidenceIds.push(
+    ...secondEvidence.map((item: typeof snapshot.selectedEvidence[number]) => item.evidenceId));
+  for (const receipt of snapshot.selectedEvidence.filter((item: typeof snapshot.selectedEvidence[number]) =>
+    item.evidenceId.startsWith("evidence-pattern-storage-accounts-"))) {
+    const profile = receipt.renderProfile!;
+    receipt.captureGeometry = {
+      cssWidth: profile.width,
+      cssHeight: profile.height,
+      pixelRatio: profile.dpr,
+      crop: null,
+    };
+    receipt.sha256 = profile.profileId === "desktop" ? "a".repeat(64) : "d".repeat(64);
+    assert.notEqual(receipt.provenance!.kind, "accepted-pack");
+    if (receipt.provenance!.kind !== "accepted-pack") {
+      receipt.provenance!.captureContext!.targetId = first.patternId;
+    }
+  }
+  snapshot.coveragePlan!.pages = {
+    "list-browse": {
+      status: "planned",
+      patternIds: [first.patternId, second.patternId],
+      requiredPatternIds: [first.patternId, second.patternId],
+    },
+  };
+  const parsed = packCoveragePlanSchemaV1.parse(snapshot.coveragePlan!);
+  assert.deepEqual(parsed.pages["list-browse"], snapshot.coveragePlan!.pages["list-browse"]);
+  assert.throws(() => packCoveragePlanSchemaV1.parse({
+    ...snapshot.coveragePlan,
+    pages: {
+      "list-browse": {
+        status: "planned", patternIds: [first.patternId], requiredPatternIds: [second.patternId],
+      },
+    },
+  }), /listed in patternIds/u);
+
+  const page = () => componentPackCoverage(snapshot).pages.find(
+    (item) => item.itemId === "list-browse")!;
+  assert.deepEqual([page().count, page().target], [2, 2]);
+  const duplicate = snapshot.selectedEvidence.find(
+    (item) => item.evidenceId === secondEvidence[0]!.evidenceId)!;
+  duplicate.sha256 = snapshot.selectedEvidence.find(
+    (item) => item.evidenceId === "evidence-pattern-storage-accounts-desktop")!.sha256;
+  const alternate = secondEvidence[1]!;
+  alternate.captureGeometry!.crop = { x: 1, y: 1, width: 10, height: 10 };
+  const otherFirstReceipt = snapshot.selectedEvidence.find(
+    (item) => item.evidenceId.startsWith("evidence-pattern-storage-accounts-") &&
+      item.evidenceId !== "evidence-pattern-storage-accounts-desktop")!;
+  const otherFirstHash = otherFirstReceipt.sha256;
+  otherFirstReceipt.sha256 = duplicate.sha256;
+  assert.equal(page().count, 1);
+  assert.match(componentPackCoverage(snapshot).gaps.find((gap) =>
+    gap.missing.includes(second.patternId))?.suggestedNextAction ?? "", /Capture required pattern ID/u);
+  alternate.captureGeometry!.crop = null;
+  otherFirstReceipt.sha256 = otherFirstHash;
+  duplicate.sha256 = "b".repeat(64);
+  duplicate.captureGeometry!.crop = { x: 1, y: 1, width: 10, height: 10 };
+  assert.deepEqual([page().count, page().target], [2, 2],
+    "the second required screen still has another exact layout");
+  assert.ok(componentPackCoverage(snapshot).fidelityMissing.some((gap) =>
+    gap.includes("Storage accounts detail: link a reviewed full-viewport screenshot")),
+    "a valid example on another profile cannot waive the cropped case");
+  snapshot.coveragePlan!.components[0]!.states.invalid = { status: "capture", stateId: "requested-invalid" };
+  assert.match(componentPackCoverage(snapshot).blockers.join("\n"), /invalid/u);
+  assert.notEqual(duplicate.provenance!.kind, "accepted-pack");
+  if (duplicate.provenance!.kind !== "accepted-pack") {
+    duplicate.provenance!.captureContext!.targetId = "another-screen";
+  }
+  secondEvidence[1]!.captureGeometry!.crop = { x: 1, y: 1, width: 10, height: 10 };
+  assert.equal(page().count, 1);
+  assert.match(page().gap ?? "", /storage-accounts-detail/u);
+
+  snapshot.coveragePlan!.pages = {
+    "list-browse": {
+      status: "planned", patternIds: [first.patternId, second.patternId],
+    },
+  };
+  assert.deepEqual([page().count, page().target], [1, 1],
+    "legacy multiple IDs retain the one-example threshold");
 });
 
 test("Component Pack history keeps 37 decisions and minimum coverage distinct", () => {

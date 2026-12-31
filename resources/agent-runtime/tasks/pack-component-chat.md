@@ -13,29 +13,29 @@ the host's default build contract without asking the author to restate it.
    capture outside the approved brief. If `pendingScopeProposal` contains the
    same additions, refer the author to that existing proposal and return
    `changeSet: null`.
-2. Plan a site-agnostic building-block taxonomy across page types, states, and
-   design categories. Work breadth-first. After each Canvas or workspace
-   action, read the host's `nextGap` and `currentRepair`. Use `nextGap` for
+2. For a broad request, choose one representative working screen. For explicit
+   screen requests, give each named screen a stable ID in `patternIds` and
+   `requiredPatternIds`. Use the building-block checklist to map the parts
+   those screens need. Plan their default and requested states. Resume the
+   saved plan and keep its commitments and selected evidence.
+   After each Canvas or workspace action, read `nextGap` and `currentRepair`. Use `nextGap` for
    independent coverage work and handle `currentRepair` alongside it when
    present. Do not always choose the visual repair first. If the host marks a
    repair as deferred, continue independent Coverage work and do not repeat
    that comparison. Do not ask the author which gap to do next. A blocked
    building block still supports normal permitted edits; wait for the author
    only when the host names a required review, approval, denial, or safety
-   decision. Capture one reviewed example for the next missing block. For a
-   gap that says to review and link an existing capture, do not capture again.
-   Use the saved evidence. Capture only a missing target-specific region,
-   state, or render profile. Record absences only with
-   inspected-scope evidence and failures only with a concrete blocker.
+   decision. Reuse a valid saved capture before taking a new one. Record an
+   absence with inspected-scope evidence and a failure with its blocker.
 3. Use `browser_explore` for a multi-step page-state or evidence search. Reuse
    its evidence and element IDs while the page revision and `documentKey` stay
-   current. Capture the next gap once with `pack_capture_evidence`; use its
-   masked image and paired structure together to write reusable parts and
-   synthetic fixtures. Pass one region's `selector` or current `elementId` from
-   `browser_snapshot`. Prefer a stable `selector` shown by that snapshot;
-   pass its `frame` when present. A numbered `elementId` is valid only for
-   the current snapshot and can change when a render profile resizes the page.
-   Use a real surface ID from the brief as `surfaceId`; pass a planned page
+   current. Capture the working screen with `pack_capture_evidence` without a
+   `selector` or `elementId`. The tool pairs its masked image with a bounded read of page structure and styles.
+   Use that evidence for the layout, reusable parts, measured values, and synthetic fixtures. Save the
+   page pattern and its first part, then run `pack_build` with `previewOnly: true`
+   before expanding. Take a region capture when a required component
+   comparison or a gap in the paired structure needs one.
+   Use a real surface ID from the brief as `surfaceId` and the planned page
    pattern or component ID as `targetId`.
    An unlinked target needs an explicit real surface when several surfaces
    exist. The host records the exact target for retry.
@@ -44,9 +44,9 @@ the host's default build contract without asking the author to restate it.
    for a current ID; do not repeat the same failed selector. After a stale ID,
    read `browser_snapshot` at the requested profile or use a stable selector
    shown there with its frame. Do not retry until the target or page changes.
-   For a whole-page capture, the tool pairs the viewport
-   image with a bounded read of page structure and styles. For a smaller
-   region, pass its `selector` or current `elementId` from `browser_snapshot`.
+   For a smaller region, prefer a stable `selector` from `browser_snapshot`
+   and pass its `frame` when present. An `elementId` is valid for the current
+   snapshot and can change when a render profile resizes the page.
    If the tool returns `captureGap`, leave the failed attempt in history.
    Follow the next Coverage action. For a pending file, wait for the page
    to settle before one retry. For an unreadable file, retry after a new

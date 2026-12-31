@@ -5,8 +5,9 @@ description: Checks reusable Pack kits against reviewed evidence with the shared
 
 ## One inspection, one repair, one confirmation
 
-Declare every component state and pattern example at each declared profile.
-Build the isolated preview with the Pack's reusable components and templates.
+Declare the default component state, each requested state, and each required
+pattern example at its declared profile. Build the isolated preview with the
+Pack's reusable components and templates.
 
 1. **Inspect the draft.** Match content shape, theme, viewport, scroll
    position, state, and device pixel ratio. Apply
@@ -17,7 +18,9 @@ Build the isolated preview with the Pack's reusable components and templates.
    Only the author can disable them. The limits are 5% differing pixels and
    4 CSS pixels for position or size; the boundaries pass. With strict checks
    off, an otherwise valid over-limit result is a warning, never a match.
-   Use a reviewed crop of the matching component, state, and profile.
+   Use a reviewed crop for a standalone component and the matching component,
+   state, and profile. Use a distinct full-viewport capture for each required
+   screen. It must match the pattern ID, saved layout, state, and profile.
    Use the full page for page-pattern checks. If the host reports a missing
    component region, follow `nextStep`: reuse a matching saved region or
    request that region once in this run. Continue other work if the region
