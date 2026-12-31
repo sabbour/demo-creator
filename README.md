@@ -12,10 +12,9 @@ M1b do not include playback or later pipeline stages.
 ## Status
 
 The wider pipeline and broader chat design remain proposals. The bounded M1b
-contract is approved. Demo Creator 0.1.0 is the published GitHub source release
-for local builds. Version 0.1.1 is the latest published Windows x64 release.
-Version 0.1.2 is the next patch and targets a runnable Windows x64 ZIP.
-Hosted deployment is unreleased. See the
+contract is approved. The 0.1.0 GitHub source release is available for local
+builds. Download the [published Windows x64 app](https://github.com/sabbour/demo-creator/releases/latest)
+as a ZIP. Hosted deployment is unreleased. See the
 [M1 and M1b authoring guide](docs/how-to/author-m1-projects.md) for source
 setup and use. For the public Windows ZIP, see [Set up the Windows release](docs/how-to/setup-windows-release.md).
 
