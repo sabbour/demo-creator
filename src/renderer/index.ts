@@ -46,6 +46,7 @@ import {
   systemOneDriverIndicatorState,
 } from "./browser-canvas.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
+import { createNarrationSettingsPane } from "./narration-settings.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { permissionsSettings } from "./permissions-settings.js";
 import {
@@ -970,6 +971,10 @@ root.innerHTML = `
           <span id="settings-category-voice-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Voice input</span>
         </div>
+        <div id="settings-category-narration" class="settings-nav-item nav-item" role="button" tabindex="0">
+          <span id="settings-category-narration-icon" class="nav-icon" aria-hidden="true"></span>
+          <span class="nav-label">Narration</span>
+        </div>
         <div id="settings-category-pack-preview" class="settings-nav-item nav-item" role="button" tabindex="0">
           <span id="settings-category-pack-preview-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Pack preview</span>
@@ -1030,6 +1035,7 @@ root.innerHTML = `
               <ul id="settings-local-voice-licenses"></ul>
             </details>
           </section>
+          <section id="settings-narration-results" class="settings-results" aria-label="Narration settings" hidden></section>
           <section id="settings-pack-preview-results" class="settings-results" aria-label="Pack preview settings" hidden>
             <div id="settings-pack-preview-control"></div>
           </section>
@@ -2825,12 +2831,16 @@ const settingsDialog = mustGet<FluentDialogElement>("#settings-dialog");
 const settingsSearchInput = mustGet<HTMLInputElement>("#settings-search");
 const settingsCategory = mustGet<HTMLElement>("#settings-category-copilot");
 const settingsVoiceCategory = mustGet<HTMLElement>("#settings-category-voice");
+const settingsNarrationCategory = mustGet<HTMLElement>("#settings-category-narration");
 const settingsPackPreviewCategory = mustGet<HTMLElement>("#settings-category-pack-preview");
 const settingsProjectsHeading = mustGet<HTMLElement>("#settings-projects-heading");
 const settingsProjectList = mustGet<HTMLElement>("#settings-project-list");
 const settingsTitle = mustGet<HTMLElement>("#settings-title");
 const settingsCopilotResults = mustGet<HTMLElement>("#settings-copilot-results");
 const settingsVoiceResults = mustGet<HTMLElement>("#settings-local-voice");
+const settingsNarrationResults = mustGet<HTMLElement>("#settings-narration-results");
+const narrationPane = createNarrationSettingsPane();
+settingsNarrationResults.append(narrationPane.element);
 const settingsPackPreviewResults = mustGet<HTMLElement>("#settings-pack-preview-results");
 const settingsProjectResults = mustGet<HTMLElement>("#settings-project-results");
 const settingsProjectPath = mustGet<HTMLElement>("#settings-project-path");
@@ -2964,7 +2974,7 @@ void customModelsPane.refresh().catch((error) => setNotice(rendererErrorText(err
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
 videoToolsPane.host.hidden = true;
-type SettingsSection = "copilot" | "voice" | "pack-preview" | "video" | "permissions" | "project";
+type SettingsSection = "copilot" | "voice" | "narration" | "pack-preview" | "video" | "permissions" | "project";
 let activeSettingsSection: SettingsSection = "copilot";
 const permissionPane = permissionsSettings(window.demoCreator);
 settingsSearchNoResults.before(permissionPane.host);
@@ -16131,6 +16141,8 @@ function applySettingsSearch(): void {
     `copilot github stored sign in available models account chat diagnostics prompts instructions response schemas ${copilotSettingsSearchTerms}`.includes(query);
   const voiceMatches = !query ||
     "voice input microphone local dictation foundry nemotron offline model download speech".includes(query);
+  const narrationMatches = !query ||
+    "narration azure speech export voice resource region account".includes(query);
   const packPreviewMatches = !query ||
     "pack preview isolation sandbox isolated non-isolated session".includes(query);
   const entries = knownProjects();
@@ -16142,6 +16154,7 @@ function applySettingsSearch(): void {
   const matches: Record<SettingsSection, boolean> = {
     copilot: copilotMatches,
     voice: voiceMatches,
+    narration: narrationMatches,
     "pack-preview": packPreviewMatches,
     video: videoMatches,
     permissions: permissionsMatch,
@@ -16155,6 +16168,7 @@ function applySettingsSearch(): void {
 
   settingsCategory.hidden = !copilotMatches;
   settingsVoiceCategory.hidden = !voiceMatches;
+  settingsNarrationCategory.hidden = !narrationMatches;
   settingsPackPreviewCategory.hidden = !packPreviewMatches;
   settingsVideoCategory.hidden = !videoMatches;
   settingsPermissionsCategory.hidden = !permissionsMatch;
@@ -16164,6 +16178,8 @@ function applySettingsSearch(): void {
   settingsCategory.setAttribute("aria-current", activeSettingsSection === "copilot" ? "page" : "false");
   settingsVoiceCategory.classList.toggle("active", activeSettingsSection === "voice");
   settingsVoiceCategory.setAttribute("aria-current", activeSettingsSection === "voice" ? "page" : "false");
+  settingsNarrationCategory.classList.toggle("active", activeSettingsSection === "narration");
+  settingsNarrationCategory.setAttribute("aria-current", activeSettingsSection === "narration" ? "page" : "false");
   settingsPackPreviewCategory.classList.toggle("active", activeSettingsSection === "pack-preview");
   settingsPackPreviewCategory.setAttribute("aria-current", activeSettingsSection === "pack-preview" ? "page" : "false");
   settingsVideoCategory.classList.toggle("active", activeSettingsSection === "video");
@@ -16189,6 +16205,7 @@ function applySettingsSearch(): void {
     settingsTitle.textContent = ({
       copilot: "Copilot",
       voice: "Voice input",
+      narration: "Narration",
       "pack-preview": "Pack preview",
       video: "Video tools",
       permissions: "Permissions"
@@ -16196,6 +16213,7 @@ function applySettingsSearch(): void {
   }
   settingsCopilotResults.hidden = activeSettingsSection !== "copilot" || !copilotMatches;
   settingsVoiceResults.hidden = activeSettingsSection !== "voice" || !voiceMatches;
+  settingsNarrationResults.hidden = activeSettingsSection !== "narration" || !narrationMatches;
   settingsPackPreviewResults.hidden = activeSettingsSection !== "pack-preview" || !packPreviewMatches;
   videoToolsPane.host.hidden = activeSettingsSection !== "video" || !videoMatches;
   permissionPane.host.hidden = activeSettingsSection !== "permissions" || !permissionsMatch;
@@ -16203,6 +16221,7 @@ function applySettingsSearch(): void {
   settingsProjectEmpty.hidden = activeSettingsSection !== "project" || Boolean(settingsProjectFilePath);
   settingsSearchNoResults.hidden = Object.values(matches).some(Boolean);
   if (activeSettingsSection !== previousSection) {
+    if (previousSection === "narration") narrationPane.hide();
     refreshSettingsSection(activeSettingsSection);
   }
   renderSettingsBreadcrumb();
@@ -16229,6 +16248,7 @@ function renderSettingsBreadcrumb(): void {
   const current = ({
     copilot: "Copilot",
     voice: "Voice input",
+    narration: "Narration",
     "pack-preview": "Pack preview",
     video: "Video tools",
     permissions: "Permissions",
@@ -16244,6 +16264,7 @@ function renderSettingsBreadcrumb(): void {
 function refreshSettingsSection(section: SettingsSection): void {
   if (section === "copilot") void run(checkCopilot);
   else if (section === "voice") void refreshLocalVoiceSetupStatus();
+  else if (section === "narration") void narrationPane.refresh();
   else if (section === "video") void videoToolsPane.refresh();
   else if (section === "permissions") void permissionPane.refresh();
 }
@@ -27406,6 +27427,7 @@ mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", 
 });
 settingsCategory.addEventListener("click", () => selectSettingsSection("copilot"));
 settingsVoiceCategory.addEventListener("click", () => selectSettingsSection("voice"));
+settingsNarrationCategory.addEventListener("click", () => selectSettingsSection("narration"));
 settingsPackPreviewCategory.addEventListener("click", () => selectSettingsSection("pack-preview"));
 const selectVideoSettings = () => selectSettingsSection("video");
 settingsVideoCategory.addEventListener("click", selectVideoSettings);
@@ -27414,6 +27436,7 @@ settingsPermissionsCategory.addEventListener("click", selectPermissionSettings);
 for (const [category, select] of [
   [settingsCategory, () => selectSettingsSection("copilot")],
   [settingsVoiceCategory, () => selectSettingsSection("voice")],
+  [settingsNarrationCategory, () => selectSettingsSection("narration")],
   [settingsPackPreviewCategory, () => selectSettingsSection("pack-preview")],
   [settingsVideoCategory, selectVideoSettings],
   [settingsPermissionsCategory, selectPermissionSettings]
@@ -27466,6 +27489,7 @@ voiceInstallCancelButton.addEventListener("click", () => { void cancelLocalVoice
 mustGet<HTMLButtonElement>("#close-settings").addEventListener("click", requestCloseSettings);
 settingsDialog.addEventListener("close", () => {
   customModelsPane.dispose();
+  narrationPane.hide();
 });
 settingsDialog.addEventListener("cancel", (event) => {
   if (settingsWorkNeedsResolution()) {

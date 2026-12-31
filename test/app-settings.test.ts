@@ -131,6 +131,7 @@ test("damaged, oversized, or newer settings stay untouched and reject writes", a
       await writeFile(file, contents);
       const store = new AppSettingsStore(directory);
       assert.deepEqual(await store.getChatModelPreference(), { preference: null, storageError: appSettingsReadErrorMessage, migrationWarning: null });
+      await assert.rejects(store.getSpeechConfiguration(), new RegExp(appSettingsReadErrorMessage));
       await assert.rejects(store.setChatModelPreference({ modelId: "model", reasoningEffort: "" }));
       assert.equal(await readFile(file, "utf8"), contents);
     } finally { await rm(directory, { recursive: true, force: true }); }
@@ -249,6 +250,28 @@ test("voice settings persist the microphone, shortcut, push-to-talk, and selecte
       shortcut: { key: "Enter", ctrl: true, alt: false, shift: true, meta: false }
     }));
     assert.deepEqual(await new AppSettingsStore(directory).getVoicePreferences(), preferences);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Narration settings persist identifiers without credentials", async () => {
+  const directory = await fixture();
+  try {
+    const store = new AppSettingsStore(directory);
+    const saved = {
+      resourceId: "/subscriptions/sub/resourceGroups/group/providers/Microsoft.CognitiveServices/accounts/speech",
+      region: "westus",
+      voice: "en-US-JennyNeural",
+      account: "author@example.com",
+      tenantId: "tenant",
+      principalId: "principal",
+      subscriptionId: "sub",
+      revision: "a".repeat(64),
+    };
+    await store.setSpeechConfiguration(saved);
+    const raw = JSON.parse(await readFile(path.join(directory, "app-settings.json"), "utf8"));
+    assert.deepEqual(raw.narration, saved);
+    assert.equal("token" in raw.narration, false);
+    assert.deepEqual(await new AppSettingsStore(directory).getSpeechConfiguration(), saved);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

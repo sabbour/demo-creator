@@ -133,6 +133,38 @@ describe playback, Pack Builder, live capture, or publishing.
    or run enrichment. Select **Open link** separately to open the saved link in
    your browser.
 
+## Set up an Azure Narration voice
+
+Use **Settings > Narration** to choose a voice for exported demos. **Voice
+input** controls local dictation and has separate settings.
+
+1. Install the Azure command-line interface (CLI). In PowerShell, run
+   `az login`, then use `az account set --subscription <subscription-id>` to
+   select the subscription that contains your existing Speech or Foundry
+   resource. Replace `<subscription-id>` with the subscription ID. The account
+   needs permission to read the resource and synthesize speech in Azure public
+   cloud.
+
+2. Open **Settings > Narration**. Enter the full Azure resource ID, the
+   resource's region, and a voice short name available in that region.
+
+3. Read the fixed sample and cost notice, then select **Test voice**. The app
+   sends the sample to Azure Speech. The request can incur charges.
+
+4. Check the tested account, tenant, and subscription beside the controls.
+   Select **Play sample** to listen, then select **Save**. The app saves the
+   tested identifiers in `app-settings.json`; the Azure credential stays in
+   the main process. A failed test or save keeps the previous saved selection.
+
+5. After restarting the app, select **Test voice** again before using Narration.
+   A successful test of the unchanged saved selection makes the voice ready
+   immediately. After changing the selection, test it and select **Save**.
+   If you switch Azure accounts, test the voice with the selected account again.
+
+For sign-in, access, resource, region, voice, or timing errors, follow the
+message beside the controls and select **Test voice** to retry. Each test
+requires a new action.
+
 ## Plan an edition
 
 1. Select **Add edition** beside **Editions**. Enter the edition name and

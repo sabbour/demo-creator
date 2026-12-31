@@ -55,6 +55,14 @@ import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
 import { createBrowserAgentApi } from "./browser-agent.js";
 import { voiceIpcChannels, voicePreferencesSchema } from "../shared/voice.js";
+import {
+  cancelSpeechTestRequestSchema,
+  narrationChannels,
+  saveSpeechRequestSchema,
+  speechSettingsStateSchema,
+  speechTestResultSchema,
+  testSpeechRequestSchema,
+} from "../shared/narration.js";
 import { welcomeChatChannels } from "../shared/welcome-chat.js";
 import { packCreatorIpcChannels as packChannels } from "../shared/pack-creator-ipc.js";
 import { packChatToolStatusSchemaV1 } from "../shared/pack-chat-tool-status.js";
@@ -370,6 +378,18 @@ const api: DesktopApi = {
   ),
   setVoicePreferences: (preferences) => ipcRenderer.invoke(
     appSettingsChannels.setVoicePreferences, voicePreferencesSchema.parse(preferences)
+  ),
+  getNarrationSettings: async () => speechSettingsStateSchema.parse(
+    await ipcRenderer.invoke(narrationChannels.get)
+  ),
+  testNarration: async (request) => speechTestResultSchema.parse(
+    await ipcRenderer.invoke(narrationChannels.test, testSpeechRequestSchema.parse(request))
+  ),
+  cancelNarrationTest: (requestId) => ipcRenderer.invoke(
+    narrationChannels.cancelTest, cancelSpeechTestRequestSchema.parse({ requestId })
+  ),
+  saveNarration: async (testRevision) => speechSettingsStateSchema.parse(
+    await ipcRenderer.invoke(narrationChannels.save, saveSpeechRequestSchema.parse({ testRevision }))
   ),
   openMicrophonePreferences: () => ipcRenderer.invoke(voiceIpcChannels.openMicrophonePreferences),
   packWorkspace: {
