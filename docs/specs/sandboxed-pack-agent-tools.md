@@ -99,6 +99,11 @@ adapters and the host's WebView2 control for Windows SSO.
   requested, or enabling **Tool permissions → Allow all** in chat) without
   automatically approving the site. Denial stops work on that site and leaves
   the draft intact.
+- **Restart after a stop.** After the host finishes stopping the browser, a
+  new request can use `browser_open_tab` to start another session. The host
+  checks the current Pack's saved decisions and asks for approval before it
+  opens an undecided site. Calls from the stopped request stay blocked. A
+  pending card from that request cannot authorize the new session.
 - **Navigation.** The saved approval covers opening the site and discovering
   icons or components. Native browser open applies the Pack redirect rules
   at each step of navigation, before handing over an active agent target.

@@ -25,7 +25,7 @@ import type {
   AgentCursorEvent,
 } from "../shared/agent-cursor.js";
 import { packIconAcquisitionTimeoutMs, packLimitsIconCollectionV2 } from "../shared/packs.js";
-import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
+import { isAllowedPublicReferenceUrl, type ReferenceBrowserStateV3 } from "../shared/reference-browser.js";
 import type {
   PackIntakeBrowserOwnerBinding,
   PackWorkspaceBrowserOwnerBinding,
@@ -80,17 +80,36 @@ const requireFromMain = createRequire(__filename);
 export type { BrowserAgentTarget } from "./browser-session.js";
 export type { BrowserOwnerToken } from "./browser-owner-adapters.js";
 
+export async function handleBrowserControlChange(
+  control: BrowserAgentControl,
+  state: Pick<ReferenceBrowserStateV3, "kind" | "browserId" | "controlState">,
+  abort: (cause: import("../shared/agent-stop-reasons.js").AgentStopCause) => Promise<void>,
+): Promise<void> {
+  if (state.kind !== "stopped" && state.controlState !== "taking-over") return;
+  const shared = control.state();
+  if (!control.isAttachingTarget(state.browserId) &&
+      (!shared.sharing || shared.browserId !== state.browserId)) return;
+  // The agent switches to another tab when it closes one of its own tabs.
+  if (state.kind === "stopped" && control.isClosingTarget(state.browserId)) return;
+  await stopBrowserAfterAbort(
+    control,
+    abort,
+    state.kind === "stopped" ? "browser-closed" : "browser-taken-over",
+    state.kind === "stopped" ? "The browser closed." : "The author took control.",
+  );
+}
+
 export async function stopBrowserAfterAbort(
   control: Pick<BrowserAgentControl, "revokeAuthority" | "stop">,
   abort: (cause: import("../shared/agent-stop-reasons.js").AgentStopCause) => Promise<void>,
   cause: import("../shared/agent-stop-reasons.js").AgentStopCause,
   reason: string,
 ): Promise<void> {
-  control.revokeAuthority(reason);
+  const release = control.revokeAuthority(reason);
   try {
     await abort(cause);
   } finally {
-    await control.stop(reason);
+    await control.stop(reason).finally(release);
   }
 }
 
@@ -902,7 +921,11 @@ export class BrowserAgentControl {
   }>>();
   private readonly lastObservedUrlByPage = new WeakMap<Page, string>();
   private readonly packApprovalStore: PackSiteApprovalStore | null;
-  private readonly pendingOriginApprovals = new Map<string, Promise<BrowserOriginApprovalResult>>();
+  private readonly pendingOriginApprovals = new Map<string, {
+    request: AbortSignal | undefined;
+    signal: AbortSignal | undefined;
+    promise: Promise<BrowserOriginApprovalResult>;
+  }>();
   private readonly navigationReads = new Map<string, Promise<void>>();
   private action: NonNullable<BrowserAgentState["action"]> | null = null;
   private actionSequence = 0;
@@ -911,6 +934,8 @@ export class BrowserAgentControl {
   private readonly visibleBrowserActions = new Set<number>();
   private liveActivity: (DirectorBrowserActivity & { address: string; generation: number }) | null = null;
   private browserAuthority = new AbortController();
+  private readonly revokedRequests = new WeakSet<AbortSignal>();
+  private pendingRevocations = 0;
   private stopping: Promise<void> | null = null;
   private activeToolInvocationSignal: AbortSignal | undefined;
   private extractionStep: string | null = null;
@@ -1129,7 +1154,7 @@ export class BrowserAgentControl {
   }
 
   private async stopCurrent(reason: string | null): Promise<void> {
-    this.revokeAuthority(reason ?? "Browser authority stopped.");
+    this.abortAuthority(reason ?? "Browser authority stopped.");
     const scope = packScopeKeyForBrowserOwner(this.options.getOwnerToken?.() ?? null);
     if (scope) await packCaptureCoordinator.stop(scope);
     if (this.browser || this.connections.size) {
@@ -1142,7 +1167,16 @@ export class BrowserAgentControl {
     await this.disconnect(reason);
   }
 
-  revokeAuthority(reason: string): void {
+  revokeAuthority(reason: string): () => void {
+    // A request abort can itself trigger stop before takeover cleanup finishes.
+    this.pendingRevocations++;
+    this.abortAuthority(reason);
+    return () => { this.pendingRevocations--; };
+  }
+
+  private abortAuthority(reason: string): void {
+    const request = this.options.getRequestSignal?.();
+    if (request) this.revokedRequests.add(request);
     this.browserAuthority.abort(new Error(reason));
     this.generation++;
     this.activeActions.clear();
@@ -1436,9 +1470,10 @@ export class BrowserAgentControl {
     isCurrent: () => boolean = () => true,
   ): Promise<BrowserAgentState> {
     const id = target.browserId;
+    const generation = this.generation;
     this.attachingTargets.set(id, (this.attachingTargets.get(id) ?? 0) + 1);
     try {
-      return await this.attachTargetNow(target, agentOpened, isCurrent);
+      return await this.attachTargetNow(target, agentOpened, () => generation === this.generation && isCurrent());
     } finally {
       const remaining = (this.attachingTargets.get(id) ?? 1) - 1;
       if (remaining > 0) this.attachingTargets.set(id, remaining);
@@ -1457,11 +1492,11 @@ export class BrowserAgentControl {
       await this.waitForTargetNavigationToSettle(target.browserId);
       let connectionError: unknown;
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (!isCurrent()) break;
         try {
           browser = await (this.options.connect ?? connectOverCdp)(
             `http://127.0.0.1:${target.port}`,
           );
-          this.connections.set(target.browserId, browser);
           break;
         } catch (error) {
           connectionError = error;
@@ -1478,22 +1513,26 @@ export class BrowserAgentControl {
         }
       }
     }
+    if (browser && isCurrent()) {
+      const pages = browser.contexts().flatMap((context) => context.pages()).filter((page) => !page.isClosed());
+      const page = pages.find((candidate) => this.tabIds.get(candidate) === this.activeTabId) ?? pages[0];
+      if (page && safeOrigin(page.url())) await this.keepPageActive(page);
+    }
     if (!isCurrent()) {
-      if (!this.logicalTabs.size) {
-        this.connections.delete(target.browserId);
-        await this.closeConnection(browser!, "The attached tab request is no longer current.");
+      if (browser && this.connections.get(target.browserId) !== browser) {
+        await this.closeConnection(browser, "The attached tab request is no longer current.");
       }
       await target.cancel?.();
       throw new Error("The browser request was stopped.");
     }
     if (!browser) throw new Error("The browser connection failed.");
+    this.connections.set(target.browserId, browser);
     this.browser = browser;
     this.browserId = target.browserId;
     void this.observeCdpTargets(browser, target.browserId);
     this.observeConnection(browser, target.browserId, false);
     this.error = null;
     const current = this.currentPage(this.generation, target.browserId);
-    await this.keepPageActive(current.page);
     const existing = [...this.logicalTabs].find(([id, tab]) =>
       tab.browserId === target.browserId &&
       this.tabId(current.page) === id)?.[0];
@@ -1511,6 +1550,7 @@ export class BrowserAgentControl {
     this.viewports.set(target.browserId,
       this.viewports.get(target.browserId) ?? browserViewportPresets[0]);
     await this.options.onViewportChanged?.(target.browserId);
+    if (!isCurrent()) throw new Error("The browser request was stopped.");
     this.emit();
     return this.state();
   }
@@ -7452,12 +7492,13 @@ export class BrowserAgentControl {
       type: "string",
       description: "Optional tab ID from browser_list_tabs. Omit it for the active tab."
     };
-    let requestBrowserGeneration: number | null = this.browser ? this.generation : null;
+    const requestBrowserGeneration = this.generation;
     const requestSignal = this.options.getRequestSignal?.();
     const assertRequestCurrent = () => {
-      if (requestSignal?.aborted) {
-        throw new Error("The browser request was stopped.");
+      if (requestSignal !== this.options.getRequestSignal?.()) {
+        throw new Error("The browser action was cancelled.");
       }
+      throwIfAborted(requestSignal, "The browser request was stopped.");
     };
     const tabPages = () => {
       const currentBrowserId = this.browserId;
@@ -7470,8 +7511,7 @@ export class BrowserAgentControl {
         throw new Error("The browser workspace owner changed. Review the request again.");
       }
       assertRequestCurrent();
-      if (requestBrowserGeneration !== null &&
-          requestBrowserGeneration !== this.generation) {
+      if (requestBrowserGeneration !== this.generation) {
         throw new Error("The browser request is stale. Review it again.");
       }
     } : undefined;
@@ -7555,21 +7595,39 @@ export class BrowserAgentControl {
       this.unboundTool("browser_open_tab",
         "Open one HTTP or HTTPS target in a new author-visible tab bound to this Pack workspace.",
         { url: { type: "string", description: "An http or https address." } },
-        async (args) => {
+        async (args, invocation) => {
           const address = requireWebAddress(args.url);
           if (!isAllowedPublicReferenceUrl(address)) {
             throw new Error("Use a public HTTP or HTTPS website address.");
-          }
-          assertOwner();
-          const neededOrigin = this.unapprovedOriginFor(address, expectedOwner);
-          if (neededOrigin) {
-            await this.requireOriginApproval(neededOrigin, expectedOwner!);
-            assertOwner();
           }
           if (!expectedOwner) {
             throw new Error(this.browser
               ? "Open the workspace before creating another tab."
               : "Open or create a workspace before opening a browser target.");
+          }
+          assertOwner();
+          throwIfAborted(invocation?.signal, "The browser request was stopped.");
+          if (this.pendingRevocations || this.stopping ||
+              (requestSignal && this.revokedRequests.has(requestSignal))) {
+            throw new Error("The browser request was stopped.");
+          }
+          if (this.browserAuthority.signal.aborted) {
+            if (!requestSignal || this.browser) throw new Error("The browser request was stopped.");
+            this.browserAuthority = new AbortController();
+          }
+          const signal = mergeAbortSignals(requestSignal, invocation?.signal, this.browserAuthority.signal)!;
+          const assertOpen = () => {
+            assertOwner();
+            throwIfAborted(signal, "The browser request was stopped.");
+          };
+          const isCurrent = () => !signal.aborted &&
+            requestSignal === this.options.getRequestSignal?.() &&
+            requestBrowserGeneration === this.generation &&
+            sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null);
+          const neededOrigin = this.unapprovedOriginFor(address, expectedOwner);
+          if (neededOrigin) {
+            await this.requireOriginApproval(neededOrigin, expectedOwner, signal);
+            assertOpen();
           }
           if (!this.options.openTarget) {
             throw new Error(this.browser
@@ -7589,37 +7647,26 @@ export class BrowserAgentControl {
             throw new Error(`The workspace browser already has ${maxAgentBrowserTabs} open tabs.${openTabsHint()}` +
               " To open a new tab, first close an agent-opened tab with browser_close_tab.");
           }
-          if (!wasSharing) {
-            requestBrowserGeneration = this.generation;
-          }
-          const openingGeneration = this.generation;
-          assertRequestCurrent();
-          const checkOpenedOrigin = this.openedOriginCheck(expectedOwner, address);
+          const checkOrigin = this.openedOriginCheck(expectedOwner, address, signal);
+          const checkOpenedOrigin = async (landedUrl: string) => {
+            assertOpen();
+            await checkOrigin(landedUrl);
+            assertOpen();
+          };
           let openedTarget: BrowserAgentTarget;
           try {
             openedTarget = await this.options.openTarget(
               address,
               expectedOwner,
-              () => {
-                if (requestSignal?.aborted) return false;
-                return openingGeneration === this.generation &&
-                  sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null);
-              },
+              isCurrent,
               checkOpenedOrigin,
             );
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             throw new Error(`${message}${openTabsHint()}`);
           }
-          if (requestSignal?.aborted) {
-            await openedTarget.cancel?.().catch(() => undefined);
-            if (!openedTarget.reused) {
-              await this.options.closeTarget?.(openedTarget.browserId, expectedOwner).catch(() => undefined);
-            }
-            throw new Error("The browser request was stopped.");
-          }
           try {
-            assertOwner();
+            assertOpen();
           } catch (error) {
             await openedTarget.cancel?.().catch(() => undefined);
             if (!openedTarget.reused) {
@@ -7630,18 +7677,26 @@ export class BrowserAgentControl {
           const previousBrowser = this.browser;
           const previousBrowserId = this.browserId;
           const previousActiveTabId = this.activeTabId;
-          await this.attachTarget(
-            openedTarget,
-            !openedTarget.reused,
-            () => !requestSignal?.aborted,
-          );
           let loadedAddress: string;
           try {
-            assertRequestCurrent();
-            requestBrowserGeneration = this.generation;
+            await this.attachTarget(openedTarget, !openedTarget.reused, isCurrent);
+            assertOpen();
             loadedAddress = this.logicalTabs.get(this.activeTabId!)!.address;
             await checkOpenedOrigin(loadedAddress);
+            if (this.browser && this.browserId) {
+              try {
+                const current = this.currentPage(this.generation, this.browserId, this.activeTabId!);
+                this.observePageSubresources(current.page, expectedOwner);
+                await this.updateLiveActivity(current.page, expectedOwner, { captureThumbnail: true, isCurrent });
+              } catch {
+                // Live activity is optional while the page loads.
+              }
+            }
+            assertOpen();
           } catch (error) {
+            if (requestBrowserGeneration !== this.generation || this.browserId !== openedTarget.browserId) {
+              throw error;
+            }
             await this.cleanupUnapprovedTarget({
               openedTarget,
               owner: expectedOwner,
@@ -7651,25 +7706,6 @@ export class BrowserAgentControl {
               previousActiveTabId,
             });
             throw error;
-          }
-          if (this.browser && this.browserId) {
-            try {
-              this.observePageSubresources(
-                this.currentPage(this.generation, this.browserId).page,
-                expectedOwner,
-              );
-            } catch {
-              // Ignore if page is not ready.
-            }
-          }
-          assertOwner();
-          if (this.activeTabId) {
-            try {
-              const current = this.currentPage(this.generation, this.browserId!, this.activeTabId);
-              await this.updateLiveActivity(current.page, expectedOwner, { captureThumbnail: true });
-            } catch {
-              // Live activity thumbnail is best-effort.
-            }
           }
           return JSON.stringify({
             tabId: this.activeTabId,
@@ -8757,20 +8793,16 @@ export class BrowserAgentControl {
       skipPermission: true,
       handler: async (rawArgs, invocation) => {
         const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
-        const requestSignal = mergeAbortSignals(invocation?.signal, this.browserAuthority.signal);
         try {
           try {
             const args = this.validateArguments(rawArgs, properties, requiredKeys);
             assertOwner();
             const actionId = this.setAgentAction(name);
-            const previousToolSignal = this.activeToolInvocationSignal;
-            this.activeToolInvocationSignal = requestSignal;
             try {
               const result = await run(args, invocation);
               assertOwner();
               return result;
             } finally {
-              this.activeToolInvocationSignal = previousToolSignal;
               this.clearAgentAction(actionId);
             }
           } catch (error) {
@@ -10025,7 +10057,7 @@ export class BrowserAgentControl {
   private async updateLiveActivity(
     page: Page,
     expectedOwner: BrowserOwnerToken | null,
-    options?: { captureThumbnail?: boolean },
+    options?: { captureThumbnail?: boolean; isCurrent?: () => boolean },
   ): Promise<void> {
     if (!expectedOwner || !this.browser || !this.browserId) {
       this.clearLiveActivity();
@@ -10052,6 +10084,7 @@ export class BrowserAgentControl {
     }
     const tabId = this.tabIds.get(page) ?? this.tabId(page);
     const rawTitle = await readPageTitle(page, this.options.getRequestSignal?.());
+    if (options?.isCurrent && !options.isCurrent()) return;
     const redactedTitle = redactAccessibilitySnapshot({ tree: "", title: rawTitle }).title.trim();
     const safeLabel = redactedTitle && !/\[redacted/iu.test(redactedTitle)
       ? redactedTitle.slice(0, 120)
@@ -10086,6 +10119,7 @@ export class BrowserAgentControl {
         caret: "hide",
         timeout: 3_000,
       });
+      if (options.isCurrent && !options.isCurrent()) return;
       if (this.generation !== generation || this.browserId !== browserId) return;
       const currentOwner = this.options.getOwnerToken?.() ?? null;
       if (!sameBrowserOwner(expectedOwner, currentOwner)) return;
@@ -10287,6 +10321,7 @@ export class BrowserAgentControl {
   private openedOriginCheck(
     owner: BrowserOwnerToken | null,
     requestedUrl: string,
+    signal?: AbortSignal,
   ): (landedUrl: string) => Promise<void> {
     return async (landedUrl: string) => {
       if (!isAllowedPublicReferenceUrl(landedUrl)) {
@@ -10299,7 +10334,7 @@ export class BrowserAgentControl {
         this.approveOrigin(landedUrl, owner);
         return;
       }
-      await this.ensureOriginApproved(landedUrl, owner);
+      await this.ensureOriginApproved(landedUrl, owner, signal);
     };
   }
 
@@ -10773,8 +10808,9 @@ export class BrowserAgentControl {
   private async requireOriginApproval(
     origin: string,
     expectedOwner: BrowserOwnerToken,
+    signal?: AbortSignal,
   ): Promise<void> {
-    const outcome = await this.requestAndRememberOriginApproval(origin, expectedOwner);
+    const outcome = await this.requestAndRememberOriginApproval(origin, expectedOwner, signal);
     if (!outcome.approved) {
       throw originApprovalError(origin, outcome.reason);
     }
@@ -10783,16 +10819,18 @@ export class BrowserAgentControl {
   private async ensureOriginApproved(
     urlOrOrigin: string,
     expectedOwner: BrowserOwnerToken | null,
+    signal?: AbortSignal,
   ): Promise<void> {
     const origin = this.unapprovedOriginFor(urlOrOrigin, expectedOwner);
     if (origin && expectedOwner) {
-      await this.requireOriginApproval(origin, expectedOwner);
+      await this.requireOriginApproval(origin, expectedOwner, signal);
     }
   }
 
   private async requestAndRememberOriginApproval(
     origin: string,
     owner: BrowserOwnerToken,
+    toolSignal = this.activeToolInvocationSignal,
   ): Promise<BrowserOriginApprovalResult> {
     const initialScopeKey = this.sessionKey(owner);
     const packScope = this.packScopeKeyForOwner(owner);
@@ -10810,13 +10848,8 @@ export class BrowserAgentControl {
       return reportOutcome({ approved: false, reason: "previously-denied" });
     }
     const key = `${initialScopeKey}\0${origin}`;
-    const existing = this.pendingOriginApprovals.get(key);
-    if (existing) return existing;
     const requestSignal = this.options.getRequestSignal?.();
-    const toolSignal = this.activeToolInvocationSignal;
-    const effectiveSignal = requestSignal && toolSignal
-      ? AbortSignal.any([requestSignal, toolSignal])
-      : requestSignal ?? toolSignal;
+    const effectiveSignal = mergeAbortSignals(requestSignal, toolSignal);
     const isSignalAborted = () => Boolean(effectiveSignal?.aborted);
     const isOwnerChanged = () => Boolean(
       this.options.getOwnerToken &&
@@ -10847,13 +10880,17 @@ export class BrowserAgentControl {
         await this.persistPackDenial(resolvedScope, origin).catch(() => undefined);
       }
     };
+    if (isSignalAborted()) {
+      return reportOutcome({ approved: false, reason: "request-ended" });
+    }
+    if (isOwnerChanged()) {
+      return reportOutcome({ approved: false, reason: "owner-changed" });
+    }
+    const existing = this.pendingOriginApprovals.get(key);
+    if (existing && existing.request === requestSignal && !existing.signal?.aborted) {
+      return existing.promise;
+    }
     const promise = (async (): Promise<BrowserOriginApprovalResult> => {
-      if (isSignalAborted()) {
-        return reportOutcome({ approved: false, reason: "request-ended" });
-      }
-      if (isOwnerChanged()) {
-        return reportOutcome({ approved: false, reason: "owner-changed" });
-      }
       let approvalTimer: ReturnType<typeof setTimeout> | undefined;
       let timedOut = false;
       try {
@@ -10871,8 +10908,12 @@ export class BrowserAgentControl {
         const raw = timeoutMs > 0 && Number.isFinite(timeoutMs)
           ? await Promise.race([
               approvalPromise,
-              new Promise<never>((_resolve, reject) => {
+              new Promise<BrowserOriginApprovalResult>((resolve, reject) => {
                 approvalTimer = setTimeout(() => {
+                  if (isSignalAborted() || this.pendingOriginApprovals.get(key)?.promise !== promise) {
+                    resolve({ approved: false, reason: "request-ended" });
+                    return;
+                  }
                   timedOut = true;
                   this.options.cancelPendingOriginApprovals?.(packScopeKey);
                   const sanitizedOrigin = safeOrigin(origin) ?? origin;
@@ -10945,11 +10986,11 @@ export class BrowserAgentControl {
         if (approvalTimer) clearTimeout(approvalTimer);
       }
     })();
-    this.pendingOriginApprovals.set(key, promise);
+    this.pendingOriginApprovals.set(key, { request: requestSignal, signal: effectiveSignal, promise });
     try {
       return await promise;
     } finally {
-      this.pendingOriginApprovals.delete(key);
+      if (this.pendingOriginApprovals.get(key)?.promise === promise) this.pendingOriginApprovals.delete(key);
     }
   }
 }
