@@ -50,6 +50,11 @@ import {
   packDesignValuesSchemaV1,
 } from "../shared/pack-component-coverage.js";
 import {
+  packComponentFullyMaskedEvidenceV1,
+  packFullyMaskedComparisonReasonV1,
+  packFullyMaskedComparisonRecoveryV1,
+} from "../shared/pack-usability.js";
+import {
   packChatChangeSetRequestSchemaV1,
   packChatCanvasEditRequestSchemaV1,
   packChatPrepareRequestSchemaV1,
@@ -1263,6 +1268,7 @@ export function advanceFidelityRepair(
   turn: string | null,
   matched: boolean,
   warning = false,
+  recoveryNextStep?: string,
 ): { entry: FidelityRepairEntry; note: FidelityRepairNote } {
   const entry = previous
     ? { ...previous }
@@ -1295,9 +1301,9 @@ export function advanceFidelityRepair(
       attemptsLeft,
       nextStep: matched
         ? "None."
-        : attemptsLeft > 0
+        : recoveryNextStep ?? (attemptsLeft > 0
           ? "Fix the code with the differences above, run pack_build with previewOnly, and compare again."
-          : "Leave this case for now and continue with the next page.",
+          : "Leave this case for now and continue with the next page."),
     },
   };
 }
@@ -1356,6 +1362,9 @@ function componentPackModelGap(snapshot: PackWorkspaceSnapshotV1, gap: string): 
     const component = snapshot.candidate?.output.components.find((item) => item.componentId === result.componentId);
     const label = `${component?.name ?? result.componentId}: (${result.profileId}, ${result.stateId})`;
     if (!gap.startsWith(`${label} `)) continue;
+    if (packComponentFullyMaskedEvidenceV1(result)) {
+      return `${label} ${packFullyMaskedComparisonReasonV1}`;
+    }
     const diagnostic = componentFidelitySafeDiagnostic(result);
     return `${label} ${diagnostic ? componentFidelityReason(result, null, diagnostic.hotspots) :
       result.status === "differences-found" ? "The text check found differences." :
@@ -1375,6 +1384,9 @@ function componentPackModelGap(snapshot: PackWorkspaceSnapshotV1, gap: string): 
     }
     const label = `${pattern?.name ?? result.patternId}: (${result.profileId}, ${result.stateId})`;
     if (!gap.startsWith(`${label} `)) continue;
+    if (result.reason === packFullyMaskedComparisonReasonV1) {
+      return `${label} ${packFullyMaskedComparisonReasonV1}`;
+    }
     return `${label} ${result.status === "differences-found" ? "The page or form differs from the reviewed screenshot." :
       "Run a current comparison for this page."}`;
   }
@@ -6101,6 +6113,7 @@ export class PackCreatorWorkspaceService {
       if (result.status !== "differences-found" && result.status !== "evidence-missing") continue;
       if (result.inputKey !== componentFidelityInputKey(snapshot, result)) continue;
       const diagnostic = componentFidelitySafeDiagnostic(result);
+      const fullyMasked = packComponentFullyMaskedEvidenceV1(result);
       unchanged.push({
         componentId: result.componentId,
         evidenceId: result.evidenceId,
@@ -6108,6 +6121,10 @@ export class PackCreatorWorkspaceService {
         stateId: result.stateId,
         status: result.status,
         ...(diagnostic ?? {}),
+        ...(fullyMasked ? {
+          reason: packFullyMaskedComparisonReasonV1,
+          nextStep: packFullyMaskedComparisonRecoveryV1,
+        } : {}),
       });
     }
     for (const result of snapshot.patternFidelity ?? []) {
@@ -6121,6 +6138,10 @@ export class PackCreatorWorkspaceService {
         status: result.status,
         threshold: result.threshold,
         differingPixelRatio: result.differingPixelRatio,
+        ...(result.reason === packFullyMaskedComparisonReasonV1 ? {
+          reason: packFullyMaskedComparisonReasonV1,
+          nextStep: packFullyMaskedComparisonRecoveryV1,
+        } : {}),
       });
     }
     summary.unchangedTotal = unchanged.length;
@@ -6136,7 +6157,8 @@ export class PackCreatorWorkspaceService {
       if (signal?.aborted || summary.compared >= limit) break;
       try {
         const result = await this.compareComponentScreenshots(window, item);
-        if (result.nextStep) {
+        const fullyMasked = packComponentFullyMaskedEvidenceV1(result);
+        if (result.nextStep && !fullyMasked) {
           summary.withoutEvidence++;
           if (summary.missingComponents.length < 12) {
             summary.missingComponents.push({ ...item, status: "evidence-missing", nextStep: result.nextStep });
@@ -6157,6 +6179,7 @@ export class PackCreatorWorkspaceService {
           hotspots: result.hotspots?.slice(0, 3) ?? [],
           textDifferences: result.textDifferences?.slice(0, 5) ?? [],
           attemptsLeft: result.repair?.attemptsLeft ?? null,
+          ...(fullyMasked ? { nextStep: packFullyMaskedComparisonRecoveryV1 } : {}),
         });
       } catch (error) {
         note(`${item.componentId} ${item.profileId} ${item.stateId}`, error);
@@ -6170,11 +6193,14 @@ export class PackCreatorWorkspaceService {
         if (result.status === "matched") summary.matched++;
         else summary.differences.push({
           ...item, status: result.status, differingPixelRatio: result.differingPixelRatio,
-          reason: result.structureDifferences.slice(0, 4)
-            .map((item) => `${item.field}: expected ${item.expected}; found ${item.actual}`).join(" | ").slice(0, 900) || null,
+          reason: result.reason ?? (result.structureDifferences.slice(0, 4)
+            .map((item) => `${item.field}: expected ${item.expected}; found ${item.actual}`).join(" | ")
+            .slice(0, 900) || null
+          ),
           unmaskedShare: result.unmaskedShare,
           hotspots: result.hotspots.slice(0, 3),
           attemptsLeft: result.repair.attemptsLeft,
+          ...(result.nextStep ? { nextStep: result.nextStep } : {}),
         });
       } catch (error) {
         note(`${item.patternId} ${item.profileId} ${item.stateId}`, error);
@@ -6260,6 +6286,9 @@ export class PackCreatorWorkspaceService {
           status === "matched",
           comparison.differingPixelRatio,
           status === "warning",
+          packComponentFullyMaskedEvidenceV1(comparison)
+            ? packFullyMaskedComparisonRecoveryV1
+            : undefined,
         ),
       };
     }));
@@ -6274,6 +6303,8 @@ export class PackCreatorWorkspaceService {
     unmaskedShare: number | null;
     structureDifferences: ReturnType<typeof comparePatternStructure>["differences"];
     hotspots: NonNullable<ComponentScreenshotComparison["hotspots"]>;
+    reason?: string;
+    nextStep?: string;
     repair: FidelityRepairNote;
   }> {
     return this.runPackComparisonInOrder(window, () => this.withActivePackToolWrite(window, async () => {
@@ -6403,12 +6434,19 @@ export class PackCreatorWorkspaceService {
         unmaskedShare: pixels.unmaskedShare ?? null,
         structureDifferences: structure.differences,
         hotspots: pixels.hotspots ?? [],
+        ...(packComponentFullyMaskedEvidenceV1(pixels) ? {
+          reason: packFullyMaskedComparisonReasonV1,
+          nextStep: packFullyMaskedComparisonRecoveryV1,
+        } : {}),
         repair: this.noteFidelityOutcome(
           window,
           `pattern ${args.patternId} ${args.profileId} ${args.stateId} ${args.evidenceId}`,
           savedStatus === "matched",
           pixels.differingPixelRatio,
           savedStatus === "warning",
+          packComponentFullyMaskedEvidenceV1(pixels)
+            ? packFullyMaskedComparisonRecoveryV1
+            : undefined,
         ),
       };
     }));
@@ -6424,6 +6462,7 @@ export class PackCreatorWorkspaceService {
     matched: boolean,
     differingPixelRatio: number | null,
     warning = false,
+    recoveryNextStep?: string,
   ): FidelityRepairNote {
     const turn = this.activePackChatRequests.get(window)?.review.reviewId ?? null;
     let cases = this.fidelityRepairs.get(window);
@@ -6431,7 +6470,9 @@ export class PackCreatorWorkspaceService {
       cases = new Map();
       this.fidelityRepairs.set(window, cases);
     }
-    const { entry, note } = advanceFidelityRepair(cases.get(key), turn, matched, warning);
+    const { entry, note } = advanceFidelityRepair(
+      cases.get(key), turn, matched, warning, recoveryNextStep,
+    );
     cases.set(key, entry);
     this.options.recordLifecycle?.("fidelity-result", {
       case: key,

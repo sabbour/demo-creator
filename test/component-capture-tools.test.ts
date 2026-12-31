@@ -21,6 +21,10 @@ import {
   withTextCheck,
 } from "../src/main/component-capture-tools.js";
 import { previewStructureScript } from "../src/main/pack-preview-renderer-host.js";
+import {
+  packFullyMaskedComparisonReasonV1,
+  packFullyMaskedComparisonRecoveryV1,
+} from "../src/shared/pack-usability.js";
 
 test("paired component capture links open-state structure to its image operation and redacts private values", async () => {
   const browser = await chromium.launch({ headless: true });
@@ -883,7 +887,11 @@ test("leaves captured text boxes out of the pixel count without a band and keeps
     textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }],
   });
   assert.equal(masked.status, "evidence-missing");
+  assert.equal(masked.gap, packFullyMaskedComparisonReasonV1);
+  assert.equal(masked.nextStep, packFullyMaskedComparisonRecoveryV1);
   assert.equal(withTextCheck(masked, { differences: [], complete: true }).status, "evidence-missing");
+  assert.equal(withTextCheck(masked, { differences: [], complete: true }).nextStep,
+    packFullyMaskedComparisonRecoveryV1);
   const partlyMasked = compareComponentPngs(source, glyphs, {
     masks: [{ x: 0, y: 0, width: 4, height: 4 }], maskBandPixels: 0,
     textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }],

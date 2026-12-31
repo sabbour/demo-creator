@@ -21,7 +21,12 @@ import {
   type CaptureScope,
 } from "./capture-frames.js";
 import { currentCaptureSignal, trackCaptureDrain, throwIfCaptureStopped } from "./pack-capture-coordinator.js";
-import { packFidelityPolicyDefaultsV1, packFidelityPolicyVersionV1 } from "../shared/pack-usability.js";
+import {
+  packFidelityPolicyDefaultsV1,
+  packFidelityPolicyVersionV1,
+  packFullyMaskedComparisonReasonV1,
+  packFullyMaskedComparisonRecoveryV1,
+} from "../shared/pack-usability.js";
 import { sanitizeSiteBuildId } from "../shared/packs.js";
 import { CaptureTargetFailures } from "./capture-target-failures.js";
 
@@ -385,6 +390,8 @@ export interface ComponentCaptureToolOptions {
     status: "matched" | "warning" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: PatternStructureComparison["differences"];
+    reason?: string | null;
+    nextStep?: string;
   }>;
   /** Decides whether a frame on another origin is readable. Without it, only same-origin frames are read. */
   isFrameAllowed?: CaptureFrameOriginCheck;
@@ -684,6 +691,8 @@ export interface SavedEvidenceComponentCaptureToolDefinition extends ComponentCa
     status: "matched" | "warning" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: PatternStructureComparison["differences"];
+    reason?: string | null;
+    nextStep?: string;
   }>;
 }
 
@@ -2991,7 +3000,8 @@ export function compareComponentPngs(
       comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
       maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: 0, maskBandPixels: bandPixels,
       dimensionDelta: { width: 0, height: 0 },
-      gap: "Masks cover the whole capture, so no pixels were compared.",
+      gap: packFullyMaskedComparisonReasonV1,
+      nextStep: packFullyMaskedComparisonRecoveryV1,
       overlayPng: null,
     };
   }
