@@ -299,7 +299,8 @@ const api: DesktopApi = {
   sendPackLibraryChat: (request) => ipcRenderer.invoke(packChannels.libraryChatSend, request),
   stopPackLibraryChat: (request) => ipcRenderer.invoke(packChannels.libraryChatStop, request),
   onPackIntakeChanged: (listener) => {
-    const handler = (_event: Electron.IpcRendererEvent, state: PackIntakeStateV1) => listener(state);
+    const handler = (_event: Electron.IpcRendererEvent, state: PackIntakeStateV1, rolledBackWorkspaceId?: string) =>
+      listener(state, rolledBackWorkspaceId);
     ipcRenderer.on(packChannels.intakeChanged, handler);
     return () => ipcRenderer.removeListener(packChannels.intakeChanged, handler);
   },

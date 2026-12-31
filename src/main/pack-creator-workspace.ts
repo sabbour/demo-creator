@@ -1613,7 +1613,7 @@ export interface PackCreatorWorkspaceOptions {
     toolCallId: string,
     executionContext: ChatToolExecutionContext,
   ): void;
-  onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
+  onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1, rolledBackWorkspaceId?: string): void;
   isDirectorPackBusy?(workspaceId: string): boolean;
   forgetPackSiteApprovals?(scopeKey: string): Promise<void>;
   countPackProjectUses?(packId: string): number;
@@ -2980,12 +2980,16 @@ export class PackCreatorWorkspaceService {
     this.persistedPackIntakeRevisions.delete(window);
   }
 
-  private setPackIntake(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void {
+  private setPackIntake(
+    window: ReferenceBrowserWindow,
+    state: PackIntakeStateV1,
+    rolledBackWorkspaceId?: string,
+  ): void {
     this.packIntakes.set(window, state);
     if (!this.options.browserOwners.getBinding(window)) {
       this.options.browserOwners.bindIntake(window, state.intakeId, state.revision);
     }
-    this.options.onIntakeSnapshot?.(window, structuredClone(state));
+    this.options.onIntakeSnapshot?.(window, structuredClone(state), rolledBackWorkspaceId);
   }
 
   private packIntakeReadyForWorkspace(state: PackIntakeStateV1): boolean {
@@ -3676,12 +3680,12 @@ export class PackCreatorWorkspaceService {
         return [new Error(`The Pack intake owner could not be restored: ${copilotErrorMessage(error)}`)];
       }
     }
-    this.setPackIntake(window, structuredClone(state));
     const restoredOwner = this.options.browserOwners.getBrowserBinding(window);
     if (!restoredOwner || !("intakeId" in restoredOwner) ||
         restoredOwner.ownerRequestId !== sourceOwner.ownerRequestId) {
       return [new Error("The Pack intake owner could not be restored. The current owner was preserved.")];
     }
+    this.setPackIntake(window, structuredClone(state), workspaceKind === "icons" ? workspaceId : undefined);
     return [];
   }
 

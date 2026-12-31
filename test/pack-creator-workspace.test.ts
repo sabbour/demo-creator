@@ -484,7 +484,6 @@ test("accepted Pack listing adds trusted manifest metadata without loading a pac
       }],
     },
   );
-
   const listed = await harness.service.listAcceptedPacks();
   assert.deepEqual(listed, [{
     ...record,
@@ -12816,6 +12815,10 @@ async function inventoryDownloadHarness(
     acquireError?: string;
     cleanupDeleteError?: string;
     cleanupCloseError?: string;
+    cleanupDeleteGate?: {
+      started: ReturnType<typeof deferred<void>>;
+      release: ReturnType<typeof deferred<void>>;
+    };
     cleanupScope?: {
       started: ReturnType<typeof deferred<void>>;
       release: ReturnType<typeof deferred<void>>;
@@ -12831,6 +12834,14 @@ async function inventoryDownloadHarness(
   if (options.cleanupDeleteError) {
     store.delete = async () => {
       throw new Error(options.cleanupDeleteError);
+    };
+  }
+  if (options.cleanupDeleteGate) {
+    const deleteWorkspace = store.delete.bind(store);
+    store.delete = async (workspaceId) => {
+      options.cleanupDeleteGate!.started.resolve();
+      await options.cleanupDeleteGate!.release.promise;
+      return deleteWorkspace(workspaceId);
     };
   }
   const library = new PackLibraryStore(directory.path);
@@ -12989,6 +13000,7 @@ test("a setup turn that already discovered an inventory keeps running after set-
 });
 
 test("a failed queued intake download restores intake Chat and removes its incomplete workspace", async (t) => {
+  const rollbackEvents: Array<{ intakeId: string; workspaceId: string }> = [];
   const { harness, iconService, send } = await inventoryDownloadHarness(t, {
     inventoryForKey: () => true,
     acquireError: "The icon source failed.",
@@ -13002,8 +13014,15 @@ test("a failed queued intake download restores intake Chat and removes its incom
       };
     },
   });
+  const originalOnIntake = harness.service["options"].onIntakeSnapshot;
+  harness.service["options"].onIntakeSnapshot = (window, state, workspaceId) => {
+    if (workspaceId) rollbackEvents.push({ intakeId: state.intakeId, workspaceId });
+    originalOnIntake?.(window, state, workspaceId);
+  };
   const intake = await send;
   assert.equal(intake.kind, "icons");
+  assert.deepEqual(rollbackEvents, [{ intakeId: intake.intakeId, workspaceId: rollbackEvents[0]?.workspaceId }]);
+  assert.ok(rollbackEvents[0]?.workspaceId.startsWith("icon-workspace-"));
   assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intake.intakeId);
   assert.equal(
     iconService.currentSnapshot(harness.window),
@@ -13219,11 +13238,13 @@ test("a failed icon close keeps the saved incomplete workspace", async (t) => {
 
 test("a failed component close occurs before deletion", async () => {
   const stored = new Map<string, PackStoredWorkspaceV1>();
+  const rollbackEvents: Array<string | undefined> = [];
   const harness = createHarness(
     async (workspaceId) => stored.get(workspaceId) ?? null,
     true,
   );
   const intake = harness.service.startPackIntake(harness.window, "intake-component-cleanup");
+  harness.service["options"].onIntakeSnapshot = (_window, _state, workspaceId) => rollbackEvents.push(workspaceId);
   const sourceOwner = harness.browserOwners.getBrowserBinding(harness.window)!;
   if (sourceOwner.kind !== "pack-intake") throw new Error("Expected intake owner.");
   const snapshot = harness.service.create(harness.window, makeBrief());
@@ -13237,6 +13258,7 @@ test("a failed component close occurs before deletion", async () => {
     deleted = true;
     return true;
   };
+  const close = harness.service.close.bind(harness.service);
   harness.service.close = () => false;
   const failures = await harness.service["rollbackCreatedIntakeWorkspace"](
     harness.window,
@@ -13250,6 +13272,10 @@ test("a failed component close occurs before deletion", async () => {
   assert.match(failures.map((item) => item.message).join(" "), /could not be closed/u);
   assert.equal(stored.get(snapshot.workspaceId)?.snapshot.workspaceId, snapshot.workspaceId);
   assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, snapshot.workspaceId);
+  harness.service.close = close;
+  assert.deepEqual(await harness.service["rollbackCreatedIntakeWorkspace"](
+    harness.window, intake, sourceOwner, "components", snapshot.workspaceId), []);
+  assert.deepEqual(rollbackEvents, [undefined]);
   harness.destroy();
 });
 
@@ -13290,6 +13316,31 @@ test("a newer Pack owner survives a queued intake cleanup in flight", async (t) 
     harness.service.currentPackIntake(harness.window)?.messages.at(-1)?.text ?? "",
     /owner changed during scope restoration/u,
   );
+});
+
+test("an owner changed after intake restoration is preserved and does not publish an icon rollback", async (t) => {
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const { harness, send } = await inventoryDownloadHarness(t, {
+    inventoryForKey: () => true,
+    acquireError: "The icon source failed.",
+    cleanupDeleteGate: { started, release },
+    setupAgent: async (h) => {
+      await setScope(h);
+      await downloadIcons(h, "b".repeat(64));
+      return { message: "Downloading the gallery icons.", scope: { ...inventoryScope, surfaces: null }, a2uiMessages: [] };
+    },
+  });
+  const rollbackEvents: Array<string | undefined> = [];
+  harness.service["options"].onIntakeSnapshot = (_window, _state, workspaceId) => {
+    if (workspaceId) rollbackEvents.push(workspaceId);
+  };
+  await started.promise;
+  const newer = harness.browserOwners.bind(harness.window, "workspace-newer-owner", 0, realpathSync("."));
+  release.resolve();
+  await send;
+  assert.equal(harness.browserOwners.getBinding(harness.window), newer);
+  assert.deepEqual(rollbackEvents, []);
 });
 
 test("pack_download_icons in the Pack stage after a scope handoff downloads instead of queueing", async (t) => {

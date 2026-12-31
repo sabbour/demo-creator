@@ -1312,9 +1312,9 @@ packWorkspaces = new PackCreatorWorkspaceService({
     copilot.reportPackToolStatus(requestId, toolCallId, message),
   onToolExecutionContext: (requestId, toolCallId, executionContext) =>
     copilot.reportPackToolExecutionContext(requestId, toolCallId, executionContext),
-  onIntakeSnapshot: (window, state) => {
+  onIntakeSnapshot: (window, state, rolledBackWorkspaceId) => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-      window.webContents.send(packCreatorIpcChannels.intakeChanged, state);
+      window.webContents.send(packCreatorIpcChannels.intakeChanged, state, rolledBackWorkspaceId);
     }
   },
   adoptBrowserIntake: (window, input) => {
