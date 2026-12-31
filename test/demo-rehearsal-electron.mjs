@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
@@ -148,7 +148,7 @@ try {
   if (process.env.DEMO_VIDEO_PACKAGED_PROOF) {
     const output = process.env.DEMO_VIDEO_PACKAGED_PROOF;
     await mkdir(path.dirname(output), { recursive: true });
-    await rm(output, { force: true });
+    await assert.rejects(lstat(output), { code: "ENOENT" });
     const alias = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "Microsoft", "WinGet", "Links", "ffmpeg.exe");
     const executable = process.env.DEMO_VIDEO_FFMPEG ?? await realpath(alias);
     await page.evaluate(async (file) => {
@@ -159,18 +159,30 @@ try {
       dialog.showSaveDialog = async () => ({ canceled: false, filePath: destination });
     }, output);
     await page.locator("#demo-export-video").click();
+    const captions = page.getByRole("checkbox", { name: "Include captions" });
+    assert.equal(await captions.isChecked(), false);
+    await captions.check();
+    assert.equal(await captions.isChecked(), true);
     await page.locator(".demo-video-panel").getByRole("button", { name: "Save MP4" }).click();
     await page.waitForFunction(() => document.querySelector(".demo-video-status")?.textContent?.startsWith("Saved:"), undefined, { timeout: 120_000 });
     const probe = spawnSync(path.join(path.dirname(executable), "ffprobe.exe"), ["-v", "error", "-show_streams", "-show_format", "-of", "json", output], { encoding: "utf8" });
     assert.equal(probe.status, 0, probe.stderr);
     const metadata = JSON.parse(probe.stdout);
-    assert.equal(metadata.streams.length, 1);
-    assert.equal(metadata.streams[0].codec_name, "h264");
-    assert.equal(metadata.streams[0].width, 1280);
-    assert.equal(metadata.streams[0].height, 720);
-    assert.ok(Number(metadata.streams[0].nb_frames) > 30);
+    const video = metadata.streams.find((stream) => stream.codec_type === "video");
+    assert.equal(video.codec_name, "h264");
+    assert.equal(video.width, 1280);
+    assert.equal(video.height, 720);
+    assert.ok(Number(video.nb_frames) > 30);
+    assert.equal(metadata.streams.filter((stream) => stream.codec_type === "subtitle").length, 1);
+    assert.equal(metadata.streams.find((stream) => stream.codec_type === "subtitle").codec_name, "mov_text");
+    assert.equal(metadata.streams.filter((stream) => stream.codec_type === "audio").length, 0);
     const decoded = spawnSync(executable, ["-v", "error", "-xerror", "-i", output, "-f", "null", "-"]);
     assert.equal(decoded.status, 0, decoded.stderr.toString());
+    await page.locator(".demo-video-panel").getByRole("button", { name: "Close" }).click();
+    await page.locator("#demo-export-video").click();
+    assert.equal(await captions.isChecked(), false);
+    await page.locator(".demo-video-panel").getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await page.locator(".demo-video-panel").count(), 0);
     console.log(`Packaged MP4 proof: ${output}`);
   }
   await page.locator("#demo-rehearse").click();

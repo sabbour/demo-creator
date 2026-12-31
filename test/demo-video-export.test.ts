@@ -3,7 +3,7 @@ import { mock, test } from "node:test";
 import type { Edition } from "../src/shared/model.js";
 import type { DemoManifest } from "../src/shared/demo-actions.js";
 import type { DemoVideoJob } from "../src/shared/demo-video-export.js";
-import { demoVideoAutoChoice } from "../src/shared/demo-video-export.js";
+import { demoVideoAutoChoice, demoVideoStartSchema } from "../src/shared/demo-video-export.js";
 import { beginDemoVideo, captureVideoFrames, validateVideoChoices, videoChoices, videoPreflight } from "../src/renderer/demo-video-export.js";
 import type { DemoVideoApi } from "../src/shared/demo-video-export.js";
 
@@ -20,6 +20,7 @@ const fileSystem = {
 moduleMock.module("node:fs/promises", {
   exports: {
     link: async () => {},
+    open: async () => { throw new Error("Unexpected file read during preflight."); },
     lstat: (path: string) => fileSystem.lstat(path),
     rm: async () => {},
     writeFile: async () => {},
@@ -59,14 +60,15 @@ const job = (mode: "silent" | "narration" = "silent"): DemoVideoJob => ({ jobId:
     { text: "Type", startMs: 800, endMs: 1100 }, { text: "open", startMs: 3200, endMs: 3500 },
   ] }] } : {}) });
 
-function stage(duration = 3) {
+function stage(duration: number | number[] = 3) {
   let frame = 0; let finish = 0; let active = false;
   const calls: string[] = [];
   return { calls, ready: Promise.resolve({ activeScreenId: "home", settled: true, visualState: "home",
     controls: [{ target: "name", kind: "type" as const, available: true }, { target: "open", kind: "click" as const, available: true }] }),
     async clock(index: number) { frame = index; }, close() {},
     async dispatch(action: import("../src/shared/prototype-stage.js").PrototypeStageDispatchV1) {
-      calls.push(action.interactionId); active = true; finish = frame + duration;
+      const length = typeof duration === "number" ? duration : duration[calls.length]!;
+      calls.push(action.interactionId); active = true; finish = frame + length;
       while (frame < finish) await new Promise((resolve) => setImmediate(resolve));
       active = false; return { activeScreenId: "home", settled: true, visualState: "home" };
     } };
@@ -101,6 +103,17 @@ test("video preflight checks ordered unique controls and exact observed actions"
   }
 });
 
+test("video start accepts only an omitted or boolean caption choice in both modes", () => {
+  for (const mode of ["silent", "narration"]) {
+    const request = { reservationId: "pending", editionId: "demo", version: "version", mode };
+    assert.deepEqual(demoVideoStartSchema.parse(request), request);
+    for (const captions of [true, false]) assert.deepEqual(demoVideoStartSchema.parse({ ...request, captions }), { ...request, captions });
+    for (const captions of ["true", "false", 0, 1, null, {}, []]) {
+      assert.equal(demoVideoStartSchema.safeParse({ ...request, captions }).success, false);
+    }
+  }
+});
+
 test("silent timing shows the initial and settled frames and dispatches all actions once", async () => {
   const host = stage();
   const frames: number[] = [];
@@ -111,6 +124,29 @@ test("silent timing shows the initial and settled frames and dispatches all acti
   assert.equal(result.frames, 96);
   assert.deepEqual(result.actions.map((item) => item.start), [30, 63]);
   assert.deepEqual(frames, Array.from({ length: 96 }, (_, index) => index));
+});
+
+test("caption cue marks follow varied silent actions and exclude the opening sample", async () => {
+  const multi = structuredClone(edition);
+  multi.story.cues = [
+    { ...multi.story.cues[0]!, id: "first", actions: [multi.story.cues[0]!.actions[0]!] },
+    { ...multi.story.cues[0]!, id: "second", actions: [multi.story.cues[0]!.actions[1]!] },
+  ];
+  const current = job();
+  current.cues = multi.story.cues.map((cue) => ({ cueId: cue.id, narration: cue.narration,
+    actions: cue.actions.map((action) => ({ id: action.id, summary: action.summary })) }));
+  const host = stage([17, 16]);
+  const marks: [string, number][] = [];
+  const result = await captureVideoFrames({ edition: multi, manifest, job: current, choices: [], stage: host,
+    capture: async (frame) => { await host.clock(frame); await new Promise((resolve) => setImmediate(resolve)); },
+    cue: async (id, frame) => { marks.push([id, frame]); },
+    progress: () => {}, signal: new AbortController().signal });
+  assert.deepEqual(marks, [["first", 30], ["second", 77]]);
+  assert.deepEqual(result.actions, [
+    { cueId: "first", actionId: "name", start: 30, end: 47 },
+    { cueId: "second", actionId: "open", start: 77, end: 93 },
+  ]);
+  assert.equal(result.frames, 123);
 });
 
 test("narration starts actions at measured word frames and moves later actions with their words", async () => {

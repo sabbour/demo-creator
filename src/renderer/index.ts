@@ -25520,6 +25520,8 @@ async function openDemoVideo(edition: Edition): Promise<void> {
   for (const [value, label] of [["silent", "Silent"], ["narration", "Story narration"]]) {
     const option = document.createElement("option"); option.value = value!; option.textContent = label!; mode.append(option);
   }
+  const captions = fluentCheckbox("Include captions");
+  const captionsInput = captions.querySelector<HTMLInputElement>("input")!;
   const status = textElement("p", "Silent exports do not use Azure Speech.", "demo-video-status");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
   const choices = document.createElement("div"); choices.className = "demo-video-choices";
@@ -25547,7 +25549,7 @@ async function openDemoVideo(edition: Edition): Promise<void> {
   generate.hidden = true;
   const encode = button("Export", () => void run(), { className: "button button-primary" }); encode.hidden = true;
   actions.append(begin, generate, encode, cancel);
-  panel.append(heading, mode, status, choices, actions);
+  panel.append(heading, mode, captions, status, choices, actions);
   section.append(panel);
   panelObserver = new MutationObserver(() => { if (!panel.isConnected) close(); });
   panelObserver.observe(section.parentElement ?? document.body, { childList: true, subtree: true });
@@ -25555,7 +25557,10 @@ async function openDemoVideo(edition: Edition): Promise<void> {
     if (job) { close(); return; }
     status.textContent = mode.value === "silent" ? "Silent exports do not use Azure Speech." : "Narration uses Azure Speech. Configure it in Settings > Narration.";
   });
-  function setBusy(value: boolean): void { running = value; begin.disabled = value; generate.disabled = value; encode.disabled = value; mode.disabled = value; }
+  function setBusy(value: boolean): void {
+    running = value; begin.disabled = value; generate.disabled = value; encode.disabled = value;
+    mode.disabled = value; captionsInput.disabled = value || Boolean(job);
+  }
   function renderChoices(): void {
     choices.replaceChildren();
     selected = videoChoices(job!, clips);
@@ -25589,7 +25594,7 @@ async function openDemoVideo(edition: Edition): Promise<void> {
     setBusy(true);
     try {
       const next = await beginDemoVideo(window.demoCreator, {
-        editionId: edition.id, version, mode: mode.value as "silent" | "narration",
+        editionId: edition.id, version, mode: mode.value as "silent" | "narration", captions: captionsInput.checked,
       }, controller.signal);
       if (disposed || !next) { if (!disposed) close(); return; }
       job = next;
