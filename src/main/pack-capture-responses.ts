@@ -12,22 +12,24 @@ type Navigation = {
   resources: Map<string, Set<string>>; gaps: Set<string>; pendingResources: Set<Request>;
   pending: Set<Promise<void>>;
 };
-type PageObservation = { navigation: Navigation | null; revision: number; monitoring: boolean; ready: Promise<boolean> };
+type PageObservation = { navigation: Navigation | null; revision: number; monitoring: boolean; ready: Promise<boolean>;
+  allowed: (url: string, main: boolean, documentUrl: string) => boolean };
 const captureResponseTimeoutMs = 5_000;
 const withoutFragment = (value: string) => value.split("#", 1)[0]!;
 
 export class PackCaptureResponses {
   private readonly pages = new WeakMap<Page, PageObservation>();
 
-  observe(page: Page): Promise<boolean> {
+  observe(page: Page, allowed: PageObservation["allowed"] = () => true): Promise<boolean> {
     const existing = this.pages.get(page);
-    if (existing) return existing.ready;
+    if (existing) { existing.allowed = allowed; return existing.ready; }
     if (typeof page.on !== "function" || typeof page.context !== "function" ||
         typeof page.context()?.newCDPSession !== "function") return Promise.resolve(false);
     const state: PageObservation = {
       navigation: null,
       revision: 0,
       monitoring: false,
+      allowed,
       ready: this.observeDocumentCommits(page, () => state),
     };
     const requests = new WeakMap<Request, Navigation>();
@@ -82,6 +84,17 @@ export class PackCaptureResponses {
       const url = sanitizedCaptureUrl(request.url());
       const navigation = requests.get(request);
       if (!url || !navigation) return;
+      try {
+        if (!state.allowed(request.url(), main, navigation.url)) {
+          navigation.pendingResources.delete(request);
+          if (!main) navigation.gaps.add(url);
+          return;
+        }
+      } catch {
+        navigation.pendingResources.delete(request);
+        if (!main) navigation.gaps.add(url);
+        return;
+      }
       if (main && (navigation.url !== withoutFragment(request.url()) ||
           navigation.requestUrl !== request.url())) return;
       const read = async () => {
@@ -120,6 +133,16 @@ export class PackCaptureResponses {
 
   ready(page: Page): Promise<boolean> | undefined {
     return this.pages.get(page)?.ready;
+  }
+
+  needsInitialNavigation(page: Page): boolean {
+    const state = this.pages.get(page);
+    return Boolean(state?.monitoring && !state.navigation);
+  }
+
+  recoveryFailed(page: Page, address: string): void {
+    const state = this.pages.get(page);
+    if (state?.navigation && !state.navigation.committed && page.url() === address) state.navigation = null;
   }
 
   private async observeDocumentCommits(page: Page, observation: () => PageObservation): Promise<boolean> {

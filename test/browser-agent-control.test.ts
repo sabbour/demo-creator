@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import http from "node:http";
@@ -179,6 +179,138 @@ test("Pack response binding reports unavailable observation and stale owner or t
   owner = { ...owner, generation: 2 };
   assert.deepEqual(await bound?.("group-owner", page.address),
     { tuple: null, reason: "owner-or-tab-changed" });
+  await control.stop();
+});
+
+test("Pack sharing recovers the saved root once before a same-document route and binds the real response", async (t) => {
+  const html = "<!doctype html><title>Catalog</title><script src='/app.js'></script><main id='target'>Catalog</main>";
+  const script = "window.catalog = true;";
+  let loads = 0;
+  const server = http.createServer((request, response) => {
+    if (request.url === "/app.js") { response.setHeader("content-type", "application/javascript"); response.end(script); }
+    else { loads++; response.setHeader("content-type", "text/html"); response.end(html); }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(`${origin}/`);
+  const owner = { kind: "pack" as const, id: "capture-recovery", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    isCaptureReferenceUrl: async (url) => url === `${origin}/`,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  t.after(() => control.stop());
+  await control.share(browserId, true);
+  assert.equal(loads, 2);
+  await page.evaluate(() => { history.pushState({}, "", "#catalog"); });
+  const read = control.bindCaptureResponseIdentity(browserId);
+  assert.ok(read);
+  const observed = await read("group-route", page.url());
+  assert.equal(observed.reason, null);
+  assert.equal(observed.tuple?.documentHash, createHash("sha256").update(html).digest("hex"));
+  assert.equal(observed.tuple?.resources[0]?.hash, createHash("sha256").update(script).digest("hex"));
+  const paired = await control.capturePairedComponentStructure({ selector: "#target" }, async () => "image");
+  assert.equal(paired.capture, "image");
+  assert.equal(paired.structure.status, "paired");
+  await control.preparePackCaptureNavigation();
+  assert.equal(loads, 2);
+});
+
+test("Pack recovery blocks unsafe URLs, forms, dirty edits, Plan, and retries after a failed safe navigation", async (t) => {
+  const server = http.createServer((request, response) => {
+    response.setHeader("content-type", "text/html");
+    if (request.url === "/form") response.end("<form><input></form>");
+    else if (request.url === "/dirty") response.end("<input id='field'>");
+    else if (request.url === "/callback") response.end("<main>Callback</main>");
+    else response.end("<main>Safe</main>");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  for (const [route, mode] of [["/form", false], ["/dirty", false], ["/callback", false],
+    ["/signout", false], ["/sign-out", false], ["/", true]] as const) {
+    const page = await browser.newPage();
+    await page.goto(`${origin}${route}`);
+    if (route === "/dirty") {
+      await page.locator("#field").fill("changed");
+      await page.locator("#field").evaluate((field) => field.blur());
+    }
+    let navigations = 0;
+    const goto = page.goto.bind(page);
+    page.goto = async (...args) => { navigations++; return goto(...args); };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => ({ kind: "pack", id: "capture-recovery", generation: 1 }),
+      isCaptureReferenceUrl: async (url) => url === `${origin}${route}`,
+      isPlanMode: () => mode,
+      onStateChanged: () => {},
+      connect: async () => makeBrowser([page]).browser,
+    });
+    await control.share(browserId, true);
+    await control.preparePackCaptureNavigation();
+    assert.equal(navigations, 0, route);
+    await control.stop();
+    await page.close();
+  }
+  const page = await browser.newPage();
+  await page.goto(`${origin}/`);
+  let attempts = 0;
+  const goto = page.goto.bind(page);
+  page.goto = async (...args) => { attempts++; if (attempts === 1) throw new Error("fixture navigation failed"); return goto(...args); };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => ({ kind: "pack", id: "capture-recovery", generation: 1 }),
+    isCaptureReferenceUrl: async (url) => url === `${origin}/`,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  await control.preparePackCaptureNavigation();
+  assert.equal(attempts, 1);
+  const read = control.bindCaptureResponseIdentity(browserId);
+  assert.equal((await read?.("group-failed", page.url()))?.reason, "page-already-loaded");
+  await control.stop();
+});
+
+test("overlapping Pack recovery calls share one guarded navigation", async (t) => {
+  let loads = 0;
+  const server = http.createServer((_request, response) => { loads++; response.end("<main>Safe</main>"); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(origin);
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => ({ kind: "pack", id: "capture-recovery", generation: 1 }),
+    isCaptureReferenceUrl: async () => { started.resolve(); await release.promise; return true; },
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  const share = control.share(browserId, true);
+  await started.promise;
+  const capture = control.preparePackCaptureNavigation();
+  release.resolve();
+  await Promise.all([share, capture]);
+  assert.equal(loads, 2);
   await control.stop();
 });
 

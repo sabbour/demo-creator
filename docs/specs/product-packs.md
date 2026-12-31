@@ -926,9 +926,13 @@ including a history restore without a new response, does not inherit the
 previous document's observation. Keep the observation across route changes
 within the same document, but report a gap if the route changes during capture.
 If a page loaded before observation and has no site build ID, show the missing
-build evidence at capture time. Ask the author to keep sharing on and open
-the target from another page using the address bar. Do not reload the page
-automatically.
+build evidence at capture time. Before selecting a target or interaction,
+Demo Creator can repeat the exact current, approved Pack reference once when
+the page is stable and replay is known to be safe. It uses guarded navigation,
+not a blind reload. It does not repeat auth callbacks, forms, edited input,
+one-time links, or interaction state. It does not navigate in Plan mode or
+after Stop, or broaden site approval. If recovery is unsafe or fails, keep
+the capture and concrete gap without asking the author to navigate.
 
 Keep the reason for missing capture identity distinct from a missing document
 or resource body. Main reports safe, stable reasons for unavailable observation,
@@ -956,11 +960,11 @@ observation or treat an earlier observation as a new page load.
 When a capture has no site build ID, show the saved reason and a concrete
 next action in the Pack Canvas, even when Chat did not repeat the tool
 result. Use the same reason and recovery wording in the tool and Canvas.
-For an unavailable observer or a page loaded before observation, keep
-sharing on and open the target from another page using the address bar. For
-a route change, capture again after the page is stable. For an owner or tab
-change, capture the current tab again. For a missing document body, keep
-sharing on and open the target from another page using the address bar.
+For an unavailable observer, keep sharing on and capture after a new page
+load. For a page loaded before observation, preserve the gap when safe
+recovery is unavailable. For a route change, capture again after the page
+is stable. For an owner or tab change, capture the current tab again. For
+a missing document body, capture again after a new page load.
 For a missing script or stylesheet body, resolve the page load error before
 capturing again. If the target changes during a paired capture, return the
 diagnostic as a failure and do not attach new evidence. Keep a real save
@@ -972,6 +976,11 @@ Keep the result valid JSON under the agent's readable size limit. If it must
 omit structure, keep the evidence ID, review state, gap, and next action and
 mark the omitted data. The agent must report the concrete gap and its next
 action rather than repeat a capture that has not changed the condition.
+When a structure read is truncated, return up to four safe child selectors
+for the missing required parts. Preserve those selectors and the next action
+through output compaction. A valid paired capture remains complete when only
+the tool output is shortened; its saved structure and styles stay available.
+The agent captures a child separately only for a missing required part.
 The normal agent loop guard must preserve that JSON and recovery fields.
 The real agent handler must record the same safe reason that manual capture
 review records. Reopening a draft must preserve the reason, not just its

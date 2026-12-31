@@ -1175,6 +1175,8 @@ packWorkspaces = new PackCreatorWorkspaceService({
     getBrowserAgentControl(window as BrowserWindow).captureElementBox(selector, elementId, frame),
   captureTargetState: (window, target) =>
     getBrowserAgentControl(window as BrowserWindow).captureTargetState(target),
+  prepareCaptureNavigation: (window) =>
+    getBrowserAgentControl(window as BrowserWindow).preparePackCaptureNavigation(),
   capturePairedComponentStructure: (window, target, operation, readTimeoutMs) =>
     getBrowserAgentControl(window as BrowserWindow).capturePairedComponentStructure(target, operation, readTimeoutMs),
   readSiteBuildId: (window) => getBrowserAgentControl(window as BrowserWindow).readSiteBuildId(),
@@ -2224,8 +2226,9 @@ function createWindow(): void {
     onPackTabNavigated: (ownerId, tabId) => {
       void packDownloadSources.onTabNavigated(ownerId, tabId).catch(() => undefined);
     },
-    openTarget: (address, expectedOwner, isCurrent, onNavigationOrigin) =>
-      browserSession.openTarget(address, expectedOwner, isCurrent, onNavigationOrigin),
+    openTarget: (address, expectedOwner, isCurrent, onNavigationOrigin, observeTarget) =>
+      browserSession.openTarget(address, expectedOwner, isCurrent, onNavigationOrigin, observeTarget),
+    isCaptureReferenceUrl: (url) => packWorkspaces.isCaptureReferenceUrl(window as ReferenceBrowserWindow, url),
     switchTarget: (browserId, expectedOwner) =>
       browserSession.switchTarget(browserId, expectedOwner),
     closeTarget: (browserId, expectedOwner) =>

@@ -23,6 +23,7 @@ test("Pack capture loop warnings stay valid JSON and retain the concrete gap and
   const capture = fakeTool("pack_capture_evidence", () => JSON.stringify({
     evidenceId: `evidence-${++call}`, captureId: `capture-${call}`, captureReason: "page-already-loaded",
     captureGap: "Open the target again.", review: "auto-masked", nextStep: "Open the target again.",
+    captureTargets: [{ selector: "body > section:nth-of-type(1)" }],
     structure: "x".repeat(17_700),
   }));
   const [guarded] = guardAgentToolLoops([capture]);
@@ -33,9 +34,10 @@ test("Pack capture loop warnings stay valid JSON and retain the concrete gap and
       assert.match((raw as { textResultForLlm: string }).textResultForLlm, /repeated 5 times/u);
       continue;
     }
-    const value = JSON.parse(String(raw)) as { captureGap: string; nextStep: string; loopGuard?: string; omittedFields?: string[] };
+    const value = JSON.parse(String(raw)) as { captureGap: string; nextStep: string; loopGuard?: string; omittedFields?: string[]; captureTargets?: unknown[] };
     assert.equal(value.captureGap, "Open the target again.");
     assert.equal(value.nextStep, "Open the target again.");
+    assert.deepEqual(value.captureTargets, [{ selector: "body > section:nth-of-type(1)" }]);
     assert.ok(Buffer.byteLength(String(raw)) <= 18_000);
     if (index >= 2) {
       assert.match(value.loopGuard!, /Loop guard/u);

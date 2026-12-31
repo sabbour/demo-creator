@@ -34,15 +34,15 @@ export const packCaptureIdentityMessage = "Capture evidence changed. Validate ca
 
 const captureReasonMessages: Record<PackCaptureResponseReason, string> = {
   "observation-unavailable":
-    "Capture response observation is unavailable. Keep sharing on, open the target from another page using the address bar, then capture again.",
+    "Capture response observation is unavailable. Keep sharing on; capture again after a new page load.",
   "page-already-loaded":
-    "The page was already loaded before capture response observation. Keep sharing on, open the target from another page using the address bar, then capture again.",
+    "The page was already loaded before capture response observation. Demo Creator could not safely repeat that navigation; the capture is kept without build evidence.",
   "route-changed":
     "The page route changed during capture. Capture again after the page is stable.",
   "owner-or-tab-changed":
     "The browser owner or tab changed during capture. Capture the current tab again.",
   "document-body-missing":
-    "Build evidence is missing. The committed document response body was not captured. Keep sharing on, open the target from another page using the address bar, then capture again.",
+    "Build evidence is missing. The committed document response body was not captured. Capture again after a new page load.",
   "resource-body-missing":
     "A script or stylesheet response body is missing. Resolve the page load error before capturing again.",
 };

@@ -140,11 +140,37 @@ function failure(text: string) {
  */
 export const toolResultByteLimit = 18_000;
 
+function compactPackCapture(record: Record<string, unknown>, note?: string): string {
+  const keep = ["evidenceId", "captureId", "captureReason", "captureGap", "review", "nextStep"];
+  const compact = Object.fromEntries(keep.filter((key) => key in record).map((key) => [key, record[key]]));
+  if (Array.isArray(record.captureTargets)) {
+    compact.captureTargets = record.captureTargets.filter((item): item is { selector: string; frame?: string } =>
+      Boolean(item && typeof item === "object" && typeof item.selector === "string" &&
+        item.selector.length <= 256 && (item.frame === undefined || typeof item.frame === "string" && item.frame.length <= 64)))
+      .slice(0, 4);
+  }
+  const omitted = Object.keys(record).filter((key) => !keep.includes(key) && key !== "captureTargets" && key !== "omittedFields" &&
+    key !== "omissionReason" && key !== "limitBytes");
+  if (Array.isArray(record.omittedFields)) omitted.push(...record.omittedFields.filter((key): key is string => typeof key === "string"));
+  return JSON.stringify({ ...compact, ...(note ? { loopGuard: note } : {}),
+    omittedFields: [...new Set(omitted)], omissionReason: "capture-result-size-limit", limitBytes: toolResultByteLimit });
+}
+
 /** Shortens a tool result over the byte limit and tells the agent to narrow the scope. */
 export function capToolResult(result: unknown, toolName: string): unknown {
   const cap = (text: string): string => {
     const bytes = Buffer.byteLength(text);
     if (bytes <= toolResultByteLimit) return text;
+    if (toolName === "pack_capture_evidence") {
+      try {
+        const record = JSON.parse(text) as Record<string, unknown>;
+        if (record && typeof record === "object" && !Array.isArray(record) && typeof record.evidenceId === "string") {
+          return compactPackCapture(record);
+        }
+      } catch {
+        // Non-JSON diagnostics use the ordinary bounded text path.
+      }
+    }
     const note = `\n\n[Truncated by Demo Creator: this ${toolName} result has ${Math.ceil(bytes / 1024)} KB, ` +
       `more than the ${toolResultByteLimit / 1000} KB that the agent can read. The text above is incomplete; ` +
       "do not save it back as a whole file. Narrow the scope, for example with a more specific selector, " +
@@ -182,12 +208,7 @@ function withNote(result: unknown, view: ResultView, note: string, toolName: str
           typeof record.evidenceId === "string") {
         let text = JSON.stringify({ ...record, loopGuard: note });
         if (Buffer.byteLength(text) > toolResultByteLimit) {
-          const omitted = ["structure", "capturedContent", "fixtureHint", "reviewNote"].filter((key) => key in record);
-          const compact = { ...record };
-          for (const key of omitted) delete compact[key];
-          text = JSON.stringify({ ...compact, loopGuard: note, omittedFields: [
-            ...new Set([...(Array.isArray(record.omittedFields) ? record.omittedFields : []), ...omitted]),
-          ], omissionReason: "capture-result-size-limit", limitBytes: toolResultByteLimit });
+          text = compactPackCapture(record, note);
         }
         return text;
       }

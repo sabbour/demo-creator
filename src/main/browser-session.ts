@@ -96,6 +96,7 @@ export class BrowserSession {
     expectedOwner: BrowserOwnerToken,
     isCurrent: () => boolean,
     onNavigationOrigin?: (landedUrl: string) => Promise<void>,
+    observeTarget?: (target: BrowserAgentTarget) => Promise<void>,
   ): Promise<BrowserAgentTarget> {
     if (!isAllowedPublicReferenceUrl(address)) {
       throw new Error("Use a public HTTP or HTTPS website address.");
@@ -128,6 +129,10 @@ export class BrowserSession {
       : null;
     const requestedUrl = new URL(address);
     const existingUrl = parseAddress(existingAddress);
+    const observeOwned = async (browserId: string) => {
+      const target = observeTarget ? controller.ownedControlTarget(window, browserId) : null;
+      if (target && isCurrent()) await observeTarget!(target);
+    };
     if (existingTarget &&
         (existingAddress === "about:blank" ||
           (existingUrl && existingUrl.origin === requestedUrl.origin))) {
@@ -162,9 +167,10 @@ export class BrowserSession {
         closeTarget: () => controller.close(window, reusedId, true),
       });
       return this.trackOpening(reusedId, () => completeAgentBrowserTargetOpen(address, isCurrent, {
-        navigate: alreadyAtTarget
-          ? async () => {}
-          : (value) => controller.navigateReference(window, reusedId, value),
+        navigate: async (value) => {
+          await observeOwned(reusedId);
+          if (!alreadyAtTarget) await controller.navigateReference(window, reusedId, value);
+        },
         wait: (current) => controller.waitForAgentHandoff(
           window,
           reusedId,
@@ -202,7 +208,10 @@ export class BrowserSession {
 
     const opened = await openOwnedTab();
     return this.trackOpening(opened.browserId, () => completeAgentBrowserTargetOpen(address, isCurrent, {
-      navigate: (value) => controller.navigateReference(window, opened.browserId, value),
+      navigate: async (value) => {
+        await observeOwned(opened.browserId);
+        await controller.navigateReference(window, opened.browserId, value);
+      },
       wait: (current) => controller.waitForAgentHandoff(
         window,
         opened.browserId,
