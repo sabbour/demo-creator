@@ -1,5 +1,5 @@
 import type { Cue, Edition, PlannedAction } from "../shared/model.js";
-import type { PrototypeStageDispatchV1, PrototypeStageHost, PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
+import { prototypeStageControlAvailable, prototypeStageInteractionMatches, type PrototypeStageDispatchV1, type PrototypeStageHost, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { demoActionMapping, demoInputValid, type DemoManifest } from "../shared/demo-actions.js";
 
 export type RehearsalPhase = "idle" | "checking" | "ready" | "running" | "finished" | "failed";
@@ -144,14 +144,14 @@ export class DemoRehearsal {
       if (snapshot.activeScreenId !== step.cue.prototypeScreenId) {
         throw new Error(`Expected screen "${step.cue.prototypeScreenId}", found "${snapshot.activeScreenId}".`);
       }
-      const control = snapshot.controls?.find((item) => item.target === interaction.target && item.kind === interaction.kind);
-      if (!control?.available) throw new Error(`Target "${interaction.target}" is missing, disabled, ambiguous, or unusable.`);
+      if (!prototypeStageControlAvailable(snapshot, interaction)) throw new Error(`Target "${interaction.target}" is missing, disabled, ambiguous, or unusable.`);
       if (!snapshot.settled) throw new Error("The preview has not settled.");
       const input = step.action.prototypeInteraction?.input;
       const action: PrototypeStageDispatchV1 = { interactionId: interaction.interactionId, preserve: true,
         ...(motion ? { motion: true } : {}), ...(input !== undefined ? { input } : {}) };
       const result = await deadline(stage.dispatch(action), stage.cancel);
       if (!result.settled) throw new Error("The preview has not settled.");
+      if (!prototypeStageInteractionMatches(result, interaction)) throw new Error(`The preview did not report interaction "${interaction.interactionId}".`);
       if (interaction.destinationScreenId && result.activeScreenId !== interaction.destinationScreenId) {
         throw new Error(`Expected screen "${interaction.destinationScreenId}", found "${result.activeScreenId}".`);
       }

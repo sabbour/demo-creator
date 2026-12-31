@@ -130,6 +130,21 @@ export const prototypeStageSnapshotSchemaV1 = z.strictObject({
 });
 export type PrototypeStageSnapshotV1 = z.infer<typeof prototypeStageSnapshotSchemaV1>;
 
+export function prototypeStageControlAvailable(snapshot: PrototypeStageSnapshotV1, control: {
+  target: string; kind: PrototypeInteractionKindV1;
+}): boolean {
+  const matches = snapshot.controls?.filter((item) => item.target === control.target && item.kind === control.kind);
+  return matches?.length === 1 && matches[0]!.available;
+}
+
+export function prototypeStageInteractionMatches(snapshot: PrototypeStageSnapshotV1, interaction: {
+  interactionId: string; screenId: string; target: string; kind: PrototypeInteractionKindV1;
+}): boolean {
+  const observed = snapshot.observedInteraction;
+  return Boolean(observed && observed.interactionId === interaction.interactionId && observed.screenId === interaction.screenId &&
+    observed.target === interaction.target && observed.kind === interaction.kind);
+}
+
 export const prototypeStageMessageSchemaV1 = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), channel: z.literal(prototypeStageChannel), instanceId: identifier }),
   z.strictObject({ type: z.literal("ready"), instanceId: identifier, snapshot: prototypeStageSnapshotSchemaV1 }),

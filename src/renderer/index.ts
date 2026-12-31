@@ -414,7 +414,7 @@ import { DemoRehearsal, type RehearsalState } from "./demo-rehearsal.js";
 import { beginDemoVideo, captureVideoFrames, demoVideoStage, videoChoices } from "./demo-video-export.js";
 import type { DemoVideoClip, DemoVideoJob } from "../shared/demo-video-export.js";
 import { layoutDemoRehearsalAudience } from "./demo-rehearsal-layout.js";
-import { demoActionReview, prototypeGoalPath } from "../shared/demo-actions.js";
+import { demoActionReview, prototypeGoalPath, prototypeGoalReviewInput } from "../shared/demo-actions.js";
 
 type View =
   | { kind: "project" }
@@ -21973,13 +21973,8 @@ function renderProjectPrototypes(): HTMLElement {
               const path = prototypeGoalPath(goal, manifest);
               if (path.problem) throw new Error(path.problem);
               const results: PrototypeStageSnapshotV1[] = [];
-              for (const interaction of path.interactions) {
-                const action = goal.cues.flatMap((cue) => cue.actions).find((item) =>
-                  item.prototypeInteraction?.interactionId === interaction.interactionId);
-                const explicit = action?.prototypeInteraction?.input;
-                const input = explicit ?? interaction.input?.enum?.[0] ??
-                  (interaction.input?.type === "string" ? "Prototype review" :
-                    interaction.input?.type === "number" ? 1 : interaction.input?.type === "boolean" ? true : undefined);
+              for (const [index, interaction] of path.interactions.entries()) {
+                const input = prototypeGoalReviewInput(interaction, path.reviewInputs?.[index]);
                 await host.dispatch({ interactionId: interaction.interactionId, ...(input !== undefined ? { input } : {}) });
                 results.push(await host.getSnapshot());
               }

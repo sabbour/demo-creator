@@ -1,7 +1,7 @@
 import type { Edition } from "../shared/model.js";
 import type { DemoManifest } from "../shared/demo-actions.js";
 import { demoActionMapping } from "../shared/demo-actions.js";
-import type { PrototypeStageHost, PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
+import { prototypeStageControlAvailable, prototypeStageInteractionMatches, type PrototypeStageHost, type PrototypeStageSnapshotV1 } from "../shared/prototype-stage.js";
 import { rehearsalSteps } from "./demo-rehearsal.js";
 import { demoVideoAutoChoice, type DemoVideoApi, type DemoVideoClip, type DemoVideoJob,
   type DemoVideoProgress, type DemoVideoStart } from "../shared/demo-video-export.js";
@@ -70,11 +70,14 @@ export async function videoPreflight(edition: Edition, manifest: DemoManifest, f
     for (const step of steps) {
       const interaction = demoActionMapping(step.cue, step.action, manifest)!;
       if (snapshot.activeScreenId !== step.cue.prototypeScreenId || !snapshot.settled ||
-        !snapshot.controls?.some((control) => control.target === interaction.target && control.kind === interaction.kind && control.available)) {
+        !prototypeStageControlAvailable(snapshot, interaction)) {
         throw new Error(`Action ${step.actionIndex + 1} in cue ${step.cueIndex + 1}: target is missing or the stage has not settled.`);
       }
       const next = await stage.dispatch({ interactionId: interaction.interactionId, preserve: true,
         ...(step.action.prototypeInteraction?.input !== undefined ? { input: step.action.prototypeInteraction.input } : {}) });
+      if (!prototypeStageInteractionMatches(next, interaction)) {
+        throw new Error(`Action ${step.actionIndex + 1} in cue ${step.cueIndex + 1}: the stage did not report interaction "${interaction.interactionId}".`);
+      }
       if (!next.settled || (interaction.destinationScreenId && next.activeScreenId !== interaction.destinationScreenId) ||
         (!interaction.destinationScreenId && next.activeScreenId !== snapshot.activeScreenId)) {
         throw new Error(`Action ${step.actionIndex + 1} in cue ${step.cueIndex + 1}: the stage did not settle on the expected screen.`);
