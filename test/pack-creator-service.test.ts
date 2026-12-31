@@ -303,13 +303,27 @@ test("legacy component failures need structured text evidence before becoming wa
   };
   const changed = service.setStrictVisual(makeBinding(generated), false);
   assert.equal(changed.fidelity?.[0]?.status, "evidence-missing");
+  const positionDifference = [{
+    text: "$capture.text.0", property: "position" as const, source: "4,20", preview: "10,20",
+  }];
   (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
-    ...changed, fidelity: [{ ...keyed, textDifferences: [] }],
+    ...changed, fidelity: [{
+      ...keyed,
+      reason: "The text check found 1 difference: $capture.text.0 position: source 4,20; preview 10,20.",
+      textDifferences: positionDifference,
+    }],
   };
   const strict = service.setStrictVisual(makeBinding(changed), true);
   assert.equal(strict.fidelity?.[0]?.status, "differences-found");
   const relaxed = service.setStrictVisual(makeBinding(strict), false);
   assert.equal(relaxed.fidelity?.[0]?.status, "warning");
+  const relaxedDraft = (service as unknown as { draftPackage: PackDraftPackageV1 }).draftPackage;
+  const relaxedJson = JSON.stringify([
+    relaxed.fidelity,
+    relaxedDraft.files.map((file) => new TextDecoder().decode(file.bytes)),
+  ]);
+  assert.match(relaxedJson, /\$capture\.text\.0/u);
+  assert.doesNotMatch(relaxedJson, /missing Name|Private row/u);
 });
 
 test("consumer smoke render identifies the synthetic component as missing evidence", async () => {
@@ -1636,6 +1650,57 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
     const reportFile = currentPackage.files.find((file) => file.path === "checks/fidelity.json")!;
     reportFile.bytes = new TextEncoder().encode("changed report bytes");
     await assert.rejects(service.validateCandidate(makeBinding(retried)), /missing|changed|inventory|mismatch/u);
+  });
+
+  test("legacy literal text differences require a new comparison", async () => {
+    const { service, snapshot: workspace } = createComponentComparisonService();
+    service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+    const generated = await waitFor(service, "completed");
+    const item = {
+      evidenceId: "evidence-primary",
+      componentId: "overview",
+      profileId: "desktop-light",
+      stateId: "default",
+    } as const;
+    const legacy = {
+      ...item,
+      status: "differences-found" as const,
+      threshold: 0.05,
+      differingPixelRatio: 0,
+      differingPixels: 0,
+      comparedPixels: 1,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      textDifferences: [{ text: "Private row", property: "missing" as const, source: "4,20", preview: null }],
+      evidencePaths: ["checks/fidelity.json"],
+      reason: 'The text check found "Private row".',
+      comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(generated, item),
+    };
+    (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+      ...generated,
+      fidelity: [legacy],
+    };
+    assert.equal(openFidelityCases(service.currentSnapshot()).componentCases.length, 1);
+    assert.ok(service.libraryAcceptanceData(makeBinding(service.currentSnapshot())).blockers
+      .some((blocker) => blocker.includes("comparison")));
+    const sent = JSON.stringify(openFidelityCases(service.currentSnapshot()));
+    assert.doesNotMatch(sent, /Private row/u);
+    await assert.rejects(service.recordFidelityComparison(makeBinding(service.currentSnapshot()), {
+      ...item,
+      previewPng: new Uint8Array(componentComparisonPng),
+      comparison: {
+        status: "differences-found", threshold: 0.05, colorThreshold: 0.1,
+        width: 1, height: 1, comparedPixels: 1, differingPixels: 0, differingPixelRatio: 0,
+        maskedPixels: 0, maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 },
+        gap: 'The replay is missing "Private row".', textDifferences: legacy.textDifferences,
+        overlayPng: null,
+      },
+    }), /Run a new comparison/u);
+    await assert.rejects(
+      service.acceptLibrary(makeBinding(service.currentSnapshot()), "a".repeat(64)),
+      /current comparison before library acceptance/u,
+    );
   });
 
   test("candidate validation keeps current comparison evidence when fidelity is rebuilt", async () => {

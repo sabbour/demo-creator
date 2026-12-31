@@ -21,6 +21,7 @@ import {
   type CaptureScope,
 } from "./capture-frames.js";
 import { currentCaptureSignal, trackCaptureDrain, throwIfCaptureStopped } from "./pack-capture-coordinator.js";
+import { packDescribeTextDifference } from "../shared/pack-creator.js";
 import {
   packFidelityPolicyDefaultsV1,
   packFidelityPolicyVersionV1,
@@ -3249,6 +3250,10 @@ const textStyleProperties = [
   ["color", "color"],
   ["line-height", "lineHeight"],
 ] as const;
+const safeStyleMeasurement = (property: (typeof textStyleProperties)[number][0], value: string) => {
+  if (property === "font-family" || property === "color") return null;
+  return /^[-+]?(?:\d+|\d+\.\d+)(?:px)?$/u.test(value) ? value : null;
+};
 
 /**
  * Checks the captured text separately from the pixels (PACK-51): each visible, unmasked source
@@ -3271,9 +3276,10 @@ export function compareTextRuns(
   const used = new Set<number>();
   const differences: TextRunDifference[] = [];
   const at = (box: TextRun["box"]) => `${Math.round(box.x * 10) / 10},${Math.round(box.y * 10) / 10}`;
-  for (const run of source) {
+  for (const [sourceIndex, run] of source.entries()) {
     const text = normalize(run.text);
     if (run.masked || !text) continue;
+    const reference = `$capture.text.${sourceIndex}`;
     let best = -1;
     let bestDistance = Infinity;
     candidates.forEach((candidate, index) => {
@@ -3282,24 +3288,35 @@ export function compareTextRuns(
       if (distance < bestDistance) { best = index; bestDistance = distance; }
     });
     if (best < 0) {
-      differences.push({ text, property: "missing", source: at(run.box), preview: null });
+      differences.push({ text: reference, property: "missing", source: at(run.box), preview: null });
       continue;
     }
     used.add(best);
     const match = candidates[best]!;
     if (Math.abs(match.box.x - run.box.x) > tolerance || Math.abs(match.box.y - run.box.y) > tolerance) {
-      differences.push({ text, property: "position", source: at(run.box), preview: at(match.box) });
+      differences.push({ text: reference, property: "position", source: at(run.box), preview: at(match.box) });
     }
     if (run.style && match.style) {
       for (const [property, key] of textStyleProperties) {
         if (run.style[key] !== match.style[key]) {
-          differences.push({ text, property, source: run.style[key], preview: match.style[key] });
+          const sourceValue = safeStyleMeasurement(property, run.style[key]);
+          const previewValue = safeStyleMeasurement(property, match.style[key]);
+          const measured = sourceValue !== null && previewValue !== null;
+          differences.push({
+            text: reference,
+            property,
+            source: measured ? sourceValue : null,
+            preview: measured ? previewValue : null,
+          });
         }
       }
     }
   }
   candidates.forEach((candidate, index) => {
-    if (!used.has(index)) differences.push({ text: normalize(candidate.text), property: "extra", source: null, preview: at(candidate.box) });
+    if (!used.has(index)) {
+      const position = at(candidate.box);
+      differences.push({ text: position, property: "extra", source: null, preview: position });
+    }
   });
   const listed = differences.slice(0, limit);
   if (limit > 0 && listed.length === limit && listed.every((item) => item.property === "position")) {
@@ -3336,7 +3353,7 @@ export function withTextCheck(
   if (!differences.length || (comparison.status === "evidence-missing" && !textOnly)) {
     return { ...comparison, textDifferences: differences };
   }
-  const listed = differences.slice(0, 3).map(describeTextDifference).join("; ");
+  const listed = differences.slice(0, 3).map(packDescribeTextDifference).join("; ");
   const summary = `The text check found ${differences.length} difference${differences.length === 1 ? "" : "s"}: ${listed}.`;
   return {
     ...comparison,
@@ -3348,13 +3365,6 @@ export function withTextCheck(
       ? `The source and isolated preview differ beyond the ${comparison.threshold * 100}% pixel limit. ${summary}`
       : summary).slice(0, 900),
   };
-}
-
-/** One agent-readable line for a text difference. */
-export function describeTextDifference(item: TextRunDifference): string {
-  if (item.property === "missing") return `text "${item.text}" at ${item.source} is missing in the preview`;
-  if (item.property === "extra") return `preview text "${item.text}" at ${item.preview} is not in the source`;
-  return `text "${item.text}" ${item.property}: source ${item.source}; preview ${item.preview}`;
 }
 
 const hotspotCell = 16;

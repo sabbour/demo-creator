@@ -26,6 +26,9 @@ import {
   packCreationTaskSchemaV1,
   packWorkspaceIntakeSchemaV1,
   packSendReviewSchemaV1,
+  packDescribeTextDifference,
+  packUsesLocalPatternDiagnostics,
+  packUsesLocalTextDiagnostics,
   type PackSendReviewV1,
   type PackCreationTaskV1,
   type PackSaveAcknowledgementV1,
@@ -1129,12 +1132,9 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
           cases.missingComponents.push({ ...item, status: "evidence-missing", nextStep: componentFidelityCaptureAction(item) });
           continue;
         }
-        if (existing && existing.inputKey === componentFidelityInputKey(start, {
-              componentId: component.componentId,
-              evidenceId: receipt.evidenceId,
-              profileId: profile.profileId,
-              stateId: state.stateId,
-            })) continue;
+        if (existing && packUsesLocalTextDiagnostics(existing) &&
+            existing.inputKey === componentFidelityInputKey(start, existing) &&
+            existing.evidenceId === receipt.evidenceId) continue;
         cases.componentCases.push({
           evidenceId: receipt.evidenceId,
           componentId: component.componentId,
@@ -1164,7 +1164,8 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
             item.stateId === example.stateId &&
             item.evidenceId === example.evidenceId);
           if (done.has(`${pattern.patternId}\0${example.profileId}\0${example.stateId}\0${example.evidenceId}`) &&
-              existing && existing.inputKey === componentFidelityInputKey(start, existing)) continue;
+              existing && packUsesLocalPatternDiagnostics(existing) &&
+              existing.inputKey === componentFidelityInputKey(start, existing)) continue;
           cases.patternCases.push({
             patternId: pattern.patternId,
             evidenceId: example.evidenceId,
@@ -1403,6 +1404,7 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
 function componentPackModelGap(snapshot: PackWorkspaceSnapshotV1, gap: string): string {
   for (const result of snapshot.fidelity ?? []) {
     if (result.status !== "differences-found" && result.status !== "evidence-missing") continue;
+    if (!packUsesLocalTextDiagnostics(result)) continue;
     const component = snapshot.candidate?.output.components.find((item) => item.componentId === result.componentId);
     const label = `${component?.name ?? result.componentId}: (${result.profileId}, ${result.stateId})`;
     if (!gap.startsWith(`${label} `)) continue;
@@ -1416,6 +1418,7 @@ function componentPackModelGap(snapshot: PackWorkspaceSnapshotV1, gap: string): 
   }
   for (const result of snapshot.patternFidelity ?? []) {
     if (result.status !== "differences-found" && result.status !== "evidence-missing") continue;
+    if (!packUsesLocalPatternDiagnostics(result)) continue;
     const file = snapshot.candidate?.output.files.find((item) => item.path === "design/patterns.json");
     let pattern: { name: string } | undefined;
     if (file) {
@@ -6360,6 +6363,10 @@ export class PackCreatorWorkspaceService {
         profileId: result.profileId,
         stateId: result.stateId,
         status: result.status,
+        ...(result.textDifferences?.length ? {
+          reason: result.textDifferences.slice(0, 3).map(packDescribeTextDifference).join("; "),
+          textDifferences: result.textDifferences.slice(0, 5),
+        } : {}),
         ...(diagnostic ?? {}),
         ...(fullyMasked ? {
           reason: packFullyMaskedComparisonReasonV1,
@@ -6433,10 +6440,10 @@ export class PackCreatorWorkspaceService {
         if (result.status === "matched") summary.matched++;
         else summary.differences.push({
           ...item, status: result.status, differingPixelRatio: result.differingPixelRatio,
-          reason: result.reason ?? (result.structureDifferences.slice(0, 4)
+          reason: "The page or form pattern differs in pixels or structure.",
+          safeStructureDifferences: result.structureDifferences.slice(0, 4)
             .map((item) => `${item.field}: expected ${item.expected}; found ${item.actual}`).join(" | ")
-            .slice(0, 900) || null
-          ),
+            .slice(0, 900),
           unmaskedShare: result.unmaskedShare,
           hotspots: result.hotspots.slice(0, 3),
           attemptsLeft: result.repair.attemptsLeft,
@@ -6646,8 +6653,18 @@ export class PackCreatorWorkspaceService {
           ...layoutStructure.differences,
           ...(pixels.textDifferences ?? []).map((item) => ({
             field: "text" as const,
-            expected: `${item.text}: ${item.property} ${item.source ?? "(none)"}`,
-            actual: item.preview ?? "(missing)",
+            expected: item.property === "extra"
+              ? `replay run: extra at ${item.preview}`
+              : item.property === "missing"
+                ? `${item.text}: missing at ${item.source}`
+                : item.property === "position"
+                  ? `${item.text}: position ${item.source}`
+                  : `${item.text}: ${item.property}${item.source === null ? " changed" : ` ${item.source}`}`,
+            actual: item.property === "missing"
+              ? "(missing)"
+              : item.property === "extra"
+                ? item.preview!
+                : item.preview ?? "(changed)",
           })),
         ].slice(0, 40),
       };

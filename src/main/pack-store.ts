@@ -3,7 +3,11 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFil
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
+import {
+  packUsesLocalPatternDiagnostics,
+  packUsesLocalTextDiagnostics,
+  type PackWorkspaceSnapshotV1,
+} from "../shared/pack-creator.js";
 import { isPackPatternTextPositionDifference, packComponentSnapshotRetentionCount, packComponentTextOnlyEvidenceV1 } from "../shared/pack-usability.js";
 import { packFidelityPolicyDefaultsV1 } from "../shared/pack-usability.js";
 import {
@@ -38,6 +42,7 @@ import {
 import {
   computePackCandidateHash,
   runPackControlChecksV1,
+  stringifyPackManifestYamlForFormat,
   validatePackPackageBytes,
   validatePackPackageBytesForFormat,
   validatePackWorkspaceSnapshot,
@@ -335,7 +340,7 @@ export class PackStore {
     workspaceId: string,
   ): Promise<PackStoredWorkspaceV1> {
     const stored = storedSnapshotSchema.parse(raw);
-    const snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
+    let snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
     if (snapshot.workspaceId !== workspaceId) throw new Error("The saved Pack workspace identity changed.");
     if (!snapshot.candidate) {
       const evidence = this.parseStoredEvidence(stored.evidence ?? [], snapshot.selectedEvidence
@@ -365,7 +370,8 @@ export class PackStore {
       throw new Error(`The saved Pack candidate is missing (workspace revision ${snapshot.revision}, ` +
         `candidate revision ${snapshot.candidate.revision}).`);
     }
-    const draft = this.parseDraft(draftBytes, snapshot);
+    let draft = this.parseDraft(draftBytes, snapshot);
+    ({ snapshot, draftPackage: draft } = this.sanitizeLegacyFidelity(snapshot, draft));
     const packagedEvidenceIds = new Set(draft.manifest.references.flatMap((receipt) =>
       "filePath" in receipt ? [receipt.evidenceId] : []));
     const supplementalEvidence = this.parseStoredEvidence(
@@ -1095,6 +1101,9 @@ export class PackStore {
             result.textDifferences?.length)) {
         throw new Error("A Pack fidelity result exceeds its Matched threshold.");
       }
+      if (!loading && !packUsesLocalTextDiagnostics(result)) {
+        throw new Error("A Pack fidelity text result contains source or replay values. Run a new comparison.");
+      }
       if (result.status === "differences-found" &&
           (result.differingPixelRatio === null ? !packComponentTextOnlyEvidenceV1(result)
             : result.differingPixelRatio <= result.threshold) &&
@@ -1134,6 +1143,9 @@ export class PackStore {
         item.profileId === result.profileId &&
         item.stateId === result.stateId)) {
         throw new Error("The Pack pattern fidelity case is not declared by design/patterns.json.");
+      }
+      if (!loading && !packUsesLocalPatternDiagnostics(result)) {
+        throw new Error("A Pack pattern fidelity result contains source or replay text. Run a new comparison.");
       }
       if (result.status === "matched" && (result.structureDifferences.length > 0 ||
           result.differingPixelRatio === null || result.differingPixelRatio > result.threshold ||
@@ -1199,6 +1211,106 @@ export class PackStore {
     const materialized = { manifest: result.manifest, manifestYaml: draft.manifestYaml, files };
     this.validateDraft(snapshot, materialized, true);
     return materialized;
+  }
+
+  private sanitizeLegacyFidelity(
+    snapshot: PackWorkspaceSnapshotV1,
+    draftPackage: PackDraftPackageV1,
+  ): { snapshot: PackWorkspaceSnapshotV1; draftPackage: PackDraftPackageV1 } {
+    const componentUnsafe = new Set<NonNullable<PackWorkspaceSnapshotV1["fidelity"]>[number]>();
+    const patternUnsafe = new Set<NonNullable<PackWorkspaceSnapshotV1["patternFidelity"]>[number]>();
+    const parse = (path: string) => {
+      const file = draftPackage.files.find((item) => item.path === path);
+      if (!file) return null;
+      try { return JSON.parse(new TextDecoder().decode(file.bytes)) as Record<string, unknown>; }
+      catch { return null; }
+    };
+    const unsafeComponentValue = (value: Record<string, unknown>) =>
+      !packUsesLocalTextDiagnostics({
+        textDifferences: Array.isArray(value.textDifferences)
+          ? value.textDifferences as NonNullable<PackWorkspaceSnapshotV1["fidelity"]>[number]["textDifferences"]
+          : undefined,
+        reason: typeof value.reason === "string" ? value.reason : null,
+      });
+    const unsafePatternValue = (value: Record<string, unknown>) =>
+      !packUsesLocalPatternDiagnostics({
+        structureDifferences: Array.isArray(value.structureDifferences)
+          ? value.structureDifferences as NonNullable<PackWorkspaceSnapshotV1["patternFidelity"]>[number]["structureDifferences"]
+          : [],
+      });
+    for (const result of snapshot.fidelity ?? []) {
+      if (!packUsesLocalTextDiagnostics(result) ||
+          result.evidencePaths.some((path) => {
+            if (path === "checks/fidelity.json") return false;
+            const value = parse(path);
+            return value ? unsafeComponentValue(value) : false;
+          })) componentUnsafe.add(result);
+    }
+    for (const result of snapshot.patternFidelity ?? []) {
+      if (!packUsesLocalPatternDiagnostics(result) ||
+          result.evidencePaths.some((path) => {
+            if (path === "checks/fidelity.json") return false;
+            const value = parse(path);
+            return value ? unsafePatternValue(value) : false;
+          })) patternUnsafe.add(result);
+    }
+    const report = parse("checks/fidelity.json");
+    const reportCases = report && typeof report.details === "object" && report.details !== null
+      ? (report.details as { cases?: unknown }).cases
+      : undefined;
+    let unsafeReport = false;
+    for (const raw of Array.isArray(reportCases) ? reportCases : []) {
+      if (!raw || typeof raw !== "object") continue;
+      const value = raw as Record<string, unknown>;
+      if ("componentId" in value && unsafeComponentValue(value)) unsafeReport = true;
+      if ("patternId" in value && unsafePatternValue(value)) unsafeReport = true;
+    }
+    if (!componentUnsafe.size && !patternUnsafe.size && !unsafeReport) {
+      return { snapshot, draftPackage };
+    }
+    if (unsafeReport && !componentUnsafe.size && !patternUnsafe.size) {
+      (snapshot.fidelity ?? []).forEach((item) => componentUnsafe.add(item));
+      (snapshot.patternFidelity ?? []).forEach((item) => patternUnsafe.add(item));
+    }
+    const removedPaths = new Set([
+      "checks/fidelity.json",
+      ...[...componentUnsafe, ...patternUnsafe].flatMap((result) => result.evidencePaths),
+    ]);
+    const nextSnapshot: PackWorkspaceSnapshotV1 = {
+      ...snapshot,
+      fidelity: snapshot.fidelity?.map((result) => componentUnsafe.has(result) ? {
+        ...result,
+        status: "evidence-missing",
+        textDifferences: undefined,
+        reason: "Run a current comparison for this component.",
+        evidencePaths: [],
+        inputKey: undefined,
+      } : result),
+      patternFidelity: snapshot.patternFidelity?.map((result) => patternUnsafe.has(result) ? {
+        ...result,
+        status: "evidence-missing",
+        structureDifferences: [],
+        reason: "Run a current comparison for this page.",
+        evidencePaths: [],
+        inputKey: undefined,
+      } : result),
+    };
+    const manifest = structuredClone(draftPackage.manifest);
+    manifest.status = "draft";
+    manifest.files = manifest.files.filter((file) => !removedPaths.has(file.path));
+    manifest.validation = manifest.validation.map((record) => record.check !== "fidelity" ? record : {
+      ...record,
+      status: "blocked",
+      reason: "Run a current comparison before reusing this fidelity result.",
+      evidencePaths: record.evidencePaths.filter((path) => !removedPaths.has(path)),
+    });
+    manifest.blockedReasons = manifest.validation.flatMap((record) =>
+      record.status === "passing" || !record.reason ? [] : [record.reason]);
+    const files = draftPackage.files.filter((file) => !removedPaths.has(file.path));
+    const manifestYaml = stringifyPackManifestYamlForFormat(manifest, this.sha256);
+    const nextDraft = { manifest, manifestYaml, files };
+    this.validateDraft(nextSnapshot, nextDraft, true);
+    return { snapshot: nextSnapshot, draftPackage: nextDraft };
   }
 
   private serializeDraft(

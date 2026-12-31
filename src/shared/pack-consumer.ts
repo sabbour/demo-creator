@@ -242,16 +242,18 @@ function fieldRoleFor(name: string, schema: z.infer<typeof packLocalSchemaV1>):
 function apiFor(component: PackComponentV1, profiles: string[], fixtureProp: boolean) {
   const fixtureSchema = component.fixtureSchema;
   if (fixtureSchema.type !== "object") throw new Error("A public component needs an object fixture schema.");
+  const consumerFixture = component.testFixtures.find((fixture) =>
+    fixture.fixtureId !== "capture" && !fixture.fixtureId.startsWith("capture-"));
   const fixtureProps = Object.entries(fixtureSchema.properties).map(([name, schema]) => ({
     name,
     type: jsonType(schema),
     required: fixtureSchema.required.includes(name),
     description: `Content value for ${name}.`,
-    ...(component.testFixtures[0]?.values &&
-      typeof component.testFixtures[0].values === "object" &&
-      !Array.isArray(component.testFixtures[0].values) &&
-      (component.testFixtures[0].values as Record<string, unknown>)[name] !== undefined
-      ? { defaultValue: (component.testFixtures[0].values as Record<string, unknown>)[name] } : {}),
+    ...(consumerFixture?.values &&
+      typeof consumerFixture.values === "object" &&
+      !Array.isArray(consumerFixture.values) &&
+      (consumerFixture.values as Record<string, unknown>)[name] !== undefined
+      ? { defaultValue: (consumerFixture.values as Record<string, unknown>)[name] } : {}),
     ...(schema.type === "string" && schema.enum ? { allowedValues: schema.enum } : {}),
   }));
   const props = fixtureProp ? [{

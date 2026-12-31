@@ -151,8 +151,10 @@ test("comparison fixtures fill captured text and icons, and masked text stays wi
     assert.equal(content.icons[0]!.path, "M2 2L14 14 M14 2L2 14");
 
     const summary = JSON.stringify(summarizeCapturedContent(content));
-    assert.match(summary, /Resource groups/u);
-    assert.doesNotMatch(summary, /casey\.lee|fabrikam/iu, "masked text is not shown to the agent");
+    assert.match(summary, new RegExp(`\\$capture\\.text\\.${title}`, "u"));
+    assert.match(summary, new RegExp(`\\$capture\\.text\\.${owner}.*masked`, "u"));
+    assert.doesNotMatch(summary, /Resource groups|casey\.lee|fabrikam/iu,
+      "captured values are not shown to the agent");
 
     const fixtures = [
       { fixtureId: "default", values: { title: "Sample" } },
@@ -174,6 +176,42 @@ test("comparison fixtures fill captured text and icons, and masked text stays wi
     assert.deepEqual(value.close, { path: "M2 2L14 14 M14 2L2 14", viewBox: "0 0 16 16" });
     assert.deepEqual(filled.unresolved, ["$capture.icon.3.path"]);
     assert.equal(captureFixtureFor(fixtures.slice(0, 1), "evidence-1"), null);
+  });
+});
+
+test("full-viewport table diagnostics use local tokens for repeated labels and positions", async () => {
+  const table = `<table id="local-table" style="position:absolute;left:40px;top:450px;border-collapse:collapse">
+    <tr id="first-row"><td>Repeated label</td></tr>
+    <tr id="second-row"><td>Repeated label</td></tr>
+  </table>`;
+  await withPage(table, async (page) => {
+    const scan = await scanPageForCaptureMasks(page, isFrameAllowed);
+    const plan = planCaptureMasks([scan, scan], { width: 900, height: 600, address: page.url() });
+    assert.equal(plan.status, "masked");
+    if (plan.status !== "masked") return;
+    const content = capturedContentFromScan(scan, { x: 0, y: 0, width: 900, height: 600 }, plan.masks)!;
+    const repeated = content.texts.flatMap((item, index) =>
+      item.text === "Repeated label" ? [index] : []);
+    assert.equal(repeated.length, 2);
+    assert.ok(content.texts.some((item, index) => item.masked && index < repeated[1]!),
+      "a masked scan run precedes the omitted repeated label");
+    const omitted = repeated[1]!;
+    const summary = JSON.stringify(summarizeCapturedContent(content));
+    assert.match(summary, new RegExp(`\\$capture\\.text\\.${omitted}`, "u"));
+    assert.doesNotMatch(summary, /Repeated label/u);
+
+    const fixture = { fixtureId: "capture-table", values: { label: `$capture.text.${omitted}` } };
+    assert.equal((resolveCaptureTokens(fixture.values, content).value as { label: string }).label,
+      "Repeated label");
+    const replay = content.texts.flatMap((item, index) => item.masked || index === omitted
+      ? []
+      : [{ text: item.text, box: item.box, style: item.style }]);
+    const differences = compareTextRuns(content.texts, replay);
+    const missing = differences.find((item) => item.property === "missing" && item.text === `$capture.text.${omitted}`);
+    assert.ok(missing);
+    assert.equal(missing.source, `${Math.round(content.texts[omitted]!.box.x * 10) / 10},` +
+      `${Math.round(content.texts[omitted]!.box.y * 10) / 10}`);
+    assert.doesNotMatch(JSON.stringify(differences), /Repeated label/u);
   });
 });
 
@@ -216,7 +254,7 @@ test("the source text scan and the preview text runs agree on the same menu, and
     assert.deepEqual(compareTextRuns(sourceRuns, await runs()), []);
     await page.locator("#first").evaluate((element) => { (element as HTMLElement).style.fontWeight = "700"; });
     assert.deepEqual(compareTextRuns(sourceRuns, await runs()).map((item) => [item.text, item.property, item.preview]),
-      [["Overview", "font-weight", "700"]]);
+      [["$capture.text.0", "font-weight", "700"]]);
   } finally {
     await browser.close();
   }

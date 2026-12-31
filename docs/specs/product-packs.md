@@ -1190,6 +1190,17 @@ rules when it reuses a saved result.
   extra replay runs and mismatches separately from the pixel score.
   Apply the existing mask and redaction rules to text under a mask.
   See the accepted [exclude-and-check amendment of 2026-11-27](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-like-for-like-fidelity-comparison).
+
+  **Keep reference text local ([#202](https://github.com/sabbour/demo-creator/issues/202), Proposed).**
+  Main uses captured values locally to fill the isolated comparison fixture
+  and check exact text. For each unmasked source run, capture summaries give
+  its `$capture.text.N` token and position, not its value. A comparison
+  identifies a missing source run by that same token and position, even
+  when identical text appears in more than one row. It identifies an extra
+  replay run by position. Tool replies and Pack validation reports show the
+  failed property without quoting source or replay text. Masked runs keep
+  their existing neutral rendering and exclusion rules. Recompare a draft
+  with an older report that contains text values before accepting it.
 - **Token coverage:** Map **100%** of the measured, in-scope design-property
   values in each required case to evidence-linked tokens. Check the
   resolved values in the preview. Count missing or unmatched measurements
@@ -1284,7 +1295,10 @@ before capture, using PACK-51's profile rules. Compare each case in isolated
 preview, using the matching page or overlay viewport as the comparison area.
 Use the same theme, scale, scroll position, and pixel grid. When visible
 values matter to the check, use the same synthetic values in the controlled
-reference and replay. Apply PACK-51's pixel, mask, and text checks to
+reference and replay. For a reviewed read-only reference, use a separate
+capture fixture with local text tokens. Keep the default consumer fixture
+synthetic so the Pack renders offline without the reference. Apply PACK-51's
+pixel, mask, and text checks to
 each case, not an average across patterns or profiles. If a mask hides
 a state, record an evidence gap. Check region nesting and order,
 component placement and order, and form groups, markers, actions, and
@@ -3806,6 +3820,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
 | PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixtures previously verified the historical 1% boundary and an over-limit difference with an overlay; the 5% contract and strict/warning modes remain Planned. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
 | PACK-51 excludes text boxes from pixel scoring and checks the text separately. | Use a text-heavy menu fixture. Change letter-shape pixels within captured text boxes without changing text or style; verify the score and unmasked share stay the same. Change the text and each required style property in turn; verify that the case fails even when the pixel score passes. Shift a box by exactly 4 CSS pixels and by more than 4; verify that the position check accepts the boundary and reports the larger shift under the active policy. Change pixels outside the excluded regions and verify the 5% limit uses the remaining pixel count. Check that a mask hiding the state still causes an evidence gap. | Planned |
+| PACK-51 keeps comparison text local. | Capture a synthetic table at full viewport. Verify that the layout payload omits cell text and the local replay still resolves the text tokens. Omit a row that repeats another row's label; verify that the missing-run report names the omitted run's token and position. Check direct and batch tool replies, saved results, and a new accepted Pack, including a position warning under relaxed visual checks. None contains the reference or replay strings from the comparison. The consumer renders its separate synthetic values offline. | Planned |
 | PACK-51 requires matching component evidence. | Link a reviewed page screenshot to a heading. Run both comparison paths and check for a heading capture request without a score, text differences, or a saved result. Repeat with a crop for the wrong target, state, or profile. Check that a stale result from the page screenshot cannot satisfy fidelity. Link a reviewed heading crop with the matching profile and no explicit state; both checks run for the default state. A page-pattern comparison still uses the full viewport. | Planned |
 | PACK-52 captures named page patterns. | On controlled local fixture pages, capture a resource list with its command bar and grid, an overview page, and a settings page. Check region order, component placement, spacing tokens, and responsive and scroll behavior. | Local Chromium fixtures in `component-capture-tools.test.ts` cover list, overview, settings, region order, grid columns, placement, spacing, scroll, and sticky behavior. Live Azure portal evidence remains Planned. |
 | PACK-52 preserves form fields while replacing real or sensitive values. | Observe a controlled two-step create wizard fixture in empty, filled, invalid, and disabled states. Verify groups, labels, required markers, field widths and spacing, help and validation positions, step navigation, and action order. Confirm `valueReplaced` marks a same-shape replacement and no original value leaves capture, including values echoed in messages. Verify no live input, clicks, or submissions. | Local Chromium fixtures cover retained field structure and styles, same-shape replacement, echoed validation redaction, groups, labels, markers, actions, and steps. Live Azure portal form evidence remains Planned. |

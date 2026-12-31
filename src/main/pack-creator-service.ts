@@ -5,7 +5,10 @@ import {
   packCreationTaskSchemaV1,
   packCoveragePlanSchemaV1,
   packComponentFidelityResultSchemaV1,
+  packDescribeTextDifference,
   packSaveAcknowledgementSchemaV1,
+  packUsesLocalPatternDiagnostics,
+  packUsesLocalTextDiagnostics,
   type PackCreationTaskV1,
   type PackCoveragePlanV1,
   type PackBriefV1,
@@ -131,6 +134,7 @@ import {
   packConsumerCheckCheckerVersion,
   packFidelityPolicyDefaultsV1,
   packFidelityPolicyV1,
+  packFullyMaskedComparisonReasonV1,
   packVisualFidelityOutcomeV1,
   type PackFidelityPolicyV1,
 } from "../shared/pack-usability.js";
@@ -969,6 +973,7 @@ function componentFidelityStatus(
       (strictVisual || differences.some((item) => item.property !== "position"))) {
     return "differences-found";
   }
+
   if (result.status === "differences-found" &&
       (result.differingPixelRatio === null || result.differingPixelRatio <=
         packFidelityPolicyDefaultsV1.maxDifferingPixelRatio) &&
@@ -990,6 +995,20 @@ function componentFidelityStatus(
     hasPositionOrSizeDifference:
       (result.textDifferences ?? []).some((item) => item.property === "position"),
   });
+}
+
+function safeTextComparisonReason(comparison: {
+  textDifferences?: PackComponentFidelityResultV1["textDifferences"];
+  threshold: number;
+  differingPixelRatio: number | null;
+}): string | null {
+  const differences = comparison.textDifferences ?? [];
+  if (!differences.length) return null;
+  const listed = differences.slice(0, 3).map(packDescribeTextDifference).join("; ");
+  const textReason = `The text check found ${differences.length} difference${differences.length === 1 ? "" : "s"}: ${listed}.`;
+  return comparison.differingPixelRatio !== null && comparison.differingPixelRatio > comparison.threshold
+    ? `The source and isolated preview differ beyond the ${comparison.threshold * 100}% pixel limit. ${textReason}`
+    : textReason;
 }
 
 function patternFidelityStatus(
@@ -1899,42 +1918,52 @@ export class PackCreatorService {
     }
     if ((this.snapshot.strictVisual ?? true) === strictVisual) return this.currentSnapshot();
     const policy = packFidelityPolicyV1(strictVisual);
+    const unsafeEvidencePaths = new Set([
+      ...(this.snapshot.fidelity ?? []).filter((result) => !packUsesLocalTextDiagnostics(result))
+        .flatMap((result) => result.evidencePaths),
+      ...(this.snapshot.patternFidelity ?? []).filter((result) => !packUsesLocalPatternDiagnostics(result))
+        .flatMap((result) => result.evidencePaths),
+    ]);
     const fidelity = (this.snapshot.fidelity ?? []).map((result) => {
-      const current = result.inputKey === componentFidelityInputKey(this.snapshot, result);
+      const safe = packUsesLocalTextDiagnostics(result);
+      const current = safe && result.inputKey === componentFidelityInputKey(this.snapshot, result);
       const complete = (result.differingPixelRatio !== null || packComponentTextOnlyEvidenceV1(result) ||
         result.status === "differences-found" && Boolean(result.textDifferences?.length)) &&
         result.dimensionDelta.width !== null && result.dimensionDelta.height !== null;
-      let textDifferences = result.textDifferences;
-      if (current && complete && !textDifferences && result.status === "differences-found") {
-        for (const path of result.evidencePaths) {
-          const bytes = this.draftPackage?.files.find((file) => file.path === path)?.bytes;
-          if (!bytes || !path.endsWith("-comparison.json")) continue;
-          const evidence = JSON.parse(new TextDecoder().decode(bytes)) as {
-            componentId?: string; profileId?: string; stateId?: string; textDifferences?: unknown;
-          };
-          if (evidence.componentId !== result.componentId || evidence.profileId !== result.profileId ||
-              evidence.stateId !== result.stateId || !Array.isArray(evidence.textDifferences)) continue;
-          textDifferences = packComponentFidelityResultSchemaV1.shape.textDifferences.unwrap().parse(evidence.textDifferences);
-          break;
-        }
-      }
+      const textDifferences = safe ? result.textDifferences : undefined;
+      const status = current && complete
+        ? componentFidelityStatus(strictVisual, { ...result, textDifferences })
+        : "evidence-missing";
+      const { inputKey: _inputKey, textDifferences: _differences, ...base } = result;
       return {
-        ...result,
-        ...(textDifferences ? { textDifferences } : {}),
-        status: current && complete ? componentFidelityStatus(strictVisual, { ...result, textDifferences }) : "evidence-missing",
-        ...(!complete ? { inputKey: undefined, reason: "Run a current comparison for this component." } : {}),
+        ...(safe && complete ? result : { ...base, evidencePaths: [] }),
+        status,
+        ...(current && complete && textDifferences?.length ? {
+          reason: safeTextComparisonReason({
+            textDifferences,
+            threshold: result.threshold,
+            differingPixelRatio: result.differingPixelRatio,
+          }),
+        } : {}),
+        ...(!current || !complete
+          ? { reason: "Run a current comparison for this component." }
+          : {}),
         fidelityPolicy: policy,
       };
     });
     const patternFidelity = (this.snapshot.patternFidelity ?? []).map((result) => {
-      const current = result.inputKey === componentFidelityInputKey(this.snapshot, result);
+      const current = packUsesLocalPatternDiagnostics(result) &&
+        result.inputKey === componentFidelityInputKey(this.snapshot, result);
       const complete = result.differingPixelRatio !== null &&
         result.dimensionDelta?.width !== null && result.dimensionDelta?.width !== undefined &&
         result.dimensionDelta?.height !== null && result.dimensionDelta?.height !== undefined;
+      const { inputKey: _inputKey, ...base } = result;
       return {
-        ...result,
+        ...(current && complete ? result : { ...base, structureDifferences: [], evidencePaths: [] }),
         status: current && complete ? patternFidelityStatus(strictVisual, result) : "evidence-missing",
-        ...(!complete ? { inputKey: undefined, reason: "Run a current comparison for this page." } : {}),
+        ...(!current || !complete ? {
+          reason: "Run a current comparison for this page.",
+        } : {}),
         fidelityPolicy: policy,
       };
     });
@@ -1945,7 +1974,7 @@ export class PackCreatorService {
       patternFidelity,
     };
     if (this.draftPackage) {
-      this.draftPackage = this.reapplyFidelityPolicy(this.draftPackage, nextSnapshot);
+      this.draftPackage = this.reapplyFidelityPolicy(this.draftPackage, nextSnapshot, unsafeEvidencePaths);
     }
     this.setSnapshot(nextSnapshot);
     this.validationFingerprint = null;
@@ -1955,12 +1984,15 @@ export class PackCreatorService {
   private reapplyFidelityPolicy(
     current: PackDraftPackageV1,
     snapshot: PackWorkspaceSnapshotV1,
+    removedEvidencePaths: ReadonlySet<string> = new Set(),
   ): PackDraftPackageV1 {
     if (!current.manifest.validation.some((record) => record.check === "fidelity")) return current;
     const prior = current.manifest.validation.find((record) => record.check === "fidelity")!;
     const manifest = structuredClone(current.manifest);
-    const files = current.files.filter((file) => file.path !== "checks/fidelity.json");
-    manifest.files = manifest.files.filter((file) => file.path !== "checks/fidelity.json");
+    const files = current.files.filter((file) =>
+      file.path !== "checks/fidelity.json" && !removedEvidencePaths.has(file.path));
+    manifest.files = manifest.files.filter((file) =>
+      file.path !== "checks/fidelity.json" && !removedEvidencePaths.has(file.path));
     manifest.validation = manifest.validation.filter((record) => record.check !== "fidelity");
     const results = [
       ...(snapshot.fidelity ?? []).filter((item) => hasComponentFidelityEvidence(snapshot, item)),
@@ -1986,7 +2018,8 @@ export class PackCreatorService {
       effectiveMode: null,
       evidence: [],
       evidencePaths: prior.evidencePaths.filter((path) =>
-        path !== "checks/fidelity.json" && manifest.files.some((file) => file.path === path)),
+        path !== "checks/fidelity.json" && !removedEvidencePaths.has(path) &&
+        manifest.files.some((file) => file.path === path)),
       details: {
         policy,
         warnings: warnings.map((result) => ({
@@ -2969,6 +3002,10 @@ export class PackCreatorService {
     if (!component.supportedStates.some((state) => state.stateId === input.stateId)) {
       throw new PackCreatorError("required-evidence", "The comparison state is not declared by the component.");
     }
+    if (!packUsesLocalTextDiagnostics(input.comparison)) {
+      throw new PackCreatorError("required-evidence",
+        "Run a new comparison. The saved text differences contain source or replay values.");
+    }
     const receipt = current.manifest.references.find((item) => item.evidenceId === input.evidenceId);
     if (!isComponentFidelityEvidence(receipt, input, profile)) {
       throw new PackCreatorError("required-evidence", componentFidelityCaptureAction(input));
@@ -2990,17 +3027,20 @@ export class PackCreatorService {
       textCoversUnmaskedPixels: input.comparison.textCoversUnmaskedPixels,
       textDifferences: input.comparison.textDifferences,
     });
+    const textReason = safeTextComparisonReason(input.comparison);
     const resultReason = componentFidelityReason({
       status: resultStatus,
       threshold: input.comparison.threshold,
       differingPixelRatio: input.comparison.differingPixelRatio,
       differingPixels: input.comparison.differingPixels,
       comparedPixels: input.comparison.comparedPixels,
-    }, resultStatus === "warning"
-      ? input.comparison.gap ?? "The visual comparison exceeds the strict visual limit."
+    }, textReason ?? (resultStatus === "warning"
+      ? "The visual comparison exceeds the strict visual limit."
       : resultStatus === "evidence-missing" && input.comparison.status !== "evidence-missing"
         ? "Run a current comparison for this component."
-        : input.comparison.gap ?? (resultStatus === "differences-found"
+        : resultStatus === "evidence-missing" && input.comparison.gap === packFullyMaskedComparisonReasonV1
+          ? packFullyMaskedComparisonReasonV1
+        : resultStatus === "differences-found"
           ? input.comparison.differingPixelRatio === null ? "The text check found differences."
             : `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
           : resultStatus === "evidence-missing" ? "Run a current comparison for this component." : null),
@@ -3066,7 +3106,7 @@ export class PackCreatorService {
       ? null
       : status === "failing" && resultStatus === "differences-found"
         ? resultReason
-        : input.comparison.gap ?? (status === "failing"
+        : textReason ?? (status === "failing"
           ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
           : "The fidelity case is missing evidence.");
     const evidence: PackAcceptanceCheckEvidenceV1[] = [
@@ -3231,6 +3271,10 @@ export class PackCreatorService {
     if (input.status !== rawStatus) {
       throw new PackCreatorError("fidelity-unverified", "The pattern pixel and structure results are inconsistent.");
     }
+    if (!packUsesLocalPatternDiagnostics(input)) {
+      throw new PackCreatorError("required-evidence",
+        "Run a new comparison. The saved pattern text differences contain source or replay values.");
+    }
     if (!(input.previewPng instanceof Uint8Array) || !input.previewPng.byteLength ||
         input.previewPng.byteLength > componentCaptureLimits.pngBytes) {
       throw new PackCreatorError("required-evidence", "The isolated page-pattern screenshot is invalid.");
@@ -3314,10 +3358,9 @@ export class PackCreatorService {
       : aggregateStatus === "differences-found" ? "failing" : "blocked";
     const fidelityRecord = addValidationReport(manifest, files, "fidelity", {
       status,
-      reason: status === "passing" ? null : input.comparison.gap ??
-        (status === "failing"
-          ? "The page or form pattern differs in pixels or structure."
-          : "The page-pattern fidelity case is missing evidence."),
+      reason: status === "passing" ? null : status === "failing"
+        ? "The page or form pattern differs in pixels or structure."
+        : "The page-pattern fidelity case is missing evidence.",
       scope: "product-capture",
       fidelityThreshold: componentCaptureLimits.differingPixelRatio,
       fidelityPolicy,
@@ -3358,11 +3401,11 @@ export class PackCreatorService {
       structureDifferences: input.structureDifferences,
       fidelityPolicy,
       evidencePaths: ownPaths,
-      reason: input.comparison.gap ?? (derivedStatus === "differences-found"
+      reason: derivedStatus === "differences-found"
         ? (input.structureDifferences.length
           ? "The page or form structure differs from the captured pattern."
           : `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`)
-        : null),
+        : null,
       comparedAt: new Date().toISOString(),
       inputKey: componentFidelityInputKey(this.snapshot, input),
     };
@@ -3522,6 +3565,9 @@ export class PackCreatorService {
         (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length))) {
       blockers.push("Run a complete text check that covers every unmasked pixel before library acceptance.");
     }
+    if (this.snapshot.fidelity?.some((result) => !packUsesLocalTextDiagnostics(result))) {
+      blockers.push("Run a current comparison before library acceptance; the saved text result uses reference values.");
+    }
     let packageContentHash: string | null = null;
     if (!candidate || !this.draftPackage) {
       blockers.push("A materialized Pack candidate is required.");
@@ -3599,6 +3645,10 @@ export class PackCreatorService {
         (!packComponentTextOnlyEvidenceV1(result) || result.textDifferences?.length))) {
       throw new PackCreatorError("required-evidence",
         "Run a complete text check that covers every unmasked pixel before library acceptance.");
+    }
+    if (this.snapshot.fidelity?.some((result) => !packUsesLocalTextDiagnostics(result))) {
+      throw new PackCreatorError("required-evidence",
+        "Run a current comparison before library acceptance; the saved text result uses reference values.");
     }
     if (!this.dependencies.library) {
       throw new PackCreatorError("persistence-failure", "The local Pack library is not available in this app build.");

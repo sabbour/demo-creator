@@ -996,7 +996,8 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     },
   };
   const workspace = makeWorkspace([receipt]);
-  const store = new PackStore("C:\\pack-component-fidelity-test-root", new MemoryFileSystem());
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-component-fidelity-test-root", fileSystem);
   const candidate = makeCandidate(workspace);
   const service = new PackCreatorService(workspace, {
     model: {
@@ -1092,8 +1093,8 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
       maskedPixels: 0,
       maskedPixelRatio: 0,
       dimensionDelta: { width: 0, height: 0 },
-      gap: "The text check found 1 difference: \"Name\" is missing.",
-      textDifferences: [{ text: "Name", property: "missing", source: "Name", preview: null }],
+      gap: "The text check found 1 difference: $capture.text.0 at 1,2 is missing in the preview.",
+      textDifferences: [{ text: "$capture.text.0", property: "missing", source: "1,2", preview: null }],
       overlayPng: null,
     },
   });
@@ -1105,6 +1106,11 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
   assert.ok(failedPaths.some((file) => file.endsWith("-comparison.json") && !firstPaths.includes(file)));
   assert.ok(firstPaths.filter((file) => file !== "checks/fidelity.json")
     .every((file) => !failedPackage!.draftPackage!.files.some((item) => item.path === file)));
+  const failedDiagnostics = new TextDecoder().decode(
+    failedPackage!.draftPackage!.files.find((file) => file.path === "checks/fidelity.json")!.bytes,
+  );
+  assert.match(failedDiagnostics, /\$capture\.text\.0/u);
+  assert.doesNotMatch(failedDiagnostics, /Name/u);
   const position = await service.recordFidelityComparison(makeBinding(textFailed), {
     evidenceId: receipt.evidenceId,
     componentId: "overview",
@@ -1115,7 +1121,7 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
       status: "differences-found", threshold: 0.05, colorThreshold: 0.1, width: 1, height: 1,
       comparedPixels: 100, differingPixels: 2, differingPixelRatio: 0.02, maskedPixels: 0,
       maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
-      textDifferences: [{ text: "Name", property: "position", source: "1,2", preview: "6,2" }],
+      textDifferences: [{ text: "$capture.text.0", property: "position", source: "1,2", preview: "6,2" }],
     },
   });
   await service.saveDraft(makeBinding(position));
@@ -1211,13 +1217,33 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
   assert.equal(missing.fidelity?.[0]?.differingPixelRatio, null);
   const knownDifference = await recordText({
     ...textOnly, status: "differences-found", textCoversUnmaskedPixels: false,
-    textDifferences: [{ text: "Heading", property: "missing", source: "0,0", preview: null }],
+    textDifferences: [{ text: "$capture.text.0", property: "missing", source: "0,0", preview: null }],
   }, makeBinding(missing));
   assert.equal(knownDifference.fidelity?.[0]?.status, "differences-found");
   const knownRelaxed = service.setStrictVisual(makeBinding(knownDifference), false);
   assert.equal(knownRelaxed.fidelity?.[0]?.status, "differences-found");
   const knownStrict = service.setStrictVisual(makeBinding(knownRelaxed), true);
   assert.equal(knownStrict.fidelity?.[0]?.status, "differences-found");
+
+  await service.saveDraft(makeBinding(knownStrict));
+  const files = (fileSystem as unknown as { files: Map<string, Buffer> }).files;
+  const workspacePath = [...files.keys()].find((file) => path.basename(file) === "workspace.json")!;
+  const storedWorkspace = JSON.parse(files.get(workspacePath)!.toString("utf8"));
+  storedWorkspace.snapshot.fidelity[0].textDifferences = [{
+    text: "Private row", property: "missing", source: "0,0", preview: null,
+  }];
+  storedWorkspace.snapshot.fidelity[0].reason = 'The text check found "Private row".';
+  files.set(workspacePath, Buffer.from(JSON.stringify(storedWorkspace), "utf8"));
+  const reopenedLegacy = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(reopenedLegacy?.snapshot.fidelity?.[0]?.status, "evidence-missing");
+  assert.equal(reopenedLegacy?.snapshot.fidelity?.[0]?.textDifferences, undefined);
+  assert.deepEqual(reopenedLegacy?.snapshot.fidelity?.[0]?.evidencePaths, []);
+  assert.doesNotMatch(JSON.stringify(reopenedLegacy?.snapshot), /Private row/u);
+  assert.doesNotMatch(JSON.stringify(reopenedLegacy?.draftPackage?.files.map((file) =>
+    new TextDecoder().decode(file.bytes))), /Private row/u);
+  assert.equal(reopenedLegacy?.draftPackage?.files.some((file) => file.path === "checks/fidelity.json"), false);
+  assert.equal(reopenedLegacy?.draftPackage?.manifest.validation.find((item) =>
+    item.check === "fidelity")?.status, "blocked");
 });
 
 test("repeated fidelity cases retain all 15 paths through validation, save, and reopen", async () => {
@@ -1667,7 +1693,8 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
       }],
     }),
   });
-  const store = new PackStore("C:\\pack-pattern-fidelity-test-root", new MemoryFileSystem());
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-pattern-fidelity-test-root", fileSystem);
   const service = new PackCreatorService(workspace, {
     model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
     evidenceReader: { async read() {
@@ -1729,6 +1756,17 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
     ),
     /Matched limits/u,
   );
+  const memoryFiles = (fileSystem as unknown as { files: Map<string, Buffer> }).files;
+  const workspacePath = [...memoryFiles.keys()].find((file) => path.basename(file) === "workspace.json")!;
+  const storedWorkspace = JSON.parse(memoryFiles.get(workspacePath)!.toString("utf8"));
+  storedWorkspace.snapshot.patternFidelity[0].structureDifferences = [{
+    field: "text", expected: "Private title: position 1,2", actual: "6,2",
+  }];
+  memoryFiles.set(workspacePath, Buffer.from(JSON.stringify(storedWorkspace), "utf8"));
+  const reopenedLegacy = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(reopenedLegacy?.snapshot.patternFidelity?.[0]?.status, "evidence-missing");
+  assert.deepEqual(reopenedLegacy?.snapshot.patternFidelity?.[0]?.structureDifferences, []);
+  assert.doesNotMatch(JSON.stringify(reopenedLegacy), /Private title/u);
 });
 
 
