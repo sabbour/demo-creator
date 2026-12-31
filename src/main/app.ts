@@ -50,7 +50,7 @@ import {
   type ReferenceBrowserWindow
 } from "./reference-browser.js";
 import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
-import { BrowserAgentControl, stopBrowserAfterAbort } from "./browser-agent-control.js";
+import { BrowserAgentControl, handleBrowserControlChange } from "./browser-agent-control.js";
 import { BrowserSession } from "./browser-session.js";
 import { bindBrowserTools } from "./browser-tools.js";
 import { browserOwnerToken as browserOwnerTokenFromBinding } from "./browser-owner-adapters.js";
@@ -799,7 +799,7 @@ function resolvePackDecisionClient(): Promise<ResolvedPackDecisionClient> {
   runDrivers.set(run, pending);
   return pending;
 }
-copilot.setBrowserToolsProvider((taskName) => {
+copilot.setBrowserToolsProvider((taskName, onRetry) => {
   if (!mainWindow) return [];
   const referenceWindow = mainWindow as ReferenceBrowserWindow;
   const packOwner = packOwners.getBrowserBinding(referenceWindow);
@@ -865,7 +865,7 @@ copilot.setBrowserToolsProvider((taskName) => {
     return mainWindow
       ? packWorkspaces.guardQueuedDownloadTools(referenceWindow, [
           ...(browserAgentControls.has(mainWindow.id)
-            ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "pack" })
+            ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "pack" }, onRetry)
             : []),
           ...(exploreTool ? [exploreTool] : []),
           ...canvasTools,
@@ -879,7 +879,7 @@ copilot.setBrowserToolsProvider((taskName) => {
   return mainWindow
     ? chat.guardStoryPlanTools([
         ...(browserAgentControls.has(mainWindow.id)
-          ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "project" })
+          ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "project" }, onRetry)
           : []),
         ...canvasTools,
       ])
@@ -1503,21 +1503,11 @@ referenceBrowser.onStateChangedV3((window, state) => {
       !state.active || !state.visible || state.overlayHidden) {
     agentCursorOverlays.get(window.id)?.hide();
   }
-  if (!control?.state().sharing || control.state().browserId !== state.browserId) return;
-  // The agent closed one of its own tabs; it switches to another tab, so sharing continues.
-  if (state.kind === "stopped" && control.isClosingTarget(state.browserId)) return;
-  if (state.kind === "stopped" || state.controlState === "taking-over") {
-    const reason = state.kind === "stopped" ? "browser-closed" as const : "browser-taken-over" as const;
-    void stopBrowserAfterAbort(
-      control,
-      (cause) => copilot.abortBrowserToolRequest(cause),
-      reason,
-      state.kind === "stopped" ? "The browser closed." : "The author took control.",
-    )
-      .catch((error: unknown) =>
+  if (!control) return;
+  void handleBrowserControlChange(control, state, (cause) => copilot.abortBrowserToolRequest(cause))
+    .catch((error: unknown) =>
       console.error("Browser agent cleanup after browser state change failed:", error)
     );
-  }
 });
 const pickPackImport = async (window: BrowserWindow) => {
   const result = await dialog.showOpenDialog(window, {

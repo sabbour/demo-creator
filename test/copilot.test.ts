@@ -66,6 +66,7 @@ import { canonicalJson, sha256 } from "../src/main/reference-page.js";
 import { CopilotDiagnostics, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
+import { bindBrowserTools } from "../src/main/browser-tools.js";
 import {
   grammarSize,
   requestGrammarBudget,
@@ -3779,6 +3780,16 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
     a2uiMessages: [],
   };
   const copilot = new CopilotService(directory.path, () => fake);
+  const owner = { kind: "pack" as const, id: "idle-retry", generation: 1 };
+  const approvals: string[] = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => copilot.currentRequestSignal(),
+    onStateChanged: () => {},
+    requestOriginApproval: async ({ origin }) => { approvals.push(origin); return false; },
+  });
+  copilot.setBrowserToolsProvider((_task, onRetry) => bindBrowserTools(control, { owner }, onRetry));
   const lifecycle: Array<{ event: string; details: Record<string, unknown> }> = [];
   const diagnostics = (copilot as unknown as {
     diagnostics: { recordLifecycle(event: string, details: Record<string, unknown>): Promise<void> };
@@ -3799,6 +3810,7 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
     await sendStarted.promise;
     const driverRun = copilot.currentRun();
     const attempt = copilot.currentRequestSignal();
+    const original = control.packTools().find((tool) => tool.name === "browser_open_tab")!;
     assert.ok(driverRun);
     t.mock.timers.tick(chatModelTurnIdleTimeoutMs + 1);
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -3807,6 +3819,14 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
     assert.equal(copilot.currentRun(), driverRun);
     assert.equal(fake.abortCount, 1);
     assert.equal(fake.sendCount, 2);
+    const open = fake.CreateSessionOptions?.tools?.definitions?.find((tool) => tool.name === "browser_open_tab");
+    assert.ok(open?.handler);
+    const args = { url: "https://retry.test/" };
+    const invocation = { sessionId: "retry", toolCallId: "retry-open", toolName: open.name, arguments: args };
+    await original.handler!(args, invocation);
+    assert.deepEqual(approvals, []);
+    await open.handler(args, invocation);
+    assert.deepEqual(approvals, ["https://retry.test"]);
     sendGate.resolve();
     await request;
     await idle;
@@ -5572,9 +5592,19 @@ test("Pack parent turn retains its live agentTaskSession after completion until 
     changeSet: null,
   };
   const copilot = new CopilotService(directory.path, () => fake);
+  const owner = { kind: "pack" as const, id: "pack-live-1", generation: 1 };
+  const approvals: string[] = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => copilot.currentRequestSignal(),
+    onStateChanged: () => {},
+    requestOriginApproval: async ({ origin }) => { approvals.push(origin); return false; },
+  });
+  copilot.setBrowserToolsProvider((_task, onRetry) => bindBrowserTools(control, { owner }, onRetry));
   try {
     await copilot.check();
-    await copilot.generatePackChatResponse(
+    const sendTurn = () => copilot.generatePackChatResponse(
       "Build Pack",
       "model-live",
       [],
@@ -5585,6 +5615,7 @@ test("Pack parent turn retains its live agentTaskSession after completion until 
       undefined,
       "pack-live-1",
     );
+    await sendTurn();
     const liveTaskSession = copilot.packAgentTaskSession("pack-live-1");
     assert.ok(liveTaskSession, "Pack parent task session should stay live after the turn finishes.");
     assert.equal(disconnects, 0);
@@ -5593,8 +5624,18 @@ test("Pack parent turn retains its live agentTaskSession after completion until 
     });
     assert.equal(sendCalls, 1);
 
-    await copilot.retirePackTaskSession("pack-live-1");
+    const oldOpen = fake.CreateSessionOptions?.tools?.definitions?.find((tool) => tool.name === "browser_open_tab");
+    assert.ok(oldOpen?.handler);
+    const args = { url: "https://next-turn.test/" };
+    await oldOpen.handler(args, { sessionId: "old", toolName: oldOpen.name, toolCallId: "old", arguments: args });
+    assert.deepEqual(approvals, []);
+    await control.stop();
+    fake.toolDispatch = { name: "browser_open_tab", arguments: args };
+    await sendTurn();
+    assert.deepEqual(approvals, ["https://next-turn.test"]);
     assert.equal(disconnects, 1);
+    await copilot.retirePackTaskSession("pack-live-1");
+    assert.equal(disconnects, 2);
     assert.equal(copilot.packAgentTaskSession("pack-live-1"), undefined);
   } finally {
     await copilot.stop();

@@ -12,6 +12,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import type { IpcMainInvokeEvent } from "electron";
 import {
   BrowserAgentControl,
+  handleBrowserControlChange,
   stopBrowserAfterAbort,
   canContinueIconDiscoveryScroll,
   iconDiscoveryScrollBudgetMs,
@@ -134,7 +135,7 @@ function getTool(control: BrowserAgentControl, name: string) {
 function getPackTool(control: BrowserAgentControl, name: string) {
   const tool = control.packTools().find((item) => item.name === name);
   assert.ok(tool, `Missing Pack browser tool: ${name}`);
-  return tool.handler as (args: unknown) => Promise<unknown>;
+  return tool.handler as (args: unknown, invocation?: { signal: AbortSignal }) => Promise<unknown>;
 }
 
 function makeControl(options: {
@@ -2105,8 +2106,9 @@ test("Pack agent switches independent native browser targets and preserves page 
     },
     switchTarget: async (id) => { active = id; },
     closeTarget: async (id) => {
-      // The app's browser-stopped listener asks the control whether it closes this tab itself.
       closingDuringClose.push(control.isClosingTarget(id));
+      await handleBrowserControlChange(control, { kind: "stopped", controlState: "stopped", browserId: id },
+        async () => assert.fail("Closing an agent tab must not stop the request"));
       if (id === active) active = browserId;
     },
   });
@@ -2384,6 +2386,198 @@ test("Pack viewport screenshots fail fast while the shared browser is hidden", a
   };
   const hiddenDuringCapture = await screenshot({}) as { resultType: string; textResultForLlm: string };
   assert.match(hiddenDuringCapture.textResultForLlm, /not ready within 8 seconds.*browser_snapshot/su);
+});
+
+for (const packScopeKey of ["intake:restart", "pack:restart"]) {
+  test(`a fresh ${packScopeKey} request asks before opening after a shared browser stops`, async () => {
+    const manager = new BrowserOriginApprovalManager();
+    const cards: Array<{ requestId: string; origin: string }> = [];
+    const window = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        send: (_channel: string, card: typeof cards[number]) => cards.push(card),
+      },
+    }) as unknown as Parameters<BrowserOriginApprovalManager["requestApproval"]>[0];
+    const url = "https://restart.test/";
+    let request = new AbortController();
+    let owner = { kind: "pack" as const, id: "previous", generation: 1, packScopeKey: "pack:previous" };
+    let target: { browserId: string; port: number } | null = { browserId, port: 43210 };
+    let opens = 0;
+    const control = new BrowserAgentControl({
+      getTarget: () => target,
+      getOwnerToken: () => owner,
+      getRequestSignal: () => request.signal,
+      onStateChanged: () => {},
+      connect: async () => makeBrowser([makePage(opens ? url : "https://old.test/").page]).browser,
+      requestOriginApproval: ({ origin, signal, ownerKind, packScopeKey, owner }) =>
+        manager.requestApproval(window, origin, signal, ownerKind, packScopeKey, owner),
+      openTarget: async () => {
+        opens++;
+        return target = { browserId: secondBrowserId, port: 43211 };
+      },
+    });
+    const unopened = getPackTool(control, "browser_open_tab");
+    await control.share(browserId, true);
+    const shared = getPackTool(control, "browser_open_tab");
+    await control.stop();
+    target = null;
+    const revoked = getPackTool(control, "browser_open_tab");
+    for (const open of [unopened, shared, revoked]) {
+      assert.equal((await open({ url }) as { resultType: string }).resultType, "failure");
+    }
+    request.abort();
+    request = new AbortController();
+    owner = { ...owner, id: "restart", generation: 2, packScopeKey };
+    const tools = control.packTools();
+    const get = (name: string) => tools.find((tool) => tool.name === name)!.handler as ReturnType<typeof getPackTool>;
+    await get("browser_open_tab")({ url }, { signal: AbortSignal.abort() });
+    assert.equal(cards.length, 0);
+    const pending = get("browser_open_tab")({ url });
+    assert.equal(cards[0]?.origin, "https://restart.test");
+    assert.equal(opens, 0);
+    manager.resolve(window, cards[0]!.requestId, true);
+    assert.match(await pending as string, /"tabId":"tab-/u);
+    for (const open of [unopened, shared, revoked]) {
+      assert.equal((await open({ url }) as { resultType: string }).resultType, "failure");
+    }
+    assert.match(await get("browser_snapshot")({}) as string, /Address: https:\/\/restart\.test/u);
+    assert.equal(opens, 1);
+    assert.equal(cards.length, 1);
+    await control.stop();
+  });
+}
+
+test("browser opens fail throughout takeover, including the wait before stop", async () => {
+  const owner = { kind: "pack" as const, id: "takeover", generation: 1 };
+  let request = new AbortController();
+  let opens = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => request.signal,
+    onStateChanged: () => {},
+    openTarget: async () => { opens++; throw new Error("Unexpected open"); },
+  });
+  const url = "https://takeover.test/";
+  control.approveOrigin(url);
+  const abort = deferred<void>();
+  const stopping = stopBrowserAfterAbort(control, () => abort.promise, "browser-taken-over", "Takeover");
+  request = new AbortController();
+  const open = getPackTool(control, "browser_open_tab");
+  await open({ url });
+  abort.resolve();
+  await stopping;
+  await open({ url });
+  assert.equal(opens, 0);
+});
+
+async function suspendApprovedOpen() {
+  const page = makePage();
+  const connection = makeBrowser([page.page]);
+  const activating = deferred<void>();
+  const release = deferred<null>();
+  Object.assign(page.page, { context: () => ({
+    newCDPSession: () => { activating.resolve(); return release.promise; },
+  }) });
+  const owner = { kind: "pack" as const, id: "activation", generation: 1 };
+  const request = new AbortController();
+  const invocation = new AbortController();
+  let cancelled = 0;
+  let opens = 0;
+  const target = { browserId, port: 43210, cancel: async () => { cancelled++; } };
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => request.signal,
+    onStateChanged: () => {},
+    connect: async () => connection.browser,
+    openTarget: async () => { opens++; return target; },
+  });
+  control.approveOrigin(page.address);
+  const open = getPackTool(control, "browser_open_tab");
+  const pending = open({ url: page.address }, { signal: invocation.signal });
+  await activating.promise;
+  assert.equal(control.state().sharing, false);
+  return {
+    control, invocation, page,
+    get opens() { return opens; },
+    async resumeAndCheckCancellation() {
+      release.resolve(null);
+      assert.equal((await pending as { resultType: string }).resultType, "failure");
+      assert.equal(cancelled, 1);
+      assert.equal(connection.closeCount, 1);
+      assert.equal(control.state().sharing, false);
+      assert.equal(control.currentLiveActivity(), null);
+    },
+  };
+}
+
+test("cancelling an approved open during page activation discards the attachment", async () => {
+  const open = await suspendApprovedOpen();
+  open.invocation.abort();
+  await open.resumeAndCheckCancellation();
+});
+
+for (const [kind, controlState, reason] of [
+  ["ready", "taking-over", "browser-taken-over"],
+  ["stopped", "stopped", "browser-closed"],
+] as const) {
+  test(`${reason} revokes an approved open during page activation`, async () => {
+    const open = await suspendApprovedOpen();
+    const { control, page } = open;
+    const causes: string[] = [];
+    const abort = async (cause: string) => { causes.push(cause); };
+    await handleBrowserControlChange(control, { kind, controlState, browserId: secondBrowserId }, abort);
+    assert.deepEqual(causes, []);
+    await handleBrowserControlChange(control, { kind, controlState, browserId }, abort);
+    await open.resumeAndCheckCancellation();
+    assert.deepEqual(causes, [reason]);
+    const retry = await getPackTool(control, "browser_open_tab")({ url: page.address });
+    assert.equal((retry as { resultType: string }).resultType, "failure");
+    assert.equal(open.opens, 1);
+    const click = await getPackTool(control, "browser_click")({ selector: "button" });
+    assert.equal((click as { resultType: string }).resultType, "failure");
+    assert.equal(page.clicks, 0);
+  });
+}
+
+test("a cancelled approval cannot replace or remove the next request's pending card", async () => {
+  const owner = { kind: "pack" as const, id: "approval", generation: 1, packScopeKey: "pack:approval" };
+  const url = "https://approval.test/";
+  let request = new AbortController();
+  const cards: ReturnType<typeof deferred<boolean>>[] = [];
+  const target = { browserId, port: 43210 };
+  let opens = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => request.signal,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([makePage(url).page]).browser,
+    requestOriginApproval: () => {
+      const card = deferred<boolean>();
+      cards.push(card);
+      return card.promise;
+    },
+    openTarget: async () => { opens++; return target; },
+  });
+  const first = getPackTool(control, "browser_open_tab")({ url });
+  request.abort();
+  request = new AbortController();
+  const second = getPackTool(control, "browser_open_tab")({ url });
+  cards[0]!.resolve(false);
+  assert.equal((await first as { resultType: string }).resultType, "failure");
+  assert.equal(cards.length, 2);
+  const sameRequest = control.ensurePackOriginApproved(url, owner.packScopeKey);
+  assert.equal(cards.length, 2);
+  assert.equal(opens, 0);
+  cards[1]!.resolve(true);
+  await sameRequest;
+  assert.match(await second as string, /"tabId":"tab-/u);
+  assert.equal(opens, 1);
+  assert.match(await getPackTool(control, "browser_snapshot")({}) as string, /Address: https:\/\/approval\.test/u);
+  await control.stop();
 });
 
 test("cancelling a lazy tab open prevents late attach and sharing", async () => {
@@ -5909,6 +6103,7 @@ test("Pack agent origin approval: bounce through unapproved redirect prompts onc
   const page = makePage("about:blank");
   const browser = makeBrowser([page.page]);
   const owner = { kind: "pack" as const, id: "workspace-sign-in", generation: 30 };
+  let request = new AbortController();
   const prompts: string[] = [];
   const handedOffOrigins: Array<string | undefined> = [];
   let cancelCount = 0;
@@ -5917,6 +6112,7 @@ test("Pack agent origin approval: bounce through unapproved redirect prompts onc
   const signIn = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc";
 
   const control = new BrowserAgentControl({
+    getRequestSignal: () => request.signal,
     getTarget: () => target,
     getOwnerToken: () => owner,
     onStateChanged: () => {},
@@ -5964,6 +6160,7 @@ test("Pack agent origin approval: bounce through unapproved redirect prompts onc
   // A tab that settles on the sign-in page shows the approval card, never runs returnControl on deny, and cancels.
   staysOnSignIn = true;
   await control.stop();
+  request = new AbortController();
   target = null;
   const stayed = await invoke("browser_open_tab", {
     url: "https://iconcloud.design/browse/azure-icons/storage",
@@ -7223,6 +7420,7 @@ test("explicit site denials persist across attachTarget, browser_open_tab reuse,
     generation: 1,
     packScopeKey: "pack:ws-denial-persist",
   };
+  let request: AbortController | undefined;
   const prompts: string[] = [];
   let target: { browserId: string; port: number; reused?: boolean } = {
     browserId,
@@ -7232,6 +7430,7 @@ test("explicit site denials persist across attachTarget, browser_open_tab reuse,
 
   const control = new BrowserAgentControl({
     userDataDirectory: userData,
+    getRequestSignal: () => request?.signal,
     getTarget: () => target,
     getTargetUrl: () => page.address,
     getOwnerToken: () => owner,
@@ -7274,6 +7473,7 @@ test("explicit site denials persist across attachTarget, browser_open_tab reuse,
   assert.equal(control.isOriginApprovedForPack("https://www.iconcloud.design", "pack:ws-denial-persist"), false);
   await control.stop();
 
+  request = new AbortController();
   const blockedReuse = await invoke("browser_open_tab", {
     url: "https://www.iconcloud.design/icons",
   }) as { resultType?: string; textResultForLlm?: string };
@@ -10986,7 +11186,7 @@ test("saved screenshot comparisons run without a shared page while live reads st
     comparePatternScreenshots: async () =>
       ({ status: "matched", differingPixelRatio: 0, structureDifferences: [] }) as never,
   });
-  const tools = control.packTools(owner);
+  let tools = control.packTools(owner);
   const run = (name: string, args: unknown) =>
     (tools.find((tool) => tool.name === name)!.handler as (args: unknown) => Promise<unknown>)(args);
   const component = { evidenceId: "ev-1", componentId: "recent", profileId: "desktop", stateId: "default" };
@@ -11018,6 +11218,7 @@ test("saved screenshot comparisons run without a shared page while live reads st
   requestController.abort();
   assert.deepEqual(await run("browser_compare_component_screenshots", component), cancelled);
   requestController = new AbortController();
+  tools = control.packTools(owner);
   assert.equal(compared.length, 2);
   const invocationController = new AbortController();
   holdComparison = true;

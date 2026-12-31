@@ -660,6 +660,8 @@ export function sessionOptions(
   };
 }
 
+type BrowserToolsProvider = (taskName?: AgentTaskName, onRetry?: (rebind: () => void) => void) => Tool[];
+
 export class CopilotService {
   private readonly diagnostics: CopilotDiagnostics;
   private customModelSettings: CustomModelSettingsSource | undefined;
@@ -752,7 +754,7 @@ export class CopilotService {
   private readonly agentTaskEventListeners = new Set<
     (event: AgentTaskEventNotification) => void
   >();
-  private browserToolsProvider: ((taskName?: AgentTaskName) => Tool[]) | undefined;
+  private browserToolsProvider: BrowserToolsProvider | undefined;
   private browserRequestLifecycleListener: ((active: boolean) => void) | undefined;
   private packToolTimeoutListener: (() => void) | undefined;
   private rejectActiveForPendingOriginApproval: ((message: string) => void) | undefined;
@@ -1108,7 +1110,7 @@ export class CopilotService {
     this.diagnosticLoggingFailureListener = listener;
   }
 
-  setBrowserToolsProvider(provider: (taskName?: AgentTaskName) => Tool[]): void {
+  setBrowserToolsProvider(provider: BrowserToolsProvider): void {
     this.browserToolsProvider = provider;
   }
 
@@ -3184,7 +3186,10 @@ export class CopilotService {
     const runId = randomUUID();
     this.activeRun = { id: runId };
     this.activeRequestController = requestController;
-    const allBrowserTools = includeBrowserTools ? this.browserToolsProvider?.(taskName) ?? [] : [];
+    let rebindBrowserTools: (() => void) | undefined;
+    const allBrowserTools = includeBrowserTools
+      ? this.browserToolsProvider?.(taskName, (rebind) => { rebindBrowserTools = rebind; }) ?? []
+      : [];
     const rawBrowserTools = readOnly
       ? allBrowserTools.filter((tool) => this.planReadOnlyBrowserTools.has(tool.name))
       : allBrowserTools;
@@ -3939,6 +3944,7 @@ export class CopilotService {
           idleRetried = true;
           requestController = new AbortController();
           this.activeRequestController = requestController;
+          rebindBrowserTools?.();
           void this.diagnostics.recordLifecycle("copilot-request-resume", {
             ...diagnosticBase,
             reason: "model-turn-idle-timeout",

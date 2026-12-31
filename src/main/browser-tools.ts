@@ -52,7 +52,21 @@ export function ownerBrowserTools(_owner: BrowserOwnerToken | null): ReadonlySet
 export function bindBrowserTools(
   catalog: BrowserToolCatalog,
   request: BrowserToolBinding,
+  onRetry?: (rebind: () => void) => void,
 ): Tool[] {
+  if (onRetry) {
+    // The SDK retains its definitions on idle retry. Keep the original owner and tool list.
+    let current = bindBrowserTools(catalog, request);
+    onRetry(() => { current = bindBrowserTools(catalog, request); });
+    return current.map((tool) => ({
+      ...tool,
+      handler: (args, invocation) => {
+        const handler = current.find(({ name }) => name === tool.name)?.handler;
+        if (!handler) throw new Error("The browser tool is no longer available.");
+        return handler(args, invocation);
+      },
+    }));
+  }
   const mode = request.mode ?? request.owner?.kind ?? "shared";
   const tools = mode === "pack"
     ? catalog.packTools(request.owner)
