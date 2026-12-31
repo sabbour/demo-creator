@@ -12,6 +12,7 @@ import {
   type PackBrowserIconInventorySummaryV2,
 } from "../src/main/browser-agent-control.js";
 import { strictResponseSchema } from "../src/main/strict-response-schema.js";
+import { toolResultByteLimit } from "../src/main/agent-tool-loop-guard.js";
 import { makeTestDirectory } from "./helpers.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import {
@@ -14239,6 +14240,7 @@ test("pack_capture_evidence saves a redacted capture group with site build ID an
 test("full-page pack_capture_evidence pairs the viewport and reports missing build evidence", async () => {
   const browserId = "44444444-4444-4444-8444-444444444444";
   let currentBuildId: string | null = "workshop-2026.12.15";
+  let structureDetail = "";
   const harness = createHarness(
     async () => null,
     true,
@@ -14258,7 +14260,10 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
       assert.deepEqual(target, { selector: "body" });
       return { capture: await capture(), structure: {
         status: "paired", siteBuildId: currentBuildId,
-        data: { nodes: [{ tag: "body", parentIndex: null, styleIndex: 0 }], styles: [{ color: "black" }] },
+        data: {
+          nodes: [{ tag: "body", parentIndex: null, styleIndex: 0, detail: structureDetail }],
+          styles: [{ color: "black" }],
+        },
       } };
     },
     bindCaptureResponseIdentity: () => async () => null,
@@ -14306,11 +14311,60 @@ test("full-page pack_capture_evidence pairs the viewport and reports missing bui
     stateId: "default",
   }, { sessionId: "session", toolCallId: "cap-build-2", toolName: "pack_capture_evidence", arguments: {} });
   assert.equal(typeof withoutMetaRaw, "string", JSON.stringify(withoutMetaRaw));
-  const withoutMeta = JSON.parse(withoutMetaRaw as string) as { evidenceId: string; captureGap?: string };
+  const withoutMeta = JSON.parse(withoutMetaRaw as string) as {
+    evidenceId: string; captureGap?: string; captureReason?: string;
+  };
   assert.match(withoutMeta.captureGap ?? "", /Keep sharing on/);
+  assert.equal(withoutMeta.captureReason, "observation-unavailable");
+  assert.ok((withoutMetaRaw as string).indexOf("\"captureGap\"") <
+    (withoutMetaRaw as string).indexOf("\"structure\""));
   const receiptWithoutMeta = serviceWithBuildId.currentSnapshot(harness.window)!.selectedEvidence
     .find((item) => item.evidenceId === withoutMeta.evidenceId)!;
   assert.equal(receiptWithoutMeta.productBuild, "Product build not recorded.");
+
+  structureDetail = "x".repeat(20_000);
+  const boundedRaw = await captureTool.handler!({
+    referenceId,
+    surfaceId: "overview",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    stateId: "default",
+  }, { sessionId: "session", toolCallId: "cap-build-3", toolName: "pack_capture_evidence", arguments: {} });
+  assert.ok(typeof boundedRaw === "string");
+  assert.ok(Buffer.byteLength(boundedRaw) <= toolResultByteLimit);
+  const bounded = JSON.parse(boundedRaw) as {
+    captureReason: string;
+    captureGap: string;
+    review: string;
+    nextStep?: string;
+    omittedFields: string[];
+    omissionReason: string;
+  };
+  assert.equal(bounded.captureReason, "observation-unavailable");
+  assert.ok(bounded.captureGap);
+  assert.ok(bounded.review);
+  assert.equal(bounded.nextStep, bounded.captureGap);
+  assert.ok(bounded.omittedFields.includes("structure"));
+  assert.equal(bounded.omissionReason, "capture-result-size-limit");
+
+  currentBuildId = "workshop-2026.12.30";
+  const completeRaw = await captureTool.handler!({
+    referenceId,
+    surfaceId: "overview",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    stateId: "default",
+  }, { sessionId: "session", toolCallId: "cap-build-4", toolName: "pack_capture_evidence", arguments: {} });
+  assert.ok(typeof completeRaw === "string");
+  assert.ok(Buffer.byteLength(completeRaw) <= toolResultByteLimit);
+  const complete = JSON.parse(completeRaw) as {
+    captureGap?: string;
+    review: string;
+    omittedFields: string[];
+    omissionReason: string;
+  };
+  assert.equal(complete.captureGap, undefined);
+  assert.ok(complete.review);
+  assert.ok(complete.omittedFields.includes("structure"));
+  assert.equal(complete.omissionReason, "capture-result-size-limit");
 });
 
 test("Stop settles Pack steering while the immediate send RPC is still pending", async () => {

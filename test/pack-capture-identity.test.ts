@@ -45,12 +45,41 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
   let script = "window.loaded = true;";
   let style = "body{color:red}";
   const html = "<!doctype html><link rel='stylesheet' href='/style.css?private=1'><script src='/app.js?private=2'></script><main>test</main>";
+  const redirectHtml = "<!doctype html><link rel='stylesheet' href='/style-redirect?private=1'><script src='/app-redirect?private=2'></script><main>test</main>";
   const server = createServer((request, response) => {
     const url = new URL(request.url!, "http://127.0.0.1");
+    if (url.pathname === "/redirect") {
+      response.writeHead(302, { location: "/redirected?private=1" });
+      response.end();
+      return;
+    }
+    if (url.pathname === "/no-document") {
+      response.writeHead(500);
+      response.end();
+      return;
+    }
+    if (url.pathname === "/app-redirect") {
+      response.writeHead(302, { location: "/app.js?redirected=1" });
+      response.end();
+      return;
+    }
+    if (url.pathname === "/style-redirect") {
+      response.writeHead(302, { location: "/style.css?redirected=1" });
+      response.end();
+      return;
+    }
+    if (url.pathname === "/not-modified.js") {
+      response.writeHead(304);
+      response.end();
+      return;
+    }
     if (url.pathname === "/app.js") { response.setHeader("content-type", "application/javascript"); response.end(script); }
     else if (url.pathname === "/style.css") { response.setHeader("content-type", "text/css"); response.end(style); }
     else if (url.pathname === "/missing.js") { response.destroy(); }
-    else { response.setHeader("content-type", "text/html"); response.end(html); }
+    else {
+      response.setHeader("content-type", "text/html");
+      response.end(url.pathname === "/redirected" ? redirectHtml : html);
+    }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -60,9 +89,13 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
   try {
     const page = await browser.newPage();
     const observer = new PackCaptureResponses();
+    const unavailable = observer.bind(page);
     assert.equal(await observer.observe(page), true);
+    assert.equal((await unavailable("group-unavailable", page.url())).reason, "observation-unavailable");
     await page.goto(`${origin}/first?private=1`);
-    const first = await observer.bind(page)("group-one", page.url());
+    const firstRead = await observer.bind(page)("group-one", page.url());
+    assert.equal(firstRead.reason, null);
+    const first = firstRead.tuple;
     assert.ok(first);
     assert.equal(first.documentUrl, `${origin}/first`);
     assert.equal(first.documentHash, hash(html));
@@ -75,16 +108,37 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
       history.pushState({}, "", "/temporary");
       history.pushState({}, "", "/first?private=1");
     });
-    assert.equal(await beforeRoute("group-stale-route", page.url()), null);
+    assert.equal((await beforeRoute("group-stale-route", page.url())).reason, "route-changed");
     await page.evaluate(() => { history.pushState({}, "", "/route?private=2"); location.hash = "panel"; });
-    const route = await observer.bind(page)("group-two", page.url());
+    const routeRead = await observer.bind(page)("group-two", page.url());
+    assert.equal(routeRead.reason, null);
+    const route = routeRead.tuple;
+    assert.ok(route);
     assert.deepEqual(route, { ...first, groupId: "group-two" });
+    await page.goto(`${origin}/same?version=one`);
+    const queryBound = observer.bind(page);
+    assert.equal((await queryBound("group-query-mismatch", `${origin}/same?version=two`)).reason,
+      "route-changed");
+    const query = await queryBound("group-query", `${origin}/same?version=one#section`);
+    assert.equal(query.reason, null);
+    assert.equal(query.tuple?.documentUrl, `${origin}/same`);
+    await page.evaluate(() => {
+      const script = document.createElement("script");
+      script.src = "/not-modified.js";
+      document.body.append(script);
+    });
+    await page.waitForTimeout(100);
+    const notModified = await observer.bind(page)("group-not-modified", page.url());
+    assert.equal(notModified.reason, "resource-body-missing");
+    assert.equal(notModified.tuple?.missingResources, true);
     const beforeReplacement = observer.bind(page);
     script = "window.loaded = false;";
     style = "body{color:blue}";
     await page.reload();
-    assert.equal(await beforeReplacement("group-stale", page.url()), null);
-    const changed = await observer.bind(page)("group-three", page.url());
+    assert.equal((await beforeReplacement("group-stale", page.url())).reason, "route-changed");
+    const changedRead = await observer.bind(page)("group-three", page.url());
+    assert.equal(changedRead.reason, null);
+    const changed = changedRead.tuple;
     assert.ok(changed);
     assert.equal(changed.resources[0]!.hash, hash(script));
     assert.equal(changed.resources[1]!.hash, hash(style));
@@ -95,7 +149,21 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
     });
     await page.waitForTimeout(100);
     const missing = await observer.bind(page)("group-four", page.url());
-    assert.equal(missing?.missingResources, true);
+    assert.equal(missing.reason, "resource-body-missing");
+    assert.equal(missing.tuple?.missingResources, true);
+    await page.goto(`${origin}/redirect`);
+    const redirected = await observer.bind(page)("group-redirect", page.url());
+    assert.equal(redirected.reason, null);
+    assert.equal(redirected.tuple?.documentUrl, `${origin}/redirected`);
+    assert.equal(redirected.tuple?.documentHash, hash(redirectHtml));
+    assert.deepEqual(redirected.tuple?.resources, [
+      { url: `${origin}/app.js`, hash: hash(script) },
+      { url: `${origin}/style.css`, hash: hash(style) },
+    ]);
+    await page.goto(`${origin}/no-document`);
+    const noDocument = await observer.bind(page)("group-no-document", page.url());
+    assert.equal(noDocument.reason, "document-body-missing");
+    assert.equal(noDocument.tuple?.documentHash, null);
     const fresh = await browser.newPage();
     await fresh.goto(`${origin}/old`);
     const context = fresh.context();
@@ -104,15 +172,16 @@ test("Main observes real navigation, scripts and styles, SPA history/hash routes
     context.newCDPSession = (target) => target === fresh ? Promise.resolve(cdp) : openSession(target);
     assert.equal(await observer.observe(fresh), true);
     const beforeNavigation = observer.bind(fresh);
-    assert.equal(await beforeNavigation("legacy", fresh.url()), null);
+    assert.equal((await beforeNavigation("legacy", fresh.url())).reason, "page-already-loaded");
     await fresh.goto(`${origin}/shared`);
-    assert.equal(await beforeNavigation("legacy", fresh.url()), null);
-    const shared = await observer.bind(fresh)("group-shared", fresh.url());
-    assert.deepEqual(shared, { ...changed, groupId: "group-shared", documentUrl: `${origin}/shared` });
+    assert.equal((await beforeNavigation("legacy", fresh.url())).reason, "page-already-loaded");
+    const sharedRead = await observer.bind(fresh)("group-shared", fresh.url());
+    assert.equal(sharedRead.reason, null);
+    assert.deepEqual(sharedRead.tuple, { ...changed, groupId: "group-shared", documentUrl: `${origin}/shared` });
     const { frame } = (await cdp.send("Page.getFrameTree")).frameTree;
     assert.ok("emit" in cdp && typeof cdp.emit === "function");
     cdp.emit("Page.frameNavigated", { frame, type: "BackForwardCacheRestore" });
-    assert.equal(await observer.bind(fresh)("group-restored", fresh.url()), null);
+    assert.equal((await observer.bind(fresh)("group-restored", fresh.url())).reason, "page-already-loaded");
   } finally {
     await browser.close();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
