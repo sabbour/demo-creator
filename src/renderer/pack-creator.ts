@@ -460,6 +460,7 @@ export interface PackCreatorOptions {
     | "referenceBrowser"
   > & Partial<Pick<DesktopApi,
     "decidePackAgentEvidence" |
+    "loadPackChat" |
     "pagePackIconCollection" |
     "removePackIconAssets" |
     "restorePackIconAssets" |
@@ -797,7 +798,7 @@ export type PackCreatorDisposer = (() => void) & {
   openWorkspace(snapshot: PackWorkspaceSnapshotV1 |
     PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2): void;
   flushCanvasEdits(): Promise<boolean>;
-  openOverview(): void;
+  openOverview(focusCaptureReview?: boolean): void;
   showNotice(message: string, isError?: boolean): void;
 };
 
@@ -3398,6 +3399,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (!operationIsCurrent(token)) return;
       installSnapshot(updated);
       await refreshEvidence();
+      if (decision === "reject" && options.api.loadPackChat) {
+        const chat = await options.api.loadPackChat(packWorkspaceBinding(updated));
+        if (operationIsCurrent(token)) options.onPackChatStateChange?.(chat);
+      }
       setNotice(decision === "accept"
         ? "Capture accepted."
         : "Capture rejected. It no longer counts for coverage or fidelity.");
@@ -7766,11 +7771,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     render();
   };
   dispose.flushCanvasEdits = flushCanvasEdits;
-  dispose.openOverview = () => {
+  dispose.openOverview = (focusCaptureReview = false) => {
     if (!componentEditorState) return;
     componentEditorState.view = "overview";
     options.onComponentSelectionChange?.(null);
     render();
+    if (focusCaptureReview) {
+      const queue = root.querySelector<HTMLElement>("[data-component-pack-focus='capture-pending']");
+      queue?.focus();
+    }
   };
   dispose.showNotice = (message: string, isError = false) => {
     setNotice(message, isError);

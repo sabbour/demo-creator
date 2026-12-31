@@ -416,6 +416,7 @@ interface ComponentPackContinuation {
   requestId: string;
   stopped: boolean;
   done: Promise<void>;
+  running?: ActivePackChatRequestV1 | undefined;
   consumerCheckController?: AbortController | undefined;
   ownerGeneration?: number | undefined;
   waitingForReview?: {
@@ -4150,12 +4151,13 @@ export class PackCreatorWorkspaceService {
   ): ActivePackChatRequestV1 | null {
     const active = this.activePackChatRequests.get(window);
     if (!active) {
-      const pause = this.componentContinuations.get(window)?.waitingForReview;
-      if (!pause) return null;
+      const continuation = this.componentContinuations.get(window);
+      const pause = continuation?.waitingForReview;
+      if (!pause) return continuation?.running ? structuredClone(continuation.running) : null;
       return {
         workspaceId: pause.binding.workspaceId,
         workspaceKind: "components",
-        requestId: this.componentContinuations.get(window)!.requestId,
+        requestId: continuation!.requestId,
         startedAt: pause.startedAt,
         binding: structuredClone(pause.binding),
         message: pause.message,
@@ -5898,6 +5900,9 @@ export class PackCreatorWorkspaceService {
                 : captureGap ? recovery
                   : "Use the saved evidence for this region. If a required part is missing, capture one of the captureTargets selectors separately."
               : recovery;
+            const groupReviewNote = hasPairedPayloads
+              ? "The capture group needs local review of page structure and styles. Do not recapture solely because this review is pending."
+              : undefined;
             const response = {
               evidenceId: evidence.receipt.evidenceId,
               captureId: capture.captureId,
@@ -5911,6 +5916,7 @@ export class PackCreatorWorkspaceService {
               } : {}),
               ...(surfaceId !== input.surfaceId ? { surfaceId } : {}),
               review: evidence.receipt.review,
+              ...(groupReviewNote ? { groupReview: "pending", groupReviewNote } : {}),
               ...(masking.autoMask.status === "masked"
                 ? { masksApplied: masking.autoMask.masks.length }
                 : { reviewNote: `Saved for author review: ${masking.autoMask.reason}` }),
@@ -5932,9 +5938,10 @@ export class PackCreatorWorkspaceService {
               ...(captureGap ? { captureGap } : {}),
               ...(captureTargets?.length ? { captureTargets } : {}),
               review: response.review,
+              ...(groupReviewNote ? { groupReview: "pending", groupReviewNote } : {}),
               ...(nextStep ? { nextStep } : {}),
               omittedFields: Object.keys(response).filter((key) =>
-                !["evidenceId", "captureId", "captureReason", "captureGap", "captureTargets", "review", "nextStep"].includes(key)),
+                !["evidenceId", "captureId", "captureReason", "captureGap", "captureTargets", "review", "groupReview", "groupReviewNote", "nextStep"].includes(key)),
               omissionReason: "capture-result-size-limit",
               limitBytes: toolResultByteLimit,
             };
@@ -9196,6 +9203,8 @@ export class PackCreatorWorkspaceService {
       startedAt: new Date().toISOString(),
       events: [],
     };
+    const continuation = pending.continuationOf ? this.componentContinuations.get(window) : undefined;
+    if (continuation && continuation.requestId === pending.continuationOf) delete continuation.running;
     this.activePackChatRequests.set(window, active);
     this.publishActivePackChatRequest(window);
     this.publishPackChatToolStatus(window, {
@@ -9359,13 +9368,19 @@ export class PackCreatorWorkspaceService {
     }
     const active = this.activePackChatRequests.get(window);
     const continuation = this.componentContinuations.get(window);
-    if (continuation?.requestId === request.requestId) {
+    if (continuation && (continuation.requestId === request.requestId ||
+        continuation.running?.requestId === request.requestId ||
+        (active?.continuationOf === continuation.requestId && active.review.reviewId === request.requestId))) {
       // Stop wins over host continuation, also between turns.
       const wasWaitingForReview = Boolean(continuation.waitingForReview);
+      const wasRunning = Boolean(continuation.running);
       this.clearComponentReviewPause(window);
       continuation.stopped = true;
       continuation.consumerCheckController?.abort();
-      if (active && (active.review.reviewId === request.requestId || active.continuationOf === request.requestId)) {
+      if (this.componentContinuations.get(window) === continuation) {
+        this.componentContinuations.delete(window);
+      }
+      if (active && (active.review.reviewId === request.requestId || active.continuationOf === continuation.requestId)) {
         this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
         this.cancelPendingPackChatSteering(active);
         active.controller.abort();
@@ -9379,19 +9394,18 @@ export class PackCreatorWorkspaceService {
         this.publishActivePackChatRequest(window);
         this.clearPreparedPackChat(active);
         this.clearPackChatToolStatus(window);
-        this.componentContinuations.delete(window);
         return this.markPackChatRequestStopped(window, active);
       }
 
-      this.componentContinuations.delete(window);
-      if (wasWaitingForReview) {
+      if (!wasWaitingForReview) this.publishActivePackChatRequest(window);
+      if (wasWaitingForReview || wasRunning) {
         return this.mutatePackChat(window, request.binding.workspaceId, (state) => ({
           ...state,
           messages: [...state.messages, {
             messageId: `message-${randomUUID()}`,
             requestId: request.requestId,
             role: "assistant" as const,
-            text: "Pack Chat request stopped.",
+            text: "Autopilot stopped. The captures remain available for review.",
             status: "stopped" as const,
             createdAt: new Date().toISOString(),
           }].slice(-200),
@@ -11164,8 +11178,14 @@ export class PackCreatorWorkspaceService {
         ).catch(() => undefined);
       }
       if (this.activePackChatRequests.get(window) === active) {
+        const continuation = this.componentContinuations.get(window);
+        if (continuation?.requestId === (active.continuationOf ?? active.review.reviewId)) {
+          continuation.running = this.currentActivePackChatRequest(window) ?? undefined;
+        }
         this.activePackChatRequests.delete(window);
-        this.publishActivePackChatRequest(window);
+        if (continuation?.requestId !== (active.continuationOf ?? active.review.reviewId)) {
+          this.publishActivePackChatRequest(window);
+        }
         this.clearPackChatToolStatus(window, active.review.reviewId);
         this.clearPreparedPackChat(active);
       }
@@ -11976,7 +11996,12 @@ export class PackCreatorWorkspaceService {
         owner === workspace.owner &&
         owner?.workspaceId === current.workspaceId &&
         owner.ownerGeneration === continuation!.ownerGeneration;
-      if (!ownerCurrent || decision.decision === "reject") {
+      if (decision.decision === "reject" && ownerCurrent) {
+        this.clearComponentReviewPause(window);
+        await this.appendContinuationNote(window, current.workspaceId, continuation!.requestId,
+          "Autopilot stopped because a capture group was rejected. The rejection was saved. Autopilot will not recapture it automatically.",
+          "stopped");
+      } else if (!ownerCurrent) {
         this.clearComponentReviewPause(window);
       } else if (decision.decision === "accept" &&
           !captureReviewBlocker(current)) {
@@ -12930,7 +12955,10 @@ export class PackCreatorWorkspaceService {
         }
       }
     } finally {
-      if (this.componentContinuations.get(window) === loop) this.componentContinuations.delete(window);
+      if (this.componentContinuations.get(window) === loop) {
+        this.componentContinuations.delete(window);
+        this.publishActivePackChatRequest(window);
+      }
       // Agent turns save their own writes; a turn that ended early can leave the last change unsaved.
       if (this.openWorkspaces.get(window) === workspace && !workspace.service.isPersisted() &&
           workspace.service.currentSnapshot().candidate) {
@@ -12945,6 +12973,7 @@ export class PackCreatorWorkspaceService {
     workspaceId: string,
     requestId: string,
     text: string,
+    status: "complete" | "stopped" = "complete",
   ): Promise<PackChatStateV1> {
     return this.mutatePackChat(window, workspaceId, (current) => ({
       ...current,
@@ -12953,7 +12982,7 @@ export class PackCreatorWorkspaceService {
         requestId,
         role: "assistant" as const,
         text,
-        status: "complete" as const,
+        status,
         createdAt: new Date().toISOString(),
       }].slice(-200),
     }));

@@ -981,16 +981,21 @@ test("Component Pack editor puts pending groups first and only loads images for 
       const rows = Array.from(document.querySelectorAll<HTMLElement>(".component-pack-agent-capture-row"));
       const history = document.querySelector<HTMLDetailsElement>(".component-pack-capture-history")!;
       const buttons = Array.from(rows[0]!.querySelectorAll<HTMLButtonElement>("button"));
+      const heading = document.querySelector<HTMLElement>("[data-component-pack-focus='capture-pending']")!;
+      heading.focus();
       buttons.find((button) => button.textContent === "Accept")!.click();
       return {
         pending: rows.length, first: rows[0]!.textContent, history: history.querySelectorAll(".component-pack-agent-capture-row").length,
         next: document.querySelector(".component-pack-next")!.textContent, decisions,
+        focus: heading === document.activeElement,
       };
     });
     assert.equal(result.pending, 1);
     assert.match(result.first, /Needs review/u);
+    assert.match(result.first, /page structure and styles.*screenshot passed automatic masking/u);
     assert.equal(result.history, 0);
     assert.match(result.next, /Review pending captures/u);
+    assert.equal(result.focus, true);
     assert.deepEqual(result.decisions, [["evidence-resource-group-picker-hover-desktop", "accept", true]]);
   } finally { await browser.close(); }
 });
@@ -1050,15 +1055,19 @@ test("Pack acceptance stays available across real editor navigation and capture 
       const coverage = review();
       navigation("Overview");
       const overview = review();
+      navigation("Coverage");
+      mounted.openOverview(true);
+      const queueFocus = (document.activeElement as HTMLElement)?.dataset.componentPackFocus;
       const first = host.querySelector<HTMLElement>("[data-component-pack-focus^='capture-reject-']")!;
       first.focus();
       first.click();
       await new Promise((resolve) => setTimeout(resolve, 20));
       const focus = (document.activeElement as HTMLElement)?.dataset.componentPackFocus;
       mounted();
-      return { initial, coverage, overview, focus };
+      return { initial, coverage, overview, queueFocus, focus };
     });
     assert.deepEqual(result, { initial: 1, coverage: 1, overview: 1,
+      queueFocus: "capture-pending",
       focus: "capture-reject-evidence-resource-group-picker-default-desktop" });
   } finally { await browser.close(); }
 });

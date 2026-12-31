@@ -826,7 +826,10 @@ function renderOverview(
   if (captures.length) {
     const capturesHeading = element("div", "component-pack-section-heading");
     if (pending.length) {
-      capturesHeading.append(element("h3", "", `Pending captures (${pending.length})`));
+      const heading = element("h3", "", `Pending captures (${pending.length})`);
+      heading.dataset.componentPackFocus = "capture-pending";
+      heading.tabIndex = -1;
+      capturesHeading.append(heading);
       page.append(capturesHeading);
     }
     const list = element("div", "component-pack-queue");
@@ -848,7 +851,7 @@ function renderOverview(
             ? ["Rejected", "danger" as const, "This capture does not count for coverage or fidelity."]
             : ["Needs review", "warning" as const,
                 groupPending && receipt.review === "auto-masked"
-                  ? "Review the redacted DOM and computed styles to accept this capture group."
+                  ? "Review the captured page structure and styles to accept this capture group. The screenshot passed automatic masking."
                   : receipt.autoMask?.reason ?? "Automatic masking did not run for this capture."];
       const copy = element("div", "component-pack-queue-copy");
       const identity = captureLabel(model, receipt);

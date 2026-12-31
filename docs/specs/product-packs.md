@@ -304,10 +304,44 @@ Library intake remain available.
   completion. Review does not grant model Send consent or bypass site
   access. Interactive and Plan keep their existing behavior.
 
+  Chat shows **Needs your review** while this pause is active, even when the
+  model supplied no reply text or the author opens Chat after the pause.
+  The card says that Autopilot is paused, directs the author to **Review
+  pending captures** in the existing editor, and says that the capture
+  groups' page structure and styles also need local review, even when their
+  screenshots passed automatic masking. It resumes after the last required
+  capture group is accepted. The action opens the editor's Overview and
+  focuses the pending capture queue; it does not accept or reject a capture.
+  The composer shows **Stop Autopilot** as an available action
+  during the pause. The pause is not a spinner, an empty reply, or a
+  model response in progress. When a capture is rejected, Chat reports that
+  Autopilot stopped and that the rejection was saved; it does not recapture
+  automatically. When the author stops Autopilot, Chat reports that it
+  stopped and leaves the captures available for later review. A restored
+  draft without an in-memory pause does not show a running task or
+  continuation promise. A late active-request snapshot cannot restore a
+  cleared pause. A current Main outcome takes precedence over saved
+  transcript text or an older refresh.
+
   The editor's existing review event reports the decision to Main. Main
   resumes only after the decision is durably saved and no required capture
   remains pending. The next turn is the same authorized task, not a new
-  author message; repeated review events do not start another turn.
+  author message; repeated review events do not start another turn. The
+  editor and Chat share the existing required-capture gate; Chat does not
+  present a separate count or a captured-content summary. The editor queue
+  remains available for optional captures too; only required captures hold
+  up continuation. A group whose captured text or styles still need review
+  remains pending under the existing gate. Main records rejection and Stop
+  outcomes once each after the applicable durable save; a failed save leaves
+  the decision pending and does not end continuation. The pause belongs
+  to the current owner and workspace; a changed owner, a new author request,
+  or a workspace replacement clears it. The implementation reuses the
+  active-request event for the pause and the existing editor queue for the
+  action. It does not add a separate chat turn, capture decision, or
+  persisted continuation. Opening Chat or the editor is navigation only
+  and never dispatches a continuation. The agent-facing capture result
+  distinguishes screenshot masking from group review and tells the agent
+  not to recapture solely because group review is pending.
 
 ### Accepted Pack References in chat — Proposed
 
@@ -3701,6 +3735,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Local Chromium fixture tests cover bounded values, fonts, filtered structure, hover/focus/open restoration, responsive widths, viewport restoration, and redaction of form values. Unapproved-site, stale-share, Stop, live privacy, and over-limit integration cases remain Planned. |
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
 | Autopilot continues after the final required capture review. | Start an authorized workspace Autopilot run that produces a required local review. Accept an earlier capture and then the final capture; check that the final decision alone starts the next turn, without another author message, and that it uses current gaps and suggested actions. Repeat the event and verify no duplicate turn. Exercise Stop, rejection, stale workspace and owner, permission scope, Send privacy, outstanding choices and turn limits. Verify optional gaps do not block completion and Interactive and Plan stay unchanged. | Planned |
+| Chat makes the Autopilot review pause explicit and actionable. | With synthetic captures and an empty model reply, render Chat during the pause, after a partial review, and after the final acceptance. Verify the visible state, editor queue action and focus, and available Stop control. Render rejection and Stop outcomes; restore a stale snapshot and delay an older refresh after Stop or workspace replacement. Verify no running state or continuation promise remains. Use the existing required-capture gate, including optional captures and pending grouped text or styles, and verify no duplicate or misleading count. | Planned |
 | PACK-49 limits active and waiting captures per Pack. | Hold one capture open and submit three more requests for the same Pack across multiple tabs. Verify one active operation, two waiting requests, and a busy message for the rejected request. Release the active operation and verify the waiting requests run without overlap and the rejected request never runs. | Planned |
 | PACK-49 cancels work on timeout and on Stop. | Queue a request longer than its capture budget and verify it gets the full budget when it starts. Force an active capture to time out with another waiting. Hold confirmation of work ending and cleanup in turn; verify the slot stays blocked until both arrive and the timed-out work never replays. Select **Stop** with one active capture and two waiting requests; verify the waiting requests never start and late results from canceled work are discarded. | Planned |
 | Browser takeover stops agent control and preserves committed capture progress. | Hold one capture before commit, queue another, and keep an earlier committed capture whose acknowledgement has not arrived. Select **Take over**. Verify that new agent actions stop immediately, manual input waits for safe handoff, and neither the late result nor the queued request changes the draft. Reopen the draft and verify that the earlier capture and its review status remain. Repeat with failed handoff confirmation and verify that agent dispatch stays stopped. | Planned |

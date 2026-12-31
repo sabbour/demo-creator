@@ -4,6 +4,7 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import test, { before } from "node:test";
 import * as ts from "typescript";
+import { chromium } from "playwright-core";
 import type {
   PackCreatorCommandV1,
   PackBriefV1,
@@ -1875,6 +1876,7 @@ test("Pack renderer keeps Stop available while local review pauses Autopilot", a
   const context: Record<string, unknown> = {
     packChatMainActiveRequestId: null,
     packChatMainActiveRequestPaused: false,
+    packChatRequestRefreshGeneration: 0,
     packChatAdoptedRequestId: null,
     packChatRequestActive: false,
     packChatAdmissionPending: false,
@@ -1883,6 +1885,7 @@ test("Pack renderer keeps Stop available while local review pauses Autopilot", a
     packChatRequestBinding: null,
     packChatToolTaskId: null,
     packChatWorkspaceSnapshot: { workspaceId: "pack-a" },
+    chatRequestStatus: { textContent: "" },
     stopPackChatActivityTracking: () => {},
     renderChatPanel: () => {},
     packScreen: true,
@@ -1914,6 +1917,90 @@ test("Pack renderer keeps Stop available while local review pauses Autopilot", a
   await send("submit");
   assert.equal(stopped, 1);
   assert.equal(steered, 0);
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(source, /children: reviewPause \? "Stop Autopilot" : ""/u);
+});
+
+test("Pack Chat renders an actionable Autopilot review pause instead of an empty response or spinner", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = ["renderPackChatHistory", "renderPackChatReviewPause", "openPackCaptureReview"];
+  const code = ts.transpileModule(names.map((name) => {
+    const item = parsed.statements.find((statement) =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === name);
+    assert.ok(item);
+    return item.getText(parsed);
+  }).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent("<main id='history'></main>");
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: code });
+    const result = await page.evaluate(() => {
+      const history = document.querySelector<HTMLElement>("#history")!;
+      let opened = 0;
+      let progress = 0;
+      Object.assign(window, {
+        chatHistory: history, packChatWorkspaceSnapshot: { workspaceId: "pack-a" },
+        packChatState: { workspaceId: "pack-a", messages: [{ messageId: "empty", requestId: "request-a",
+          role: "assistant", status: "complete", text: "", createdAt: "2026-12-31T00:00:00.000Z" }], changeSets: [] },
+        packChatRequestActive: true, packChatMainActiveRequestPaused: true,
+        packChatRequestId: "request-a", packChatRequestBinding: { workspaceId: "pack-a" },
+        packIntakeRequestActive: false, packChatBusy: false, packChatActivityWidget: null,
+        packChatActivityState: null, packChatStreamNode: null, packIntakeRequestId: null,
+        packChatNotice: "", packIntakeState: null, packLibraryChatState: null,
+        renderInlineBrowserOriginApprovals: () => [],
+        renderChatMarkdown: (text: string) => { const item = document.createElement("p"); item.textContent = text; return item; },
+        textElement: (tag: string, text: string) => { const item = document.createElement(tag); item.textContent = text; return item; },
+        button: (text: string, action: () => void, options: { className: string }) => {
+          const item = document.createElement("button"); item.textContent = text; item.className = options.className;
+          item.onclick = action; return item;
+        },
+        fluentChatProgress: () => { progress += 1; return document.createElement("p"); },
+        selectPackViewTab: (tab: string) => { if (tab === "editor") opened += 1; },
+        disposePackCreator: { openOverview: (focus: boolean) => { if (focus) opened += 1; } },
+      });
+      const render = (window as unknown as { renderPackChatHistory(top: number, bottom: boolean): void }).renderPackChatHistory;
+      render(0, true);
+      const card = history.querySelector<HTMLElement>(".pack-chat-review-pause")!;
+      const text = card.textContent;
+      const aria = [card.getAttribute("role"), history.getAttribute("aria-busy"), history.getAttribute("aria-live")];
+      const emptyResponse = Boolean(history.querySelector(".chat-message-assistant"));
+      card.querySelector("button")!.click();
+      render(0, true);
+      const count = history.querySelectorAll(".pack-chat-review-pause").length;
+      Object.assign(window, { packChatMainActiveRequestPaused: false, packChatRequestActive: false });
+      render(0, true);
+      return { text, aria, emptyResponse, opened, progress, count, cleared: !history.querySelector(".pack-chat-review-pause") };
+    });
+    assert.match(result.text!, /Needs your review.*Autopilot is paused.*page structure and styles.*last required capture group is accepted/u);
+    assert.deepEqual(result.aria, ["status", "false", "polite"]);
+    assert.equal(result.emptyResponse, false);
+    assert.equal(result.opened, 2);
+    assert.equal(result.progress, 0);
+    assert.equal(result.count, 1);
+    assert.equal(result.cleared, true);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("a late Pack Chat refresh cannot restore a cleared Autopilot review pause", async () => {
+  const pending = deferred<unknown>();
+  const adopted: unknown[] = [];
+  const context = {
+    packChatRequestRefreshGeneration: 0,
+    adoptActivePackChatRequest: (request: unknown, fromRefresh: boolean) => adopted.push([request, fromRefresh]),
+    window: { demoCreator: { getActivePackChatRequest: () => pending.promise } },
+    console,
+  };
+  const refresh = await packRendererFunction("refreshActivePackChatRequest", context);
+  const operation = refresh();
+  context.packChatRequestRefreshGeneration += 1;
+  pending.resolve({ requestId: "stale", status: "waiting-for-review" });
+  await operation;
+  assert.deepEqual(adopted, []);
 });
 
 test("late steering ACK does not clear a new Pack owner or mutate its busy state", async () => {

@@ -2152,6 +2152,24 @@ summary:focus-visible {
   line-height: var(--lineHeightBody);
 }
 
+.pack-chat-review-pause {
+  display: grid;
+  gap: var(--size80);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+}
+
+.pack-chat-review-pause h3,
+.pack-chat-review-pause p {
+  margin: 0;
+}
+
+.pack-chat-review-pause .button {
+  justify-self: start;
+}
+
 .chat-message {
   width: 100%;
   max-width: 100%;
@@ -3998,6 +4016,18 @@ summary:focus-visible {
   height: var(--size320);
   min-height: var(--size320);
   padding: 0;
+}
+
+.chat-composer-trailing-controls > .pack-chat-stop-autopilot-host > .fui-FluentProvider,
+.chat-composer-toolbar .pack-chat-stop-autopilot-host #chat-send {
+  width: auto;
+  min-width: max-content;
+  flex-basis: auto;
+}
+
+.chat-composer-toolbar .pack-chat-stop-autopilot-host #chat-send {
+  gap: var(--size60);
+  padding-inline: var(--size120);
 }
 
 .chat-toolbar-stop-grid-item {

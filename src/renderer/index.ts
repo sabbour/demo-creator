@@ -3582,6 +3582,7 @@ let packChatAdoptedRequestId: string | null = null;
 /** The Pack Chat request that main reports as running, also when the Pack workspace is not shown. */
 let packChatMainActiveRequestId: string | null = null;
 let packChatMainActiveRequestPaused = false;
+let packChatRequestRefreshGeneration = 0;
 let packChatBusy = false;
 let packChatAdmissionPending = false;
 let packChatSteeringClientTurnId: string | null = null;
@@ -10295,15 +10296,21 @@ function applyTrackedPackChatEvent(event: import("../shared/chat-stream.js").Cha
     if (!packChatStreamNode?.node.isConnected) renderChatPanel();
   }
   if (endsAdoptedPackChatRequest(packChatAdoptedRequestId, event)) {
-    settleAdoptedPackChatRequest();
+    if (event.type !== "complete" ||
+        typeof packChatExecutionMode === "undefined" || packChatExecutionMode !== "autopilot" ||
+        typeof packChatMainActiveRequestId === "undefined" || packChatMainActiveRequestId !== event.requestId) {
+      settleAdoptedPackChatRequest();
+    }
   }
 }
 
-function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): void {
+function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null, fromRefresh = false): void {
+  if (!fromRefresh && typeof packChatRequestRefreshGeneration !== "undefined") packChatRequestRefreshGeneration += 1;
+  const wasPaused = typeof packChatMainActiveRequestPaused !== "undefined" && packChatMainActiveRequestPaused;
   packChatMainActiveRequestId = request?.requestId ?? null;
   packChatMainActiveRequestPaused = request?.status === "waiting-for-review";
   if (!request && packChatAdoptedRequestId) {
-    settleAdoptedPackChatRequest();
+    if (!wasPaused || !packChatBusy) settleAdoptedPackChatRequest();
     return;
   }
   if (request?.status === "waiting-for-review" &&
@@ -10317,12 +10324,18 @@ function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): vo
     packChatToolTaskId = request.requestId;
     if (request.mode) packChatExecutionMode = request.mode;
     stopPackChatActivityTracking();
+    chatRequestStatus.textContent = "Needs your review";
     renderChatPanel();
     return;
   }
   if (request && packChatActivityState?.requestId === request.requestId &&
       packChatRequestActive) {
     packChatRequestBinding = request.binding;
+    return;
+  }
+  if (wasPaused && request?.status === "running" && request.requestId === packChatRequestId) {
+    packChatRequestBinding = request.binding;
+    renderChatPanel();
     return;
   }
   if (!shouldAdoptActivePackChatRequest(
@@ -10369,11 +10382,32 @@ function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): vo
 }
 
 async function refreshActivePackChatRequest(): Promise<void> {
+  const generation = typeof packChatRequestRefreshGeneration !== "undefined" ? packChatRequestRefreshGeneration : 0;
   try {
-    adoptActivePackChatRequest(await window.demoCreator.getActivePackChatRequest());
+    const request = await window.demoCreator.getActivePackChatRequest();
+    if (typeof packChatRequestRefreshGeneration === "undefined" ||
+        generation === packChatRequestRefreshGeneration) adoptActivePackChatRequest(request, true);
   } catch (error) {
     console.error("Could not read the active Pack Chat request:", error);
   }
+}
+
+function openPackCaptureReview(): void {
+  selectPackViewTab("editor");
+  disposePackCreator?.openOverview(true);
+}
+
+function renderPackChatReviewPause(): HTMLElement {
+  const card = document.createElement("section");
+  card.className = "pack-chat-review-pause";
+  card.setAttribute("aria-label", "Needs your review");
+  card.setAttribute("role", "status");
+  card.append(
+    textElement("h3", "Needs your review"),
+    textElement("p", "Autopilot is paused. Review the capture groups’ page structure and styles, even when their screenshots passed automatic masking. Autopilot resumes after the last required capture group is accepted."),
+    button("Review pending captures", openPackCaptureReview, { className: "button button-primary" }),
+  );
+  return card;
 }
 
 /** Ends the busy state of a Pack Chat request that main started, once its stream ends. */
@@ -11252,7 +11286,11 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   const focusedActivityControl = active && packChatActivityWidget?.host.contains(active)
     ? active
     : undefined;
-  const streaming = packChatRequestActive || packIntakeRequestActive;
+  const reviewPause = Boolean(typeof packChatMainActiveRequestPaused !== "undefined" &&
+    packChatMainActiveRequestPaused && packChatRequestActive &&
+    packChatRequestBinding?.workspaceId ===
+      (typeof packChatWorkspaceSnapshot !== "undefined" ? packChatWorkspaceSnapshot?.workspaceId : null));
+  const streaming = (packChatRequestActive && !reviewPause) || packIntakeRequestActive;
   chatHistory.setAttribute("aria-busy", String(
     streaming || packChatBusy,
   ));
@@ -11465,6 +11503,12 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   let buildFailureAdded = false;
   for (let messageIndex = 0; messageIndex < (taskTranscript ? 0 : messages.length); messageIndex++) {
     const entry = messages[messageIndex]!;
+    if (reviewPause && entry.role === "assistant" && typeof entry.text === "string" &&
+        !entry.text.trim() && !entry.choice &&
+        !("a2uiSurface" in entry && entry.a2uiSurface) &&
+        !("a2uiUnavailable" in entry && entry.a2uiUnavailable) &&
+        !(typeof packChatState !== "undefined" && packChatState?.changeSets.some((item) =>
+          item.requestId === entry.requestId && item.status === "proposed"))) continue;
     if (entry.role === "user") {
       for (const anchor of originApprovalAnchors.keys()) {
         if (anchor < messageIndex) appendApprovals(anchor);
@@ -11666,7 +11710,8 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   if (failedBuildCause && !taskTranscript && !buildFailureAdded) {
     nodes.push(failureCard());
   }
-  if ((packChatRequestActive || packIntakeRequestActive) && !taskTranscript) {
+  if (reviewPause && !taskTranscript) nodes.push(renderPackChatReviewPause());
+  if ((packChatRequestActive || packIntakeRequestActive) && !reviewPause && !taskTranscript) {
     if (packChatStreamNode?.requestId === activeRequestId) {
       updatePackChatStreamNode();
       nodes.push(packChatStreamNode.node);
@@ -11906,7 +11951,8 @@ function renderPackChatControls(): void {
   retryChatStateButton.classList.add("hidden");
   chatStateStatus.hidden = true;
   chatPreview.hidden = true;
-  chatRequestStatus.textContent = "";
+  chatRequestStatus.textContent = packChatMainActiveRequestPaused && packChatRequestActive
+    ? "Needs your review" : "";
   const intakeReady = Boolean(packIntakeState && !packChatWorkspaceSnapshot);
   const workspaceChatReady = Boolean(packChatWorkspaceSnapshot && packChatState &&
     packChatState.workspaceId === packChatWorkspaceSnapshot.workspaceId);
@@ -11920,6 +11966,10 @@ function renderPackChatControls(): void {
   const requestActive = packIntakeRequestActive || packChatRequestActive ||
     packLibraryChatRequestActive ||
     packChoiceResolutionInFlight;
+  const reviewPause = packChatMainActiveRequestPaused && packChatRequestActive;
+  if (typeof chatSendButtonHost !== "undefined") {
+    chatSendButtonHost.classList.toggle("pack-chat-stop-autopilot-host", Boolean(reviewPause));
+  }
   const steeringActive = packChatRequestActive && !packChatAdmissionPending &&
     !packChatMainActiveRequestPaused &&
     workspaceChatReady &&
@@ -11956,18 +12006,19 @@ function renderPackChatControls(): void {
     );
   updateFluentButton(sendButton, {
     icon: steeringActive ? "send" : requestActive ? "stop" : "send",
+    children: reviewPause ? "Stop Autopilot" : "",
     disabled: packChatAdmissionPending ||
       (steeringActive ? !canSteer : requestActive ? packChatBusy : !canReview),
     ariaLabel: packChatAdmissionPending ? "Pack Chat Send pending"
       : steeringActive ? "Send steering message"
-      : requestActive ? "Stop response" : "Send Pack Chat message",
+      : requestActive ? reviewPause ? "Stop Autopilot" : "Stop response" : "Send Pack Chat message",
     tooltip: packChatAdmissionPending ? "Waiting for the stopped Pack request to finish cleanup"
       : steeringActive
       ? !chatMessageInput.value.trim() ? "Enter a message to steer"
       : isSlashCommand ? "Slash commands are unavailable while steering"
       : localVoiceController?.sendBlocked ? "Stop local voice input before sending"
       : "Send steering message"
-      : requestActive ? "Stop response"
+      : requestActive ? reviewPause ? "Stop Autopilot" : "Stop response"
       : migrationPending ? "Save Pack Chat history before editing"
       : !chatReady ? "Open a Pack workspace"
       : !copilotReady || !selectedModelId ? "Check Copilot and choose a model"
@@ -11981,8 +12032,8 @@ function renderPackChatControls(): void {
   updateFluentButton(chatStopButton, {
     icon: "stop",
     disabled: false,
-    ariaLabel: "Stop response",
-    tooltip: "Stop response",
+    ariaLabel: packChatMainActiveRequestPaused ? "Stop Autopilot" : "Stop response",
+    tooltip: packChatMainActiveRequestPaused ? "Stop Autopilot" : "Stop response",
   });
   chatStopButtonHost.hidden = !(steeringActive || packChatAdmissionPending);
   renderChatMentionPicker();
